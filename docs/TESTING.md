@@ -13,10 +13,32 @@ python3 tools/check_repository.py
 These are equivalent routes. The checker uses Python 3.9+ and Git. It checks
 maintained Markdown line counts, inline relative links and anchors,
 documentation reachability, skill entry metadata, canonical symlinks and
-representative private-artifact ignore rules. See the [navigation conventions](CONVENTIONS.md#documentation-and-working-data)
+representative private-artifact ignore rules and the Runner template. See the [navigation conventions](CONVENTIONS.md#documentation-and-working-data)
 for supported link routes and manual checks. Review external URLs and more
 complex Markdown or YAML separately. When authoring skills, also
 run the platform's general validator when available.
+
+The checker combines paths from the HEAD tree and the working tree without
+reading the index. It prunes ignored directories and Git metadata from the
+walk, treats symlinks as leaves, and checks committed paths even under
+ignored directories. An unborn checkout uses an empty HEAD baseline.
+A broken HEAD or branch ref fails the check.
+
+During independent review of inventory changes, run this regression from
+the repository root with the usual index environment. `AGENTS.md` provides
+an existing file that Git cannot read as an index.
+
+```bash
+normal_status=0
+normal=$(python3 tools/check_repository.py 2>&1) || normal_status=$?
+alternate_status=0
+alternate=$(GIT_INDEX_FILE="$PWD/AGENTS.md" python3 tools/check_repository.py 2>&1) ||
+    alternate_status=$?
+test "$normal_status" -eq "$alternate_status" && test "$normal" = "$alternate"
+```
+
+Confirm HEAD and index metadata are unchanged across both runs.
+`git rev-parse --git-path index` locates the usual index in the current checkout.
 
 The application gate applies once the crate exists. Run it for changes to
 Rust, the lockfile or app dependencies. Builds require the Rust toolchain,

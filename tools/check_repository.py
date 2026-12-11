@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
@@ -34,18 +35,104 @@ PRIVATE_PATHS = (
 )
 
 
-def git(*args: str, data: str | None = None) -> str:
+def git(
+    *args: str, data: bytes | None = None, allowed: tuple[int, ...] = (0,),
+) -> subprocess.CompletedProcess[bytes]:
     result = subprocess.run(
         ["git", "-C", str(ROOT), *args],
-        input=data, capture_output=True, text=True, check=False,
+        input=data, capture_output=True, check=False,
     )
-    if result.returncode and not (args[0] == "check-ignore" and result.returncode == 1):
-        raise ValueError(f"Git {args[0]} failed: {result.stderr.strip()}")
-    return result.stdout
+    if result.returncode not in allowed:
+        detail = os.fsdecode(result.stderr).strip() or f"exit status {result.returncode}"
+        raise ValueError(f"Git {args[0]} failed: {detail}")
+    return result
 
 
-def null_paths(output: str) -> set[str]:
-    return set(filter(None, output.split("\0")))
+def head_is_unborn() -> bool:
+    ref = git("symbolic-ref", "--quiet", "--no-recurse", "HEAD", allowed=(0, 1))
+    branch = os.fsdecode(ref.stdout.rstrip(b"\n"))
+    if ref.returncode or not branch.startswith("refs/heads/"):
+        return False
+    git("check-ref-format", branch)
+    exists = git("show-ref", "--exists", branch, allowed=(0, 2, 129))
+    if exists.returncode != 129:
+        return exists.returncode == 2
+
+    # Git versions that lack --exists return the usage status.
+    if git("show-ref", "--verify", "--quiet", branch, allowed=(0, 1)).returncode == 0:
+        return False
+
+    # Older Git reports malformed loose refs as missing in show-ref.
+    # Ask Git for the loose ref location to handle linked worktrees.
+    location = git("rev-parse", "--git-path", branch).stdout
+    try:
+        (ROOT / os.fsdecode(location.rstrip(b"\n"))).lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def head_paths() -> set[str]:
+    tree = git("rev-parse", "--verify", "--quiet", "HEAD^{tree}", allowed=(0, 1))
+    if tree.returncode:
+        if head_is_unborn():
+            return set()
+        raise ValueError("Git rev-parse failed: HEAD does not resolve to a tree")
+    output = git("ls-tree", "-r", "-z", "--name-only", "--full-tree",
+                 os.fsdecode(tree.stdout.strip())).stdout
+    return set(filter(None, os.fsdecode(output).split("\0")))
+
+
+def ignored_paths(names: set[str]) -> set[str]:
+    if not names:
+        return set()
+    # The ./ prefix keeps leading colons in filenames literal.
+    data = b"".join(os.fsencode(f"./{name}") + b"\0" for name in sorted(names))
+    output = git("check-ignore", "--no-index", "-z", "--stdin",
+                 data=data, allowed=(0, 1)).stdout
+    return {name[2:] for name in os.fsdecode(output).split("\0") if name}
+
+
+def worktree_paths() -> set[str]:
+    files = set()
+    pending = [Path(".")]
+    while pending:
+        directory = pending.pop()
+        candidates = set()
+        with os.scandir(ROOT / directory) as entries:
+            for entry in entries:
+                if entry.name == ".git":
+                    continue
+                name = (directory / entry.name).as_posix()
+                if entry.is_dir(follow_symlinks=False):
+                    candidates.add(name + "/")
+                elif entry.is_symlink() or entry.is_file(follow_symlinks=False):
+                    candidates.add(name)
+        for name in candidates - ignored_paths(candidates):
+            if name.endswith("/"):
+                pending.append(Path(name))
+            else:
+                files.add(name)
+    return files
+
+
+def inspect_head_paths(tracked: set[str], errors: list[str]) -> tuple[set[str], set[str]]:
+    files = set()
+    classifiable = set()
+    for name in sorted(tracked):
+        path = Path(name)
+        # Git also refuses ignore queries below a symlink.
+        if any((ROOT / parent).is_symlink() for parent in reversed(path.parents[:-1])):
+            errors.append(f"{name}: HEAD path has a symlink ancestor")
+            continue
+        classifiable.add(name)
+        try:
+            mode = (ROOT / path).lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+            files.add(name)
+    return files, classifiable
 
 
 def prose_lines(text: str):
@@ -212,11 +299,10 @@ def check_alias(path: str, target: str, files: set[Path], errors: list[str]) -> 
 
 def check_artifacts(tracked: set[str], errors: list[str]) -> None:
     probes = set(PRIVATE_PATHS)
-    ignored = null_paths(git("check-ignore", "--no-index", "-z", "--stdin",
-                            data="\0".join(sorted(probes | tracked | {".env.example"})) + "\0"))
+    ignored = ignored_paths(probes | {".env.example"})
     for name in sorted(probes - ignored):
         errors.append(f"{name}: private artifact probe must be ignored")
-    for name in sorted(tracked & ignored):
+    for name in sorted(ignored_paths(tracked)):
         errors.append(f"{name}: tracked private or generated artifact")
     if ".env.example" in ignored:
         errors.append(".env.example: safe environment example must remain trackable")
@@ -243,10 +329,9 @@ def check_runner_template(errors: list[str]) -> None:
 def main() -> int:
     errors: list[str] = []
     try:
-        tracked = null_paths(git("ls-files", "-z", "--cached"))
-        visible = null_paths(git("ls-files", "-z", "--others", "--exclude-standard"))
+        committed, classifiable = inspect_head_paths(head_paths(), errors)
         files = set()
-        for name in sorted(tracked | visible):
+        for name in sorted(committed | worktree_paths()):
             path = ROOT / name
             if path.is_symlink() and (not path.exists() or not path.resolve().is_relative_to(ROOT)):
                 errors.append(f"{name}: broken or external symlink")
@@ -259,8 +344,9 @@ def main() -> int:
         count = check_skills(files, errors)
         check_alias("CLAUDE.md", "AGENTS.md", files, errors)
         check_alias(".claude/skills", "../.agents/skills", files, errors)
-        check_artifacts(tracked, errors)
-        check_runner_template(errors)
+        check_artifacts(classifiable, errors)
+        if Path("agent-runner.example.json") in files:
+            check_runner_template(errors)
     except (OSError, UnicodeError, ValueError) as error:
         errors.append(str(error))
     if errors:
