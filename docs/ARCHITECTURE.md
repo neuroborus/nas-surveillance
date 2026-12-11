@@ -5,8 +5,8 @@
 The Rust library models offline control and lifecycle
 transitions and detects significant changes in reduced grayscale frames. The
 executable, media and Telegram adapters are pending. SQLite persists desired
-intent and event metadata. Deployment and application performance remain
-unverified.
+intent, event metadata and media publication. Deployment and application
+performance remain unverified.
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
@@ -48,10 +48,11 @@ the advertised 1080p30 input and 1080p15 output. Device selection, physical
 volume identity and permissions still need checks where I/O is opened. Use
 disjoint application paths for HDD archive, application-volume state/spool
 and tmpfs scratch. The loader checks path structure and configured budget
-relationships. Runtime reservation and physical free-space enforcement are
-storage work. Scratch budgets cover pre-roll, the capture queue and an open
-segment. Spool budgets cover preview source fragments and one capped transfer
-payload per configured archive slot plus the preview slot.
+relationships. Storage checks media reservations against writable filesystem
+space before issuing or growing grants. Scratch budgets cover pre-roll, the
+capture queue and an open segment. Spool budgets cover preview source
+fragments and one capped transfer payload per configured archive slot plus the
+preview slot.
 
 ## Offline lifecycle
 
@@ -112,10 +113,61 @@ One transaction assigns a durable incident ID and its initial part ID.
 Later parts join the same incident. IDs are monotonic within the database and
 history reads return up to 100 rows per call. Each part ID allocates a stable
 `part-<id>.mp4` name relative to the configured archive. Keep the archive and
-its database paired across moves or restores. A metadata row reserves a
-name. Media creation, publication, reconciliation, cleanup and spool
-management belong to the subsequent storage and recording steps. Media
-bytes stay on the filesystem.
+its database paired across moves or restores. Media bytes stay on the filesystem.
+
+### Media reservations and publication
+
+`MediaStorage` opens archive and spool directories with trusted parents and
+requires the service identity to own them, with group and other write access
+disabled. File claims record filesystem identity, inode and creation time.
+On Btrfs, they use the filesystem UUID and subvolume ID so ownership survives
+mount device-number changes. Other Linux filesystems use the kernel filesystem
+ID. Opening a media volume requires birth-time support and, on Btrfs, a
+readable subvolume ID. The optional archive cap and separate spool cap count
+committed bytes and granted bytes. Admission checks available space against
+each full writable ceiling rounded to the file's allocation unit. Existing
+blocks do not offset the ceiling because copy-on-write can allocate new blocks
+for an overwrite. Each writable file also reserves one block of transient
+space for appends to a partial tail. Finalization output can use its transient
+block for a seek-back patch.
+The source and finalization output both count. Btrfs subvolumes in the same
+filesystem share outstanding grants and the archive free-space floor.
+Typed pressure preserves existing grants and originals. Periodic retention
+and terminal spool cleanup are pending.
+
+Writers use bounded handles that stay live until individually closed. Writes
+cannot create holes. Partial-tail appends and finalization patches check
+headroom for remaining allocations. A patch that replaces several blocks
+requires extra space beyond the transient block. Source seek-back rewrites
+still check the full grant totals. Storage credits only observed blocks after
+syncing writes. If a file observation fails, that file loses its credit and
+storage records the failure on its reservation in SQLite. Before a sync,
+storage commits a pending check so publication stays blocked if the process
+stops or SQLite cannot record the result. A successful guarded sync clears
+its pending check. Publication rejects a failed or unresolved check and
+syncs the tracked writer descriptors before recording intent. Retiring the
+affected staging allows a new reservation for the same part. A pressure
+refusal leaves the file and its grant intact.
+Each filesystem pool synchronizes its own writes and headroom observations.
+Staging and regular database operations run outside that synchronization.
+A pool uses a separate connection for short writeback check and result
+transactions. The filesystem sync runs between transactions.
+A stopped writer can reopen its saved grant after restart or retire its
+staging. Retirement records the transition before unlinking, and restart
+retries it.
+If creation was interrupted before ownership could be recorded, storage leaves
+the unverified entry in place.
+The recorder owns format validation and closes its handles before publication.
+Storage syncs the output and records the closure time and accepted destination
+set before linking the final archive name with exclusive creation. It syncs the
+directory, removes staging, then makes the file and jobs ready together.
+Recovery installs the staged file or verifies the already installed file, then
+uses the recorded time and destinations. An entry that fails replay stays
+pending and appears in `MediaStorage::recovery_failures` with its transition
+and error. Other entries still recover and the store remains available.
+Successful publication or retirement retries clear the corresponding failure.
+Offers and leases check current route authorization. Live handles keep the
+media owner lock held.
 
 ## Offline detection
 

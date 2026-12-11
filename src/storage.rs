@@ -18,10 +18,17 @@ use crate::{
     },
 };
 
+mod media;
+pub use media::{
+    MediaError, MediaId, MediaJobId, MediaStorage, MediaWriter, RecoveryFailure,
+    RecoveryTransition, UploadLease, WriteGrant,
+};
+
 const LOCK_WAIT: Duration = Duration::from_millis(100);
 const PAGE_SIZE: i64 = 100;
 const APPLICATION_ID: i64 = 0x4E41_5356; // NASV
-const MIGRATIONS: &[&str] = &[r"
+const MIGRATIONS: &[&str] = &[
+    r"
     CREATE TABLE intent (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         armed INTEGER NOT NULL CHECK (armed IN (0, 1))
@@ -37,7 +44,10 @@ const MIGRATIONS: &[&str] = &[r"
         incident_id INTEGER NOT NULL REFERENCES incidents(id)
     ) STRICT;
     CREATE INDEX event_parts_by_incident ON event_parts(incident_id, id);
-"];
+",
+    include_str!("storage/media.sql"),
+    include_str!("storage/media_accounting.sql"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {

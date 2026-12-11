@@ -113,7 +113,7 @@ fn storage_migrates_an_empty_database_and_rejects_a_future_schema() {
     };
     assert_eq!(version(), 0);
     let storage = f.open();
-    assert_eq!(version(), 1);
+    assert_eq!(version(), 3);
     let (mut core, effect) = f.restore(&storage);
     assert_eq!(desired(&mut core), DesiredState::Disarmed);
     assert_eq!(effect, None);
@@ -122,12 +122,12 @@ fn storage_migrates_an_empty_database_and_rejects_a_future_schema() {
     assert!(!f.root.join("spool").exists());
     drop(storage);
 
-    raw.pragma_update(None, "user_version", 2).unwrap();
+    raw.pragma_update(None, "user_version", 4).unwrap();
     assert_eq!(
         Storage::open(&f.settings).err(),
         Some(StorageError::IncompatibleDatabase)
     );
-    assert_eq!(version(), 2);
+    assert_eq!(version(), 4);
 }
 
 #[test]

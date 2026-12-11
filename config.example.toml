@@ -46,9 +46,12 @@ state_path = "/data/state" # user application volume
 spool_path = "/data/spool" # user application volume
 scratch_path = "/run/surveillance/scratch" # private bounded tmpfs
 retention_days = 30
+# The optional cap counts committed archive bytes and in-flight source/output grants.
 # max_archive_bytes = 50000000000
+# Keep this floor on the archive filesystem, including when it also hosts the spool.
+# Pressure refuses additional reservations and preserves existing originals.
 min_archive_free_bytes = 10000000000
-spool_bytes = 536870912
+spool_bytes = 536870912 # separate cap for spool files and grants
 scratch_bytes = 33554432
 
 [delivery]

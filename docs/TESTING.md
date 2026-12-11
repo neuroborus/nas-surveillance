@@ -58,8 +58,44 @@ of symlinked state directories even with a trailing slash or dot, intent
 acknowledgement and restart, atomic incident and initial-part allocation,
 redacted write failures, bounded lock contention on write and commit, and
 restored event history with stable archive names. These cases exercise
-metadata persistence on the workstation. Media recovery and NAS volume
-placement require separate evidence.
+metadata persistence on the workstation.
+
+Focused media storage fixtures use isolated workspace directories. They cover
+migration from the original schema, foreign names and symlinks, independent
+archive and spool grant recovery, source and output ceilings, and release of
+all writer handles before retirement or publication. Synthetic available
+space exercises per-file block rounding, shared pools with different device
+numbers, and allocated files that can still be rewritten. An exact-headroom
+fixture fills the source, observes rewrite refusal, then fills the reserved
+finalization output in several writes starting inside an allocation block.
+It refuses a patch spanning two blocks at that headroom and publishes a
+one-block header patch. A per-file sync failure fixture verifies credit loss,
+error reporting and retry for the affected grant, plus append and growth for
+unrelated grants in the same pool. A one-shot writeback error observed by
+unrelated growth still blocks publication after later syncs succeed and the
+store reopens. The fixture verifies that retirement releases the staging and
+a fresh reservation can publish the same part.
+A second fixture locks SQLite after a reopened reservation starts a
+writeback check. The lock prevents recording the sync error. The pending
+check still blocks publication after unlocking and reopening. Retirement
+remains available.
+A separate-pool fixture holds the spool lock while writing to the archive.
+Cap and headroom refusal preserve the original and the
+prior grant. Capacity recovery permits growth. Publication tests interrupt
+after durable intent on either side of archive installation and verify the
+recorded time, destination identities and denial of revoked routes on restart.
+They also verify a foreign destination name survives restart, its failed
+publication remains retryable, and unrelated grants and jobs remain available.
+Synthetic identity inputs exercise pool and subvolume boundaries and reopen
+a persisted Btrfs claim after a mount device-number change. A replacement
+still fails the ownership check. A missing birth time rejects the volume
+during open, before storage creates a staging file.
+An interrupted spool retirement fixture verifies that replay releases the
+reservation and preserves a foreign replacement. All fifteen fixtures passed
+in the focused offline development run
+`CARGO_NET_OFFLINE=true cargo test --locked --lib storage::media::tests::`.
+Live Btrfs remount behavior, NAS volume placement and playable media recovery
+require target evidence.
 
 The offline detector tests exercise the public API with generated grayscale
 frames and controlled timestamps. They cover static scenes, small noise and
