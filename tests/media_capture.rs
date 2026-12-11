@@ -146,9 +146,10 @@ fn video(unit: &Unit, segment_seconds: u32) -> Vec<(f64, bool)> {
         &unit.bytes,
     );
     assert_eq!(decoded.len(), packets.len() * 64);
+    let (frames, _) = decoded.as_chunks::<64>();
     measured
         .into_iter()
-        .zip(decoded.chunks_exact(64))
+        .zip(frames)
         .map(|(pts, pixels)| (pts, pixels[32] > 170))
         .collect()
 }
@@ -199,9 +200,8 @@ fn audio(units: &[&Unit], rate: u32) -> Vec<(f64, f64)> {
         ],
         &bytes,
     );
-    let mut samples = decoded
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]));
+    let (pairs, _) = decoded.as_chunks::<2>();
+    let mut samples = pairs.iter().copied().map(i16::from_le_bytes);
     let mut previous_end: Option<f64> = None;
     let mut envelope = Vec::new();
     for (index, unit) in units.iter().enumerate() {

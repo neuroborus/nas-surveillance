@@ -33,7 +33,8 @@ fn observe(detector: &mut Detector, time: u64, frame: &[u8]) -> Detection {
 
 fn patch(x: usize) -> [u8; PIXELS] {
     let mut scene = BASE;
-    for row in scene.chunks_exact_mut(WIDTH).skip(1).take(2) {
+    let (rows, _) = scene.as_chunks_mut::<WIDTH>();
+    for row in rows.iter_mut().skip(1).take(2) {
         row[x..x + 2].fill(140);
     }
     scene

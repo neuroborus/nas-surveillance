@@ -108,10 +108,39 @@ The separate probe of the imported capture component on the NAS used Debian
 Bookworm FFmpeg 5.1.9. ALSA produced valid AAC. No camera or grayscale frames
 cleared timestamp validation.
 
-The later timestamp correction (`da417cb`) passed camera and ALSA capture
-separately on Debian Bookworm and Ubuntu Noble. Integrating that correction
-and retesting on this branch remain pending. Service wiring and long-run
-A/V continuity still require verification.
+The later timestamp correction (`da417cb`) passed physical capture on Debian
+Bookworm with FFmpeg 5.1.9 and Ubuntu 24.04 with FFmpeg 6.1.1. Each run
+produced 150 video frames and 52 grayscale frames, with 182 and 183 AAC
+packets respectively. Debian Trixie with FFmpeg 7.1.6 produced AAC but
+accepted no video or grayscale and reached the 300 MiB memory ceiling.
+The cause of that trial's video failure remains undetermined.
+
+#### FFmpeg input option compatibility
+
+The initial Ubuntu 26.04 run of `da417cb` with FFmpeg 8.0.1-3ubuntu2
+produced 110 AAC packets and no video or grayscale. The camera reported
+`ProcessExit` on startup and all three reopens. A diagnostic retry found
+that FFmpeg 8 rejected the legacy decoder flag `-flags +drop_changed`.
+The value-less `-drop_changed -version` probe exited 1 and selected the
+legacy path. Both `-drop_changed 1 -version` and a one-frame synthetic
+transcode with the explicit value succeeded. A temporary wrapper supplied
+the value to the probe and camera input and produced 150 video frames,
+183 AAC packets and 52 grayscale samples on the NAS.
+
+The supervisor subsequently tested the exact reviewed correction
+(`88c1e41255933f1513608d82741445ce48ba59f5`), built with Rust 1.100.1
+and run without the wrapper. Both Ubuntu 26.04 (FFmpeg 8.0.1-3ubuntu2)
+and Ubuntu 24.04 (FFmpeg 6.1.1-3ubuntu5) produced 150 encoded H.264 frames
+and 183 AAC units, with 51 and 53 grayscale frames respectively. The
+first three H.264 units decoded independently on Ubuntu 26.04. Both runs
+released devices and returned scratch use to zero at stop. The disposable
+resources were removed and all six existing services stayed running.
+
+Official minimal Ubuntu 26.04 is preferred where verified. These short
+hardware probes establish component behavior. The supervising operator
+owns the corrected Capture API retest on the assembled revision after Runner
+releases the checkout. Integrated service acceptance remains pending.
+[Acceptance evidence](TESTING.md#acceptance-evidence)
 
 ## Isolated pilot
 

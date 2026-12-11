@@ -225,10 +225,27 @@ tries VA-API with a render node and falls back to software when FFmpeg
 identifies a hardware initialization or encoding failure. A source outage
 reopens with the same encoder. Explicit modes keep their selected encoder.
 The path uses CPU decode and shares those decoded frames with the detector.
-It uploads encoder frames to VA-API when selected. The native-copy probes have unresolved timestamp,
-framing and cut-safety issues. The imported capture path failed camera
-timestamp validation on Bookworm. The separately tested timing correction
-still needs integration and a target retest on this branch.
+It uploads encoder frames to VA-API when selected. Full hardware decode and
+scaling need equivalent timing, grayscale sampling and fallback. The
+native-copy probes have unresolved timestamp, framing and cut-safety issues.
+
+Before grayscale sampling or frame-rate conversion, a 90 kHz V4L2 timing gate
+discards zero, missing and implausible absolute timestamps during bounded
+startup. The gate checks every frame against the source clock and session
+origin. After the first plausible timestamp, it accepts strictly increasing
+timestamps with forward gaps up to three input frame periods, rounded up to
+whole ticks. It sends the first rejected frame to a diagnostic sink and
+discards subsequent frames in that attempt. Capture runs the device-free
+`-drop_changed 1 -version` probe within the startup deadline. If it succeeds,
+capture passes `-drop_changed 1` before the camera input so FFmpeg drops changed
+frames at the graph input. On probe rejection, capture uses
+`-reinit_filter 0 -flags +drop_changed` to drop changed frames in the decoder
+with filter reinitialization disabled. Both paths preserve the timing anchor
+and reset latch until reopen. Rust verifies accepted timestamps against the
+monotonic session clock, checks decoded frames against the configured
+dimensions and updates ingress progress only on accepted frame records.
+A timestamp reset reports one camera loss and one timestamp discontinuity
+before bounded recovery.
 [Device evidence](NAS_DISCOVERY.md#capture-component-probe-and-timing-correction)
 
 The GOP limit is the configured segment duration multiplied by output fps.
@@ -376,8 +393,11 @@ for an actual need.
 
 Use [NAS discovery](NAS_DISCOVERY.md) to record capabilities and conflicts before
 implementation. Short isolated probes established feasible VA-API encoding and
-ALSA capture. Qualify the integrated product capture path, stable device
-modes and long-run synchronization before fixing deployable defaults.
+ALSA capture. Official minimal Ubuntu 26.04 is preferred where verified.
+The reviewed FFmpeg correction passed isolated capture on Ubuntu 26.04 and
+24.04. Qualification of the assembled Capture API, stable device modes,
+long-run synchronization and the full service remains pending.
+[FFmpeg compatibility evidence](NAS_DISCOVERY.md#ffmpeg-input-option-compatibility)
 
 | Decision | Evidence needed |
 | --- | --- |

@@ -15,9 +15,13 @@ The [hosted Telegram transport](docs/ARCHITECTURE.md#hosted-telegram-transport)
 and [video preparation](docs/ARCHITECTURE.md#hosted-video-preparation) are
 available for integration. Service composition, recording finalization,
 Telegram command handling, storage lease and spool wiring, durable delivery,
-and Compose deployment remain pending. The separate capture timing fix still
-needs integration and a target retest on this branch. See the
-[target probe evidence](docs/NAS_DISCOVERY.md#container-probe-evidence).
+and Compose deployment remain pending.
+
+The library includes the V4L2 timing and FFmpeg 8 input fixes. The supervising
+operator's NAS retest of the assembled Capture API and integrated service
+acceptance remain pending.
+[Capture component evidence](docs/NAS_DISCOVERY.md#capture-component-probe-and-timing-correction)
+
 Startup settings and secret loading are available in the library. See the
 [configuration instructions](docs/ARCHITECTURE.md#startup-configuration).
 Application performance measurements are pending.

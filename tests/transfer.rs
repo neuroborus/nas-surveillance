@@ -212,7 +212,7 @@ fn decoded_video(path: &Path) -> Vec<u8> {
 }
 
 fn decoded_audio(path: &Path, duration: Duration) -> Vec<i16> {
-    run(ffmpeg().arg("-i").arg(path).args([
+    let decoded = run(ffmpeg().arg("-i").arg(path).args([
         "-map",
         "0:a:0",
         "-t",
@@ -225,10 +225,9 @@ fn decoded_audio(path: &Path, duration: Duration) -> Vec<i16> {
         "s16le",
         "pipe:1",
     ]))
-    .stdout
-    .chunks_exact(2)
-    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-    .collect()
+    .stdout;
+    let (pairs, _) = decoded.as_chunks::<2>();
+    pairs.iter().copied().map(i16::from_le_bytes).collect()
 }
 
 fn presented_audio_samples(path: &Path) -> usize {

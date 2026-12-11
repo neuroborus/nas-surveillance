@@ -66,6 +66,19 @@ decoding, MPEG-TS and ADTS streams, and raw grayscale and PCM output. Missing
 required tools block the media gate. The regular workspace gate leaves media
 cases ignored and requires neither tool.
 
+The gate runs the ignored `camera::tests::v4l2_` unit regressions before the
+capture and recording suites. Generated absolute timestamps drive the
+production V4L2 gate without devices. The cases cover startup rejection of
+zero, missing and implausible timestamps, jitter and dropped-frame gaps,
+the three-period cap at 30 and 1 fps, and reset latching before both media
+branches. A capture fixture checks video and grayscale timing against AAC
+at startup and after reopen, then checks interruption and release after a
+stall, including revocation of held leases. A generated H.264 format switch
+exercises the installed FFmpeg frame-change policy and checks that the graph
+stays latched after a reset.
+The regular workspace tests also cover the unanchored deadline, reset record
+parsing and the exact modern and legacy input arguments using offline probes.
+
 The transfer suite runs serially after capture and recording. It requires
 FFmpeg and FFprobe 6.1 or later with the `fd` protocol, libx264 and AAC, a
 Linux workspace filesystem that supports `O_TMPFILE`, and `sha256sum` for
@@ -230,12 +243,16 @@ reproduction procedure, and sanitized evidence. Keep workstation tests distinct
 from live target receipts and distinguish measured results from spec targets.
 The [measurements plan](MEASUREMENTS.md) covers the target resource scenarios.
 
-The synthetic results above are from the accepted source components. In the
-older Bookworm NAS probe, ALSA produced valid AAC and no camera or grayscale
-frames cleared timestamp validation. The separate `da417cb` fix passed camera
-and ALSA capture on Bookworm and Ubuntu Noble. Integration and retest on this
-branch remain pending.
-[Capture component probe](NAS_DISCOVERY.md#capture-component-probe-and-timing-correction)
+The synthetic results above are from the accepted source components. The
+original Bookworm NAS probe produced valid AAC but no camera frames cleared
+timestamp validation. The timing correction passed capture on Bookworm and
+Ubuntu 24.04. Its initial Ubuntu 26.04 run failed V4L2 startup because FFmpeg 8
+rejected the legacy decoder flag. A wrapper-assisted hardware probe succeeded
+with the explicit argument value, and the exact reviewed FFmpeg correction
+later passed component capture on Ubuntu 26.04 and 24.04 without the wrapper.
+The supervising operator's corrected Capture API retest on the assembled
+revision remains pending after Runner releases the checkout.
+[FFmpeg compatibility evidence](NAS_DISCOVERY.md#ffmpeg-input-option-compatibility)
 
 In a separate, owner-authorized live probe on 2026-12-11, the supervising
 operator verified `BotClient::send_video`. Hosted Telegram accepted a

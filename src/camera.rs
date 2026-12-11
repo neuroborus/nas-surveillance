@@ -41,6 +41,68 @@ const SOURCE_CLOCK_TOLERANCE: Duration = Duration::from_millis(250);
 const MAX_READ: usize = 64 * 1024;
 const REOPEN_BACKOFF_MS: [u64; 3] = [100, 200, 400];
 
+fn video_gap_limit(input_fps: u32) -> i64 {
+    i64::from((3 * CLOCK as u32).div_ceil(input_fps))
+}
+
+fn v4l2_decode_options(
+    command: &mut Command,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<(), SourceFailure> {
+    // Probe the installed CLI switch without opening a device.
+    const DROP_CHANGED_ARGS: [&str; 2] = ["-drop_changed", "1"];
+    let mut probe = ReapedChild(
+        Command::new(command.get_program())
+            .args(DROP_CHANGED_ARGS)
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| SourceFailure::Unavailable)?,
+    );
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(SourceFailure::Unavailable);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(SourceFailure::Timeout);
+        }
+        if let Some(status) = probe.0.try_wait().map_err(|_| SourceFailure::ProcessExit)? {
+            // The newer input option drops changed frames instead of
+            // rebuilding the graph. The legacy decoder option drops them
+            // before graph input, with automatic reinitialization disabled.
+            if status.success() {
+                command.args(DROP_CHANGED_ARGS);
+            } else {
+                command.args(["-reinit_filter", "0", "-flags", "+drop_changed"]);
+            }
+            return Ok(());
+        }
+        thread::sleep(remaining.min(POLL));
+    }
+}
+
+fn v4l2_timing(origin: i64, input_fps: u32, timeout: Duration) -> String {
+    let future = CLOCK / 4;
+    let past = ticks(timeout, CLOCK) + future;
+    let gap = video_gap_limit(input_fps);
+    // time(0) is realtime in seconds, just like V4L2's absolute clock.
+    // Register 0 latches the first rejection after an anchor. A return of
+    // 0 drops the frame, 1 selects the media path, and 2 selects diagnostics.
+    format!(
+        "[clock]select=n=2:e='if(ld(0),0,\
+         st(1,gt(pts,0)*gte(pts,{origin})*between(pts-time(0)*{CLOCK},-{past},{future}));\
+         if(isnan(prev_selected_pts),ld(1),\
+         if(ld(1)*between(pts-prev_selected_pts,1,{gap}),1,st(0,1)+1)))'\
+         [anchored][reset];\
+         [reset]showinfo@reset=checksum=0,nullsink;\
+         [anchored]setpts=PTS-{origin}[accepted];"
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureError {
     AlreadyActive,
@@ -390,6 +452,8 @@ impl<'a> Capture<'a> {
                 synthetic,
                 timeout,
                 segment_limit,
+                #[cfg(test)]
+                timing_fixture: None,
             })?;
         }
         session.spawn(Worker {
@@ -407,6 +471,8 @@ impl<'a> Capture<'a> {
             synthetic,
             timeout,
             segment_limit,
+            #[cfg(test)]
+            timing_fixture: None,
         })?;
         Ok(session)
     }
@@ -855,7 +921,7 @@ impl Draft {
         if additional != 0 {
             self.scratch
                 .used
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     used.checked_add(additional)
                         .filter(|&total| total <= self.scratch.limit)
                 })
@@ -921,6 +987,8 @@ struct Worker {
     synthetic: Option<SyntheticInput>,
     timeout: Duration,
     segment_limit: u64,
+    #[cfg(test)]
+    timing_fixture: Option<tests::TimingFixture>,
 }
 
 impl Worker {
@@ -1125,6 +1193,9 @@ impl<'a> Attempt<'a> {
                 Processor::Audio(AudioOutput::new(config.sample_rate_hz))
             }
         };
+        if self.worker.cancelled() {
+            return Ok(());
+        }
         let child = process.insert(ReapedChild(
             command
                 .stdin(Stdio::null())
@@ -1237,52 +1308,59 @@ impl<'a> Attempt<'a> {
         self.worker.shared.epoch.elapsed()
     }
 
-    fn ingress(
+    fn check_ingress_time(&self, pts: i64, rate: i64) -> Result<(), SourceFailure> {
+        let session_time = ticks(self.elapsed(), rate);
+        let tolerance = ticks(SOURCE_CLOCK_TOLERANCE, rate);
+        if pts < -tolerance
+            || pts > session_time + tolerance
+            || session_time - pts > ticks(self.worker.timeout, rate) + tolerance
+        {
+            return Err(SourceFailure::TimestampReset);
+        }
+        Ok(())
+    }
+
+    fn video_ingress(&mut self, pts: i64, input_fps: u32) -> Result<(), SourceFailure> {
+        self.check_ingress_time(pts, CLOCK)?;
+        if self.ingress.is_some_and(|(previous, _, _)| {
+            pts <= previous || pts - previous > video_gap_limit(input_fps)
+        }) {
+            return Err(SourceFailure::TimestampReset);
+        }
+        self.ingress = Some((pts, 0, Instant::now()));
+        Ok(())
+    }
+
+    fn audio_ingress(
         &mut self,
         pts: i64,
         samples: i64,
         rate: i64,
         slack: i64,
     ) -> Result<(), SourceFailure> {
-        let session_time = ticks(self.elapsed(), rate);
-        let tolerance = ticks(SOURCE_CLOCK_TOLERANCE, rate);
-        if pts < -tolerance
-            || pts > session_time + tolerance
-            || session_time - pts > ticks(self.worker.timeout, rate) + tolerance
-            || self.ingress.is_some_and(|(previous, count, _)| {
-                let delta = pts - previous;
-                delta <= 0 || (delta - count).abs() > slack
-            })
-        {
+        self.check_ingress_time(pts, rate)?;
+        if self.ingress.is_some_and(|(previous, count, _)| {
+            let delta = pts - previous;
+            delta <= 0 || (delta - count).abs() > slack
+        }) {
             return Err(SourceFailure::TimestampReset);
         }
         self.ingress = Some((pts, samples, Instant::now()));
         Ok(())
     }
 
-    fn time_filter(
-        &self,
-        rate: i64,
-        synthetic_start: Option<Duration>,
-        drift_ppm: i32,
-    ) -> Result<String, SourceFailure> {
-        if let Some(start) = synthetic_start {
-            let offset = ticks(start, rate);
-            let scale = 1.0 + f64::from(drift_ppm) / 1_000_000.0;
-            Ok(format!("round((PTS-STARTPTS)*{scale:.6})+{offset}"))
-        } else {
-            // Pair realtime with a monotonic midpoint. Each source open,
-            // including recovery, uses the same session Instant as origin.
-            let before = self.elapsed();
-            let realtime = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| SourceFailure::TimestampReset)?;
-            let after = self.elapsed();
-            let origin = realtime
-                .checked_sub(before + (after - before) / 2)
-                .ok_or(SourceFailure::TimestampReset)?;
-            Ok(format!("PTS-{}", ticks(origin, rate)))
-        }
+    fn clock_origin(&self, rate: i64) -> Result<i64, SourceFailure> {
+        // Pair realtime with a monotonic midpoint. Each source open,
+        // including recovery, uses the same session Instant as origin.
+        let before = self.elapsed();
+        let realtime = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| SourceFailure::TimestampReset)?;
+        let after = self.elapsed();
+        let origin = realtime
+            .checked_sub(before + (after - before) / 2)
+            .ok_or(SourceFailure::TimestampReset)?;
+        Ok(ticks(origin, rate))
     }
 
     fn video_command(
@@ -1291,12 +1369,18 @@ impl<'a> Attempt<'a> {
         config: &VideoConfig,
         gray_fd: RawFd,
     ) -> Result<(), SourceFailure> {
+        #[cfg(test)]
+        if matches!(
+            self.worker.timing_fixture,
+            Some(tests::TimingFixture::Video)
+        ) {
+            return tests::video_fixture(self, command, config, gray_fd);
+        }
+
         let camera = &config.camera;
-        let detector = config.detector;
         let mut actual_encoder = config.encoder;
         let mut miss_first_cut = false;
-        let mut synthetic_start = None;
-        if let Some(input) = self.worker.synthetic {
+        let timing = if let Some(input) = self.worker.synthetic {
             let mut length = if self.generation == 1 {
                 input.video.first_run
             } else {
@@ -1321,7 +1405,6 @@ impl<'a> Attempt<'a> {
             }
             actual_encoder = VideoEncoder::Software;
             let start = self.elapsed();
-            synthetic_start = Some(start);
             let mut graph = format!(
                 "color=c=black:s={}x{}:r={},drawbox=color=white:t=fill:enable='lt(mod(t+{:.9},1),0.24)'",
                 camera.width,
@@ -1341,6 +1424,10 @@ impl<'a> Attempt<'a> {
                 "-i",
                 &graph,
             ]);
+            format!(
+                "[0:v]settb=1/{CLOCK},setpts=PTS-STARTPTS+{}[accepted];",
+                ticks(start, CLOCK)
+            )
         } else {
             if actual_encoder == VideoEncoder::Vaapi {
                 let device = config
@@ -1353,6 +1440,7 @@ impl<'a> Attempt<'a> {
                 InputFormat::H264 => "h264",
                 InputFormat::Mjpeg => "mjpeg",
             };
+            v4l2_decode_options(command, self.deadline, &self.worker.shared.cancelled)?;
             command
                 .args([
                     "-probesize",
@@ -1374,29 +1462,48 @@ impl<'a> Attempt<'a> {
                     "-i",
                 ])
                 .arg(&camera.device);
-        }
-        let time = self.time_filter(CLOCK, synthetic_start, 0)?;
+            let gate = v4l2_timing(
+                self.clock_origin(CLOCK)?,
+                camera.input_fps,
+                self.worker.timeout,
+            );
+            format!("[0:v]settb=1/{CLOCK}[clock];{gate}")
+        };
+        Self::video_outputs(
+            command,
+            config,
+            gray_fd,
+            actual_encoder,
+            miss_first_cut,
+            &timing,
+        );
+        Ok(())
+    }
+
+    fn video_outputs(
+        command: &mut Command,
+        config: &VideoConfig,
+        gray_fd: RawFd,
+        encoder: VideoEncoder,
+        miss_first_cut: bool,
+        timing: &str,
+    ) {
+        let detector = config.detector;
         let period =
             (detector.min_sample_period.as_nanos() * CLOCK as u128).div_ceil(1_000_000_000);
-        let upload = match actual_encoder {
+        let upload = match encoder {
             VideoEncoder::Software => "format=yuv420p",
             VideoEncoder::Vaapi => "format=nv12,hwupload@capture",
         };
         let filters = format!(
-            "[0:v]settb=1/{CLOCK},setpts='{time}',showinfo@ingress=checksum=0,split[encode][sample];\
+            "{timing}[accepted]showinfo@ingress=checksum=0,split[encode][sample];\
              [encode]fps=fps={}:round=up,{upload}[video];\
              [sample]select='isnan(prev_selected_pts)+gte(pts-prev_selected_pts,{period})',\
              scale={}:{}:flags=area,format=gray,showinfo@gray=checksum=0[gray]",
-            camera.output_fps, detector.width, detector.height
+            config.camera.output_fps, detector.width, detector.height
         );
         command.args(["-filter_complex", &filters, "-map", "[video]"]);
-        encoding::video_encoder(
-            command,
-            actual_encoder,
-            config.bitrate,
-            config.gop,
-            miss_first_cut,
-        );
+        encoding::video_encoder(command, encoder, config.bitrate, config.gop, miss_first_cut);
         encoding::transport_output(command);
         command.args([
             "-map",
@@ -1411,7 +1518,6 @@ impl<'a> Attempt<'a> {
             "rawvideo",
             &format!("pipe:{gray_fd}"),
         ]);
-        Ok(())
     }
 
     fn audio_command(
@@ -1422,6 +1528,11 @@ impl<'a> Attempt<'a> {
         let rate = i64::from(config.sample_rate_hz);
         let (start, drift) = if let Some(input) = self.worker.synthetic {
             let start = self.elapsed();
+            #[cfg(test)]
+            let start = match self.worker.timing_fixture {
+                Some(tests::TimingFixture::Audio(start)) => start,
+                _ => start,
+            };
             let drift = input.audio_clock_ppm;
             let scale = 1.0 + f64::from(drift) / 1_000_000.0;
             let mut graph = format!(
@@ -1457,7 +1568,13 @@ impl<'a> Attempt<'a> {
             ]);
             (None, 0)
         };
-        let time = self.time_filter(rate, start, drift)?;
+        let time = if let Some(start) = start {
+            let offset = ticks(start, rate);
+            let scale = 1.0 + f64::from(drift) / 1_000_000.0;
+            format!("round((PTS-STARTPTS)*{scale:.6})+{offset}")
+        } else {
+            format!("PTS-{}", self.clock_origin(rate)?)
+        };
         let filters = format!(
             "asettb=1/{rate},asetpts='{time}',ashowinfo@ingress,\
              aresample={rate}:async={}:min_comp=0.002:min_hard_comp=3600:comp_duration=1:max_soft_comp=0.01,\
@@ -1667,8 +1784,13 @@ impl Pipes {
                     if !self.oversized
                         && let Ok(line) = std::str::from_utf8(&self.line)
                     {
-                        if line.starts_with("[showinfo@ingress ")
-                            && let Some(pts) = field(line, " pts:")
+                        if line.starts_with("[showinfo@reset ")
+                            && frame_pts(line)
+                                .is_some_and(|pts| pts == "NOPTS" || pts.parse::<i64>().is_ok())
+                        {
+                            return Err(SourceFailure::TimestampReset);
+                        } else if line.starts_with("[showinfo@ingress ")
+                            && let Some(pts) = frame_pts(line).and_then(|pts| pts.parse().ok())
                         {
                             let TrackConfig::Video(config) = &attempt.worker.config else {
                                 return Err(SourceFailure::InvalidOutput);
@@ -1681,8 +1803,7 @@ impl Pipes {
                             {
                                 return Err(SourceFailure::InvalidOutput);
                             }
-                            let step = CLOCK / i64::from(config.camera.input_fps);
-                            attempt.ingress(pts, step, CLOCK, (step / 2).max(CLOCK / 125))?;
+                            attempt.video_ingress(pts, config.camera.input_fps)?;
                         } else if line.starts_with("[ashowinfo@ingress ")
                             && let (Some(pts), Some(samples)) =
                                 (field(line, " pts:"), field(line, " nb_samples:"))
@@ -1694,9 +1815,14 @@ impl Pipes {
                                 .filter(|&rate| rate > 0)
                                 .ok_or(SourceFailure::InvalidOutput)?;
                             let samples = rounded(samples * output.rate(), rate);
-                            attempt.ingress(pts, samples, output.rate(), output.rate() / 25)?;
+                            attempt.audio_ingress(
+                                pts,
+                                samples,
+                                output.rate(),
+                                output.rate() / 25,
+                            )?;
                         } else if line.starts_with("[showinfo@gray ")
-                            && let Some(pts) = field(line, " pts:")
+                            && let Some(pts) = frame_pts(line).and_then(|pts| pts.parse().ok())
                         {
                             self.gray
                                 .as_mut()
@@ -1806,6 +1932,19 @@ fn value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 
 fn field(line: &str, name: &str) -> Option<i64> {
     value(line, name)?.parse().ok()
+}
+
+fn frame_pts(line: &str) -> Option<&str> {
+    let (_, record) = line.split_once("] ")?;
+    let (frame, pts) = record
+        .strip_prefix("n:")?
+        .trim_start()
+        .split_once(char::is_whitespace)?;
+    frame.parse::<u64>().ok()?;
+    pts.trim_start()
+        .strip_prefix("pts:")?
+        .split_whitespace()
+        .next()
 }
 
 enum Processor {
@@ -2195,7 +2334,521 @@ impl AudioOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::{SourceFailure, vaapi_failure};
+    use super::*;
+
+    pub(super) enum TimingFixture {
+        Video,
+        Audio(Duration),
+    }
+
+    const FIRST_VIDEO_PTS: [i64; 2] = [10_170, 153_270];
+    const AUDIO_START: Duration = Duration::from_millis(87);
+
+    pub(super) fn video_fixture(
+        attempt: &Attempt<'_>,
+        command: &mut Command,
+        config: &VideoConfig,
+        gray_fd: RawFd,
+    ) -> Result<(), SourceFailure> {
+        let origin = attempt.clock_origin(CLOCK)?;
+        let (source, pts) = match attempt.generation {
+            1 => (
+                "testsrc2=s=160x90:r=30",
+                format!(
+                    "if(eq(N,0),0,if(eq(N,43),NAN,{origin}+{}+(N-1)*3000))",
+                    FIRST_VIDEO_PTS[0]
+                ),
+            ),
+            // Pause frame delivery after regular frames while the source stays open.
+            2 => (
+                "testsrc2=s=160x90:r=30,setpts='PTS+60/TB*gte(N,39)'",
+                format!("{origin}+{}+N*3000", FIRST_VIDEO_PTS[1]),
+            ),
+            _ => return Err(SourceFailure::Unavailable),
+        };
+        command.args(["-f", "lavfi", "-i", source]);
+        let gate = v4l2_timing(origin, config.camera.input_fps, attempt.worker.timeout);
+        let timing = format!("[0:v]realtime=limit=90,settb=1/{CLOCK},setpts='{pts}'[clock];{gate}");
+        Attempt::video_outputs(
+            command,
+            config,
+            gray_fd,
+            VideoEncoder::Software,
+            false,
+            &timing,
+        );
+        Ok(())
+    }
+
+    fn gate_probe_graph(pts: &str, gate: &str) -> String {
+        format!(
+            "[0:v]settb=1/{CLOCK},setpts='{pts}'[clock];{gate}\
+             [accepted]split[gray][encode];\
+             [gray]showinfo@gray_probe=checksum=0,nullsink;\
+             [encode]showinfo@encode_probe=checksum=0[output]"
+        )
+    }
+
+    fn probe_pts<'a>(stderr: &'a str, tag: &'a str) -> impl Iterator<Item = &'a str> {
+        stderr
+            .lines()
+            .filter(move |line| line.starts_with(tag))
+            .filter_map(frame_pts)
+    }
+
+    fn assert_branch_pts(stderr: &str, expected: &[i64]) {
+        for tag in ["[showinfo@gray_probe ", "[showinfo@encode_probe "] {
+            let actual: Vec<i64> = probe_pts(stderr, tag)
+                .map(|pts| pts.parse().unwrap())
+                .collect();
+            assert_eq!(actual, expected, "{stderr}");
+        }
+    }
+
+    fn gate_records(input_fps: u32, source_pts: &[&str], accepted: &[i64], reset: Option<&str>) {
+        let realtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let origin = ticks(realtime - Duration::from_secs(10), CLOCK);
+        let pts =
+            source_pts
+                .iter()
+                .enumerate()
+                .rev()
+                .fold("NAN".to_owned(), |rest, (index, time)| {
+                    let time = time.replace("origin", &origin.to_string());
+                    format!("if(eq(N,{index}),{time},{rest})")
+                });
+        let gate = v4l2_timing(origin, input_fps, Duration::from_secs(15));
+        let graph = gate_probe_graph(&pts, &gate);
+        let input = format!(
+            "color=s=32x32:r={input_fps},trim=end_frame={}",
+            source_pts.len()
+        );
+        let output = encoding::ffmpeg()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                &input,
+                "-filter_complex",
+                &graph,
+                "-map",
+                "[output]",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_branch_pts(&stderr, accepted);
+        let expected = reset.map(|pts| {
+            pts.strip_prefix("origin+").map_or_else(
+                || pts.to_owned(),
+                |offset| (origin + offset.parse::<i64>().unwrap()).to_string(),
+            )
+        });
+        assert_eq!(
+            probe_pts(&stderr, "[showinfo@reset ").collect::<Vec<_>>(),
+            expected.as_deref().into_iter().collect::<Vec<_>>(),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn v4l2_gate_routes_only_anchored_bounded_frames() {
+        let accepted = [180_000, 182_517, 186_105, 192_219, 199_064, 208_064];
+        let too_far = "origin+217065";
+        // The rejected frame's record retains its absolute PTS. Later
+        // otherwise-valid frames cannot restart the latched attempt.
+        gate_records(
+            30,
+            &[
+                "0",
+                "NAN",
+                "origin-1",
+                "origin+9000000",
+                "origin+180000",
+                "origin+182517",
+                "origin+186105",
+                "origin+192219",
+                "origin+199064",
+                "origin+208064",
+                too_far,
+                "origin+211064",
+            ],
+            &accepted,
+            Some(too_far),
+        );
+        gate_records(
+            1,
+            &[
+                "origin+180000",
+                "origin+450000",
+                "origin+720001",
+                "origin+540000",
+            ],
+            &[180_000, 450_000],
+            Some("origin+720001"),
+        );
+        for rejected in ["NAN", "origin+179999", "origin+9000000"] {
+            gate_records(
+                30,
+                &["0", "origin+180000", rejected, "origin+183000"],
+                &[180_000],
+                Some(if rejected == "NAN" { "NOPTS" } else { rejected }),
+            );
+        }
+        gate_records(
+            1,
+            &["origin+900000", "origin+1160000", "origin+903000"],
+            &[900_000],
+            Some("origin+1160000"),
+        );
+        gate_records(30, &["0", "NAN", "origin-1", "origin+9000000"], &[], None);
+    }
+
+    #[test]
+    fn v4l2_frame_change_options_follow_cli_support() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let probe = target.join(format!("frame-change-probe-{}", std::process::id()));
+        let mut script = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&probe)
+            .unwrap();
+        script
+            .write_all(
+                br#"#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = "-drop_changed" ] &&
+    [ "$2" = "1" ] && [ "$3" = "-version" ]
+"#,
+            )
+            .unwrap();
+        drop(script);
+
+        let mut modern = Command::new(&probe);
+        let result = v4l2_decode_options(
+            &mut modern,
+            Instant::now() + Duration::from_secs(2),
+            &AtomicBool::new(false),
+        );
+        std::fs::remove_file(probe).unwrap();
+        result.unwrap();
+        assert!(modern.get_args().eq(["-drop_changed", "1"]));
+
+        let mut legacy = Command::new("false");
+        v4l2_decode_options(
+            &mut legacy,
+            Instant::now() + Duration::from_secs(2),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let expected = ["-reinit_filter", "0", "-flags", "+drop_changed"];
+        assert!(legacy.get_args().eq(expected));
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and libx264"]
+    fn v4l2_format_change_cannot_rebuild_the_timing_gate() {
+        let mut h264 = Vec::new();
+        for format in ["yuv420p", "yuv444p"] {
+            let output = encoding::ffmpeg()
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=s=32x32:r=30",
+                    "-frames:v",
+                    "5",
+                    "-c:v",
+                    "libx264",
+                    "-threads:v",
+                    "1",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-pix_fmt",
+                    format,
+                    "-f",
+                    "h264",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            h264.extend(output.stdout);
+        }
+
+        let realtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let origin = ticks(realtime - Duration::from_secs(2), CLOCK);
+        let gate = v4l2_timing(origin, 30, Duration::from_secs(5));
+        let valid_pts = [180_000, 183_000, 186_000, 189_000, 192_000];
+        for (pts, expected, reset) in [
+            ("PTS", &valid_pts[..], None),
+            ("if(eq(PTS,6000),NAN,PTS)", &valid_pts[..2], Some("NOPTS")),
+        ] {
+            let graph = gate_probe_graph(&format!("{origin}+180000+{pts}"), &gate);
+            let mut command = encoding::ffmpeg();
+            v4l2_decode_options(
+                &mut command,
+                Instant::now() + Duration::from_secs(2),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let mut child = command
+                .args([
+                    "-threads",
+                    "2",
+                    "-f",
+                    "h264",
+                    "-i",
+                    "pipe:0",
+                    "-filter_complex",
+                    &graph,
+                    "-map",
+                    "[output]",
+                    "-fps_mode",
+                    "passthrough",
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&h264).unwrap();
+            let output = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_branch_pts(&stderr, expected);
+            assert_eq!(
+                probe_pts(&stderr, "[showinfo@reset ").collect::<Vec<_>>(),
+                reset.as_slice(),
+                "{stderr}"
+            );
+            assert_eq!(
+                stderr
+                    .lines()
+                    .filter(|line| {
+                        line.starts_with("[showinfo@reset ") && line.contains("] config in ")
+                    })
+                    .count(),
+                1,
+                "{stderr}"
+            );
+        }
+    }
+
+    fn fixture_worker() -> Worker {
+        let config = VideoConfig {
+            camera: CameraSettings {
+                device: "/unused".into(),
+                input_format: InputFormat::H264,
+                width: 160,
+                height: 90,
+                input_fps: 30,
+                output_fps: 15,
+                startup_timeout_seconds: 2,
+            },
+            detector: DetectorConfig {
+                width: 64,
+                height: 36,
+                pixel_threshold: 20,
+                min_changed_pixels: 40,
+                min_sample_period: Duration::from_millis(200),
+                max_sample_interval: Duration::from_secs(1),
+                confirmation_time: Duration::from_millis(200),
+                stabilization_time: Duration::from_secs(10),
+                background_time_constant: Duration::from_secs(30),
+            },
+            encoder: VideoEncoder::Software,
+            render_device: None,
+            fallback: false,
+            gop: 15,
+            bitrate: 300,
+        };
+        let scratch = Arc::new(Scratch::new(None, 8 * 1024 * 1024).unwrap());
+        Worker {
+            shared: Arc::new(Shared {
+                epoch: Instant::now() - Duration::from_millis(225),
+                cancelled: AtomicBool::new(false),
+                revoked: AtomicBool::new(false),
+                queue_limits: [8, 256],
+                inner: Mutex::new(State::new(true, config.encoder, Arc::clone(&scratch))),
+            }),
+            scratch,
+            config: TrackConfig::Video(config),
+            synthetic: None,
+            timeout: Duration::from_secs(2),
+            segment_limit: 1024 * 1024,
+            timing_fixture: Some(TimingFixture::Video),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn v4l2_fixture_preserves_first_timestamps_and_recovers() {
+        let video = fixture_worker();
+        let shared = Arc::clone(&video.shared);
+        let scratch = Arc::downgrade(&video.scratch);
+        let mut session = CaptureSession {
+            shared: Arc::clone(&shared),
+            workers: Vec::new(),
+            video_publication_wait: Duration::ZERO,
+        };
+        session
+            .spawn(Worker {
+                shared,
+                scratch: Arc::clone(&video.scratch),
+                config: TrackConfig::Audio(AudioSettings {
+                    enabled: true,
+                    device: "/unused".into(),
+                    sample_rate_hz: 16_000,
+                    bitrate_kbps: 64,
+                }),
+                synthetic: Some(SyntheticInput::default()),
+                timeout: video.timeout,
+                segment_limit: video.segment_limit,
+                timing_fixture: Some(TimingFixture::Audio(AUDIO_START)),
+            })
+            .unwrap();
+        session.spawn(video).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut samples = [None; 2];
+        let mut fragments = [None, None];
+        let mut audio_priming = None;
+        let mut first_playable_audio = None;
+        let mut events = Vec::new();
+        loop {
+            while let Some(event) = session.take_event() {
+                events.push(event);
+            }
+            if let Some(sample) = session.take_gray()
+                && let Some(first) = samples.get_mut(sample.generation as usize - 1)
+            {
+                first.get_or_insert(sample.timestamp.as_nanos() as i64);
+            }
+            while let Some(unit) = session.take_unit() {
+                let info = unit.info();
+                match info.codec {
+                    Codec::H264 { .. } if info.timing.generation <= 2 => {
+                        fragments[info.timing.generation as usize - 1].get_or_insert(unit);
+                    }
+                    Codec::AacLc {
+                        priming, format, ..
+                    } if info.timing.generation == 1 => {
+                        if priming > 0 {
+                            assert_eq!(i64::from(priming), AAC_SAMPLES);
+                            assert!(info.timing.playable_duration.is_zero());
+                            audio_priming.get_or_insert(
+                                info.timing.presentation_ns
+                                    + nanos(i64::from(priming), i64::from(format.sample_rate_hz)),
+                            );
+                        } else {
+                            first_playable_audio.get_or_insert(info.timing.presentation_ns);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if events.iter().any(|event| {
+                event.source == Source::Camera
+                    && event.generation == 2
+                    && event.kind == EventKind::Lost(SourceFailure::Timeout)
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{:?}, {events:?}",
+                session.status()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let audio_start = AUDIO_START.as_nanos() as i64;
+        assert_eq!(audio_priming, Some(audio_start));
+        assert_eq!(first_playable_audio, Some(audio_start));
+        // The source PTS round up to frames 2 and 26 on the 15 fps grid.
+        for (index, (source_pts, frame)) in FIRST_VIDEO_PTS.into_iter().zip([2, 26]).enumerate() {
+            let sample_time = nanos(source_pts, CLOCK);
+            let fragment_time = nanos(frame, 15);
+            assert_eq!(
+                samples[index].unwrap() - audio_start,
+                sample_time - audio_start
+            );
+            let info = fragments[index].as_ref().unwrap().info();
+            assert_eq!(
+                info.timing.presentation_ns - audio_start,
+                fragment_time - audio_start
+            );
+            assert_eq!(info.timing.decode_ns, fragment_time);
+        }
+        for (generation, kind) in [
+            (1, EventKind::Started),
+            (1, EventKind::Lost(SourceFailure::TimestampReset)),
+            (1, EventKind::Discontinuity(Gap::TimestampReset)),
+            (2, EventKind::Recovered),
+            (2, EventKind::Lost(SourceFailure::Timeout)),
+            (2, EventKind::Discontinuity(Gap::SourceInterrupted)),
+        ] {
+            let matching: Vec<_> = events
+                .iter()
+                .filter(|event| event.source == Source::Camera && event.kind == kind)
+                .map(|event| (event.generation, event.occurrences))
+                .collect();
+            assert_eq!(matching, [(generation, 1)], "{kind:?}: {events:?}");
+        }
+        session.stop().unwrap();
+        assert!(scratch.upgrade().is_none());
+        assert_eq!(session.status().scratch_used, 0);
+        assert!(session.take_gray().is_none());
+        assert!(session.take_unit().is_none());
+        for unit in fragments.into_iter().flatten() {
+            assert_eq!(
+                unit.read_at(0, &mut [0]).unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[test]
+    fn v4l2_unanchored_watchdog_keeps_its_original_deadline() {
+        let worker = fixture_worker();
+        let mut attempt = Attempt::new(&worker, 1, 0);
+        for metadata in [
+            "[showinfo@reset @ 0x1234] config in time_base: 1/90000, frame_rate: 30/1",
+            "[showinfo@reset @ 0x1234] color_range:unknown color_space:unknown",
+            "[showinfo@reset @ 0x1234] side data: pts: NOPTS",
+            "[showinfo@reset @ 0x1234] n: x pts: NOPTS",
+        ] {
+            assert_eq!(frame_pts(metadata), None);
+        }
+        assert_eq!(
+            frame_pts("[showinfo@reset @ 0x1234] n:   0 pts:  NOPTS"),
+            Some("NOPTS")
+        );
+        assert_eq!(
+            frame_pts("[showinfo@reset @ 0x1234] n:   0 pts:      0"),
+            Some("0")
+        );
+        assert!(attempt.ingress.is_none());
+        assert_eq!(attempt.check_deadline(), Ok(()));
+        attempt.deadline = Instant::now() - Duration::from_secs(1);
+        assert_eq!(attempt.check_deadline(), Err(SourceFailure::Timeout));
+    }
 
     #[test]
     fn vaapi_diagnostics_distinguish_hardware_and_source_failures() {
