@@ -83,9 +83,9 @@ pub struct Detector {
     state: State,
 }
 
-impl Detector {
-    /// Validates configuration and allocates all image storage.
-    pub fn new(config: DetectorConfig) -> Result<Self, ConfigError> {
+impl DetectorConfig {
+    pub(crate) fn validated_pixels(self) -> Result<usize, ConfigError> {
+        let config = self;
         if config.width == 0 || config.height == 0 {
             return Err(ConfigError::InvalidDimensions);
         }
@@ -119,6 +119,14 @@ impl Detector {
             return Err(ConfigError::InvalidBackgroundTimeConstant);
         }
 
+        Ok(pixels)
+    }
+}
+
+impl Detector {
+    /// Validates configuration and allocates all image storage.
+    pub fn new(config: DetectorConfig) -> Result<Self, ConfigError> {
+        let pixels = config.validated_pixels()?;
         Ok(Self {
             config,
             background: vec![0.0; pixels],

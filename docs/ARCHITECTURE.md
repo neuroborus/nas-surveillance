@@ -2,7 +2,7 @@
 
 ## Status
 
-The dependency-free Rust library models offline control and lifecycle
+The Rust library models offline control and lifecycle
 transitions and detects significant changes in reduced grayscale frames. The
 executable, storage, media and Telegram adapters are pending. Deployment and
 application performance remain unverified.
@@ -19,6 +19,38 @@ application performance remain unverified.
 | Interface boundary | The core owns typed control commands/results, media handles and event/notification delivery contracts independent of the interface. Authorized delivery jobs run independently of capture and recording. |
 | Telegram adapter | First required interface. Long polling translates commands and callbacks to typed control operations. Adapter-specific transfer segmentation preserves the local original. |
 | Deployment | No published ports or privileged container. Limit device and filesystem grants to the validated requirements, and run as a non-root identity where supported. |
+
+## Startup configuration
+
+Copy [config.example.toml](../config.example.toml) to the ignored
+`config.local.toml`. Complete the actor/route pairs and delivery routes with
+verified private-chat identifiers. The shipped example fails startup until
+both lists are populated. Control compares exact pairs. A delivery route
+grants eligibility for automatic delivery only. The runtime adapter
+must verify identities and chat privacy before forwarding requests or sending
+media. See the [reviewed requirements](product/REQUIREMENTS.md#configuration-interpretations).
+
+Use the variable names in [.env.example](../.env.example). Export exactly one
+of `TELEGRAM_BOT_TOKEN` and `TELEGRAM_BOT_TOKEN_FILE` for the process. The
+loader reads the process environment directly. A secret file must be a regular
+file at an absolute path, readable by the service at mode `0400` or `0600`.
+Use administrator-controlled parent directories and provision the secret with
+the service identity in mind. The loader rejects symlinks at the final path
+component, accepts a single trailing line ending in a file, and redacts input
+and errors. Rotate or replace the credential through the deployment mechanism.
+
+`StartupConfig::load` bounds configuration and secret reads and validates
+settings before service composition. Serde and TOML handle typed parsing and
+reject unknown keys. Linux open flags from libc reject final symlinks and
+avoid blocking on pipes if the entry changes during open. The example uses
+the advertised 1080p30 input and 1080p15 output. Device selection, physical
+volume identity and permissions still need checks where I/O is opened. Use
+disjoint application paths for HDD archive, application-volume state/spool
+and tmpfs scratch. The loader checks path structure and configured budget
+relationships. Runtime reservation and physical free-space enforcement are
+storage work. Scratch budgets cover pre-roll, the capture queue and an open
+segment. Spool budgets cover preview source fragments and one capped transfer
+payload per configured archive slot plus the preview slot.
 
 ## Offline lifecycle
 

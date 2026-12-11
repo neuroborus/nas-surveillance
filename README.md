@@ -6,10 +6,12 @@ events with synchronized audio on HDD, and sends a short preview and the
 complete event through Telegram. The bot will control arming and offer
 on-demand photos and clips.
 
-The dependency-free Rust library implements offline arming, disarming, status,
+The Rust library implements offline arming, disarming, status,
 and the media session and recording lifecycle. Tests exercise it with fake
 storage and media adapters. The service executable, concrete adapters and
-Compose deployment are pending. Initial target discovery is recorded.
+Compose deployment are pending. Startup settings and secret loading are
+available in the library. See the [configuration instructions](docs/ARCHITECTURE.md#startup-configuration).
+Initial target discovery is recorded.
 Application performance measurements are pending.
 
 - [Reviewed requirements](docs/product/REQUIREMENTS.md)

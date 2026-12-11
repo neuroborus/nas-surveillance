@@ -1,0 +1,69 @@
+# Copy to config.local.toml. Use dedicated application paths and fill both
+# authorization lists before startup.
+
+[camera]
+device = "/dev/video0"
+input_format = "h264" # h264 or mjpeg
+width = 1920
+height = 1080
+input_fps = 30
+output_fps = 15
+startup_timeout_seconds = 15
+
+[audio]
+enabled = true
+device = "hw:CARD=Camera,DEV=0"
+sample_rate_hz = 16000
+bitrate_kbps = 64 # mono AAC-LC
+
+[detection]
+width = 320
+height = 180
+fps = 5
+pixel_threshold = 20
+min_changed_pixels = 1152 # 2% at 320 x 180
+confirmation_ms = 200
+max_sample_gap_ms = 1000
+background_seconds = 30
+
+[recording]
+encoder = "auto" # auto, software or vaapi
+# render_device = "/dev/dri/renderD128"
+bitrate_kbps = 2000
+pre_roll_seconds = 3
+quiet_seconds = 10 # single detector stabilization and recording quiet window
+max_recording_seconds = 3600 # includes pre-roll and both playable stream tails
+segment_seconds = 1
+max_segment_bytes = 1048576
+pre_roll_bytes = 4194304 # set to zero with pre_roll_seconds = 0
+capture_queue_segments = 8
+pending_parts = 16
+finalize_workers = 1
+
+[storage]
+archive_path = "/data/recordings" # user HDD volume
+state_path = "/data/state" # user application volume
+spool_path = "/data/spool" # user application volume
+scratch_path = "/run/surveillance/scratch" # private bounded tmpfs
+retention_days = 30
+# max_archive_bytes = 50000000000
+min_archive_free_bytes = 10000000000
+spool_bytes = 536870912
+scratch_bytes = 33554432
+
+[delivery]
+# Configured ceiling in decimal bytes, from 256000 up to 49999999.
+video_max_bytes = 45000000
+pending_jobs = 512
+archive_workers = 1 # one additional worker slot reserved for previews
+max_attempts = 12
+retry_initial_seconds = 5
+retry_max_seconds = 900
+attempt_timeout_seconds = 120
+
+[authorization]
+# Enter verified numeric sender/chat pairs separately from delivery routes.
+# Illustrative only: control = [{ actor = 1001, route = 2001 }]
+control = []
+# Illustrative only: delivery_routes = [2001]
+delivery_routes = []

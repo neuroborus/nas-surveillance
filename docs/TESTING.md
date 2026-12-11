@@ -29,14 +29,18 @@ cargo test --locked --workspace
 ```
 
 `just check` runs both the repository check and the Rust gate for the root
-crate. The current crate has no dependencies and supports offline validation
-with `CARGO_NET_OFFLINE=true just check`.
+crate. With the locked dependencies cached, run it offline with
+`CARGO_NET_OFFLINE=true just check`.
 
 ## Behavioral coverage
 
 Use [test-authoring](../.agents/skills/test-authoring/SKILL.md),
 [reviewed requirements](product/REQUIREMENTS.md) and the
 [supplied testing requirements](product/TECHNICAL_SPECIFICATION.md#10-testing).
+
+Configuration tests cover the example and default-deny actor/route policy,
+malformed and unknown TOML, invalid media and resource bounds, and redacted
+token and secret-file handling. They use synthetic identifiers and tokens.
 
 The offline lifecycle tests drive the library through typed commands and fake
 storage and media adapters. They exercise fail-closed authorization, adapter
