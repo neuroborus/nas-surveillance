@@ -14,3 +14,8 @@ check-rust:
 
 check: check-repo
     if test -f Cargo.toml; then just check-rust; else printf '%s\n' 'Rust gate is inapplicable until the application crate exists.'; fi
+
+check-media:
+    command -v ffmpeg
+    command -v ffprobe
+    cargo test --locked --test media_capture --test media_recording -- --ignored

@@ -1,5 +1,9 @@
 //! Transport-independent control and media lifecycle decisions.
 
+use std::time::Duration;
+
+const RETRY_BACKOFF_MS: [u64; 3] = [100, 200, 400];
+
 /// A transport-neutral actor identifier. Zero is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActorId(pub u64);
@@ -100,6 +104,10 @@ pub enum IntentCompletion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId(u64);
 
+/// Opaque identifier for the single retry timer following a failed session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RetryId(SessionId);
+
 /// Opaque identifier for one recording operation within a media session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RecordingId {
@@ -117,6 +125,8 @@ impl RecordingId {
 pub enum MediaEffect {
     Acquire(SessionId),
     CancelAcquisition(SessionId),
+    ScheduleRetry { retry: RetryId, delay: Duration },
+    CancelRetry(RetryId),
     StartRecording(RecordingId),
     CancelRecordingStart(RecordingId),
     Finalize(RecordingId),
@@ -129,18 +139,22 @@ pub enum EffectOutcome {
     Failed,
 }
 
-/// A report from the adapter that received the corresponding effect.
+/// A report from the adapter that owns the corresponding operation or session.
 ///
 /// Report one terminal result for acquisition, recording start and
 /// finalization. Cancellation still requires the original operation's result.
 /// Report acquisition or recording-start failure after cleaning up its partial
 /// resources. Finalization closes the recorder even on failure.
+/// Report terminal source loss for the owning session. Report timer expiry
+/// after the requested delay. Timer cancellation does not require a report.
 /// A failed release keeps teardown pending until the adapter reports a
 /// successful release for that same session after quiescing its workers and
 /// closing its resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaCompletion {
     Acquisition(SessionId, EffectOutcome),
+    SourceLost(SessionId),
+    RetryElapsed(RetryId),
     RecordingStart(RecordingId, EffectOutcome),
     Finalization(RecordingId, EffectOutcome),
     Release(SessionId, EffectOutcome),
@@ -149,6 +163,7 @@ pub enum MediaCompletion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaFailure {
     Acquisition,
+    SourceLost,
     RecordingStart,
     Finalization,
     Release,
@@ -172,6 +187,7 @@ enum MediaState {
         release: bool,
     },
     Releasing(SessionId),
+    Backoff(RetryId),
     AcquisitionFailed,
 }
 
@@ -196,7 +212,27 @@ impl MediaState {
             }
             | Self::Finalizing { release: true, .. }
             | Self::Releasing(_) => ActualState::Stopping,
-            Self::AcquisitionFailed => ActualState::Error,
+            Self::Backoff(_) | Self::AcquisitionFailed => ActualState::Error,
+        }
+    }
+
+    fn active_session(self) -> Option<SessionId> {
+        match self {
+            Self::Acquiring {
+                session,
+                cancelled: false,
+            }
+            | Self::Ready(session) => Some(session),
+            Self::Starting {
+                recording,
+                cancelled: false,
+            }
+            | Self::Recording(recording)
+            | Self::Finalizing {
+                recording,
+                release: false,
+            } => Some(recording.session()),
+            _ => None,
         }
     }
 }
@@ -212,6 +248,9 @@ pub struct Orchestrator<'a> {
     media: MediaState,
     last_media_failure: Option<MediaFailure>,
     pending_intent: Option<IntentWrite>,
+    shutting_down: bool,
+    lost_session: Option<SessionId>,
+    retries: usize,
     operation: u64,
 }
 
@@ -229,6 +268,9 @@ impl<'a> Orchestrator<'a> {
             media: MediaState::Idle,
             last_media_failure: None,
             pending_intent: None,
+            shutting_down: false,
+            lost_session: None,
+            retries: 0,
             operation: 0,
         };
         let effect = core.resume_if_armed();
@@ -255,7 +297,7 @@ impl<'a> Orchestrator<'a> {
                 });
             }
         };
-        if self.pending_intent.is_some() {
+        if self.shutting_down || self.pending_intent.is_some() {
             return ControlResult::Busy;
         }
         if desired == self.desired {
@@ -284,8 +326,12 @@ impl<'a> Orchestrator<'a> {
         }
         self.desired = write.desired;
         let media = match self.desired {
-            DesiredState::Disarmed => self.stop_session(),
-            DesiredState::Armed if matches!(self.media, MediaState::Idle) => Some(self.acquire()),
+            DesiredState::Disarmed => {
+                self.lost_session = None;
+                self.retries = 0;
+                self.stop_session()
+            }
+            DesiredState::Armed if matches!(self.media, MediaState::Idle) => self.resume_if_armed(),
             DesiredState::Armed => None,
         };
         Some(IntentCompletion::Acknowledged {
@@ -296,6 +342,21 @@ impl<'a> Orchestrator<'a> {
 
     pub(crate) fn is_pending_intent(&self, write: IntentWrite) -> bool {
         self.pending_intent == Some(write)
+    }
+
+    /// Begin teardown without changing stored intent. Settle any intent write
+    /// already accepted by continuing to report its matching completion.
+    pub fn begin_shutdown(&mut self) -> Option<MediaEffect> {
+        self.shutting_down = true;
+        self.lost_session = None;
+        self.stop_session()
+    }
+
+    /// Shutdown completes once media is quiescent and the intent write has settled.
+    pub fn is_shutdown_complete(&self) -> bool {
+        self.shutting_down
+            && self.pending_intent.is_none()
+            && matches!(self.media, MediaState::Idle)
     }
 
     /// Start a recording in response to a local trigger while monitoring.
@@ -322,9 +383,21 @@ impl<'a> Orchestrator<'a> {
         Some(self.finalize(recording, false))
     }
 
-    /// Apply the completion only to its matching in-flight operation.
+    /// Apply a report only to its matching session or in-flight operation.
     pub fn complete_media(&mut self, completion: MediaCompletion) -> Option<MediaEffect> {
         match (self.media, completion) {
+            (state, MediaCompletion::SourceLost(session))
+                if state.active_session() == Some(session) =>
+            {
+                self.last_media_failure = Some(MediaFailure::SourceLost);
+                self.lost_session = Some(session);
+                self.stop_session()
+            }
+            (MediaState::Backoff(retry), MediaCompletion::RetryElapsed(elapsed))
+                if retry == elapsed =>
+            {
+                self.resume_if_armed()
+            }
             (
                 MediaState::Acquiring { session, cancelled },
                 MediaCompletion::Acquisition(completed, outcome),
@@ -332,15 +405,18 @@ impl<'a> Orchestrator<'a> {
                 EffectOutcome::Succeeded if cancelled => Some(self.release(session)),
                 EffectOutcome::Succeeded => {
                     self.media = MediaState::Ready(session);
+                    self.last_media_failure = None;
+                    self.retries = 0;
                     None
                 }
                 EffectOutcome::Failed => {
-                    self.last_media_failure = Some(MediaFailure::Acquisition);
+                    if self.lost_session != Some(session) {
+                        self.last_media_failure = Some(MediaFailure::Acquisition);
+                    }
                     if cancelled {
-                        self.resume_if_armed()
+                        self.after_stop(session)
                     } else {
-                        self.media = MediaState::AcquisitionFailed;
-                        None
+                        self.schedule_retry(session)
                     }
                 }
             },
@@ -384,7 +460,7 @@ impl<'a> Orchestrator<'a> {
                 if completed == session =>
             {
                 match outcome {
-                    EffectOutcome::Succeeded => self.resume_if_armed(),
+                    EffectOutcome::Succeeded => self.after_stop(session),
                     EffectOutcome::Failed => {
                         self.last_media_failure = Some(MediaFailure::Release);
                         None
@@ -425,17 +501,46 @@ impl<'a> Orchestrator<'a> {
             session,
             cancelled: false,
         };
-        self.last_media_failure = None;
         MediaEffect::Acquire(session)
     }
 
+    fn wants_media(&self) -> bool {
+        !self.shutting_down && self.desired == DesiredState::Armed
+    }
+
     fn resume_if_armed(&mut self) -> Option<MediaEffect> {
-        if self.desired == DesiredState::Armed {
+        if self.wants_media() {
             Some(self.acquire())
         } else {
             self.media = MediaState::Idle;
             None
         }
+    }
+
+    fn after_stop(&mut self, session: SessionId) -> Option<MediaEffect> {
+        if self.lost_session.take() == Some(session) {
+            self.schedule_retry(session)
+        } else {
+            self.resume_if_armed()
+        }
+    }
+
+    fn schedule_retry(&mut self, session: SessionId) -> Option<MediaEffect> {
+        if !self.wants_media() {
+            self.media = MediaState::Idle;
+            return None;
+        }
+        let Some(&delay) = RETRY_BACKOFF_MS.get(self.retries) else {
+            self.media = MediaState::AcquisitionFailed;
+            return None;
+        };
+        self.retries += 1;
+        let retry = RetryId(session);
+        self.media = MediaState::Backoff(retry);
+        Some(MediaEffect::ScheduleRetry {
+            retry,
+            delay: Duration::from_millis(delay),
+        })
     }
 
     fn finalize(&mut self, recording: RecordingId, release: bool) -> MediaEffect {
@@ -453,6 +558,10 @@ impl<'a> Orchestrator<'a> {
             MediaState::Idle | MediaState::AcquisitionFailed => {
                 self.media = MediaState::Idle;
                 None
+            }
+            MediaState::Backoff(retry) => {
+                self.media = MediaState::Idle;
+                Some(MediaEffect::CancelRetry(retry))
             }
             MediaState::Acquiring {
                 session,

@@ -2,11 +2,12 @@
 
 ## Status
 
-The Rust library models offline control and lifecycle
-transitions and detects significant changes in reduced grayscale frames. The
-executable, media and Telegram adapters are pending. SQLite persists desired
-intent, event metadata and media publication. Deployment and application
-performance remain unverified.
+The Rust library implements offline control and lifecycle transitions,
+supervises Linux media capture, and monitors reduced grayscale frames for
+significant changes while retaining bounded compressed A/V history. SQLite
+persists desired intent, event metadata and media publication. Service
+composition, wiring the recorder to storage, Telegram, deployment and target
+acceptance remain pending.
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
@@ -15,7 +16,7 @@ performance remain unverified.
 | --- | --- |
 | Runtime | One modular Rust application in one Compose service. It owns desired state, actual state and bounded recovery. Bot control continues across media pipeline failures and disarming. |
 | Capture and detection | The media pipeline owns camera and microphone handles, timestamps and bounded A/V history. Rust analysis stays visual-only and receives sampled, reduced grayscale frames. |
-| Recording | The recorder owns event and incident identity, pre/post-event timing, playability, rollover and crash recovery. A preview job can become ready before the original is finalized. |
+| Recording | The recorder uses caller-assigned incident and media identities. It owns pre-event coverage, playability, rollover and media recovery. A preview job can become ready before the original is finalized. |
 | Storage | App-owned HDD archive for originals. Prefer an available application SSD for durable state and spool. The factory SSD stays reserved for UGOS. |
 | Interface boundary | The core owns typed control commands/results, media handles and event/notification delivery contracts independent of the interface. Authorized delivery jobs run independently of capture and recording. |
 | Telegram adapter | First required interface. Long polling translates commands and callbacks to typed control operations. Adapter-specific transfer segmentation preserves the local original. |
@@ -49,10 +50,10 @@ volume identity and permissions still need checks where I/O is opened. Use
 disjoint application paths for HDD archive, application-volume state/spool
 and tmpfs scratch. The loader checks path structure and configured budget
 relationships. Storage checks media reservations against writable filesystem
-space before issuing or growing grants. Scratch budgets cover pre-roll, the
-capture queue and an open segment. Spool budgets cover preview source
-fragments and one capped transfer payload per configured archive slot plus the
-preview slot.
+space before issuing or growing grants. Capture enforces the scratch budget
+for leased history, queued units and open media. Spool budgets cover preview
+source fragments and one capped transfer payload per configured archive slot
+plus the preview slot.
 
 ## Offline lifecycle
 
@@ -65,25 +66,35 @@ The core returns a typed intent write for a state change. It allows one write
 at a time and returns busy for another authorized `ARM` or `DISARM` while the
 write is pending. Status remains available. A matching storage success applies
 the new intent, produces an acknowledgement and returns any media effect due.
-The SQLite adapter completes this effect after the transaction ends. The
-runtime that schedules the effects is pending.
+The SQLite adapter completes this effect after the transaction ends. Shutdown
+rejects new intent changes and waits for an accepted write to settle. A late
+successful arm becomes the intent restored on restart. Shutdown suppresses
+acquisition and retries and completes only after teardown and write settlement.
 
 Media effects carry session and recording operation identifiers. The media
 adapter must clean up partial acquisition or recording-start resources before
-reporting failure. Disarm requests cancellation of pending acquisition or
-recording start and waits for the operation's result. It releases a late
-acquisition and finalizes a late recording start under their original
-identifiers. The media adapter closes the recorder even when finalization fails,
-and the core still requests session release. Once release is requested, the
-core waits for successful release before starting another session. Release
-failure keeps the session in teardown until the adapter reports quiescence.
-Completions for other operations have no effect. The core retains the latest
-media failure until a new acquisition.
+reporting failure. Disarm, shutdown and terminal loss of the current source
+cancel pending acquisition or recording start and wait for the operation's
+result. They release a late acquisition and finalize a late recording start
+under their original identifiers. An active recording is finalized once. The
+adapter closes the recorder even when finalization fails and the core still
+requests session release. The adapter cancels and joins source workers and
+closes session resources before confirming release. A failed release keeps
+teardown pending until the adapter confirms quiescence.
 
-Device I/O, retry scheduling, media output, manual capture, media
-lookup and event delivery contracts are pending. Recording operation identifiers
-are local to an orchestrator instance. The recorder will use storage-assigned
-identities for durable events.
+An acquisition failure after cleanup, or terminal source loss after teardown,
+can schedule a new acquisition while desired intent is armed. The session
+retry delays are 100, 200 and 400 ms. Actual state is error during backoff
+and after exhaustion. A successful acquisition clears the last media failure
+and resets the retry budget. Disarm resets the budget for a subsequent arm.
+Disarm and shutdown cancel pending timers. Each timer belongs to the failed
+session and has one effective expiry. Stale timer, source and recording
+reports cannot affect a replacement session.
+
+Runtime dispatch of lifecycle effects and timers, manual capture, media lookup
+and event delivery remain pending. Recording operation identifiers are local
+to an orchestrator instance. The recorder will use storage-assigned identities
+for durable events.
 
 ## Durable state and event metadata
 
@@ -197,9 +208,98 @@ longer than the configured maximum, the arriving frame starts fresh timing
 evidence. Activity carries across the gap, and the detector gives the gap no
 credit toward confirmation, stabilization or background adaptation.
 
-Camera sampling, resizing, target calibration and wiring these signals to
-recording remain future work.
+Capture supplies resized grayscale frames to the recorder monitor. The first
+accepted sample calibrates the background, and a camera generation change
+resets timing evidence in the same way as a long sample gap. Target
+calibration remains pending.
 [Detection requirements](product/TECHNICAL_SPECIFICATION.md#42-significant-visual-change-detection)
+
+## Capture handoff
+
+A `camera::Capture` starts a supervised session. V4L2 acquires the configured
+input mode, initially H.264 at 1920 × 1080 and 30 fps. A common decoded stream
+feeds the grayscale sampler and the H.264 encoder, initially at 15 fps. Auto
+tries VA-API with a render node and falls back to software when FFmpeg
+identifies a hardware initialization or encoding failure. A source outage
+reopens with the same encoder. Explicit modes keep their selected encoder.
+The path uses CPU decode and shares those decoded frames with the detector.
+It uploads encoder frames to VA-API when selected. The native-copy probes have unresolved timestamp,
+framing and cut-safety issues. The imported capture path failed camera
+timestamp validation on Bookworm. The separately tested timing correction
+still needs integration and a target retest on this branch.
+[Device evidence](NAS_DISCOVERY.md#capture-component-probe-and-timing-correction)
+
+The GOP limit is the configured segment duration multiplied by output fps.
+Capture verifies frame cadence, in-band parameter sets and closed IDRs before
+delivering independently decodable, video-only H.264 MPEG-TS fragments. The
+closing cut must pass those checks before publication. A missing safe cut or
+a resource limit drops the affected span. The next valid fragment begins
+with fresh program tables and its own closed IDR.
+
+A separate ALSA worker encodes mono AAC-LC and delivers individual ADTS access
+units. The workers project source timestamps onto one host monotonic epoch.
+Camera samples carry video timestamps and respect the detector's minimum
+spacing across reopens. Audio uses bounded soft resampling and retains late
+starts. The handoff includes each source generation, presentation and decode
+times, playable span and codec parameters. AAC metadata accounts for encoder
+priming and final padding. Recording can order the streams by timestamps and
+use the metadata when it remuxes them.
+
+Status and coalesced events expose source loss, timeouts, degradation,
+fallback, recovery and retry exhaustion. Each outage allows three deadline-
+bounded reopens after 100, 200 and 400 ms. Video deadlines account for frame
+cadence and bounded filter lookahead. A separate deadline measures verified
+closed boundaries independently of queue and scratch pressure. Camera
+exhaustion ends acquisition. Audio exhaustion leaves the video timeline
+running. A consumer reads only the most recent unread grayscale sample.
+
+Production capture uses anonymous files in an existing service-owned
+`0700` tmpfs directory, held exclusively for the session. Provision it on a
+size-bounded tmpfs with swapping disabled for zero idle HDD video writes.
+Capture charges page-rounded use while units are open, queued or leased.
+The video queue uses the configured segment count. The audio queue uses that many segments'
+worth of AAC access units, rounded up per segment. Capture drops new units
+at the size, queue or scratch limit and continues draining its pipes.
+Leases mediate bounded reads and expose no file descriptors. Stop revokes
+leases, reaps source workers and releases scratch before the capture owner
+allows another session. Exhausted startup applies the same cleanup after
+both source workers release their resources. The synthetic entry point uses
+anonymous kernel tmpfs files under the same budgets.
+[Workstation gate](TESTING.md#synthetic-media-gate)
+
+## Recording monitor
+
+`RecordingMonitor` owns one capture session. A poll consumes the latest gray
+sample and reports activation or stabilization at that sample's media
+timestamp alongside session-scoped capture notices. Stabilization is the
+sole quiet window. Camera loss and retry exhaustion come from capture.
+The caller will route these signals to the lifecycle effects.
+
+The monitor orders closed-IDR TS and AAC ADTS leases by presentation time on
+the capture clock, retaining decode time and codec metadata. Each track
+advances through its playable output or a bounded wait. The video wait
+accounts for accepted input age, the closing IDR deadline, and filter and PES
+lookahead. Audio has a two-GOP wait. The monitor settles through the earlier
+track boundary, or the video boundary when audio is disabled. A playable unit
+ending in the settled prefix is reported and dropped on late arrival. A unit
+crossing the boundary remains whole for decoding and adds coverage only after
+the boundary already settled on arrival. Coverage queries distinguish
+missing intervals in the settled prefix from the tail still eligible to arrive.
+Coalesced capture notices retain the time of the latest occurrence. Missing
+ranges come from media timestamps.
+
+The requested pre-roll window ends at the trigger and is bounded by the
+configured elapsed time. The working history also allows the longer track
+wait and one GOP for the consumer to collect settled units. Whole units that
+cross the oldest boundary remain available. History holds
+page-rounded tmpfs leases up to the configured pre-roll byte budget, or one
+segment's byte budget for handoff when pre-roll is disabled. Byte pressure
+evicts the oldest presentation timestamps first while protecting the last
+video fragment from audio pressure. Age eviction, byte eviction and capture
+revocation report the affected unit metadata. A revoked lease disappears
+from coverage and byte queries immediately. Idle monitoring writes no
+archive files. The caller must consume selected leases before eviction or
+capture release.
 
 ## Replaceable interfaces
 
@@ -215,9 +315,9 @@ for an actual need.
 ## Decisions requiring evidence
 
 Use [NAS discovery](NAS_DISCOVERY.md) to record capabilities and conflicts before
-implementation. The native H.264 path is a candidate with timestamp warnings,
-1080p15 is unadvertised, and microphone capture remains unverified. Validate the
-container pipeline before fixing deployable defaults.
+implementation. Short isolated probes established feasible VA-API encoding and
+ALSA capture. Qualify the integrated product capture path, stable device
+modes and long-run synchronization before fixing deployable defaults.
 
 | Decision | Evidence needed |
 | --- | --- |

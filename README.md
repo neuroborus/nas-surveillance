@@ -9,10 +9,13 @@ on-demand photos and clips.
 The Rust library implements offline arming, disarming, status,
 and the media session and recording lifecycle. It includes a SQLite adapter
 for [durable intent and event metadata](docs/ARCHITECTURE.md#durable-state-and-event-metadata).
-The service executable, media and Telegram adapters, and Compose deployment
-are pending. Startup settings and secret loading are available in the
-library. See the [configuration instructions](docs/ARCHITECTURE.md#startup-configuration).
-Initial target discovery is recorded.
+The library also provides [supervised Linux capture](docs/ARCHITECTURE.md#capture-handoff)
+and a [recording monitor with bounded A/V history](docs/ARCHITECTURE.md#recording-monitor).
+Service composition, recording finalization, Telegram and Compose deployment
+are pending. The separate capture timing fix still needs integration and a
+target retest on this branch. See the [target probe evidence](docs/NAS_DISCOVERY.md#container-probe-evidence).
+Startup settings and secret loading are available in the library. See the
+[configuration instructions](docs/ARCHITECTURE.md#startup-configuration).
 Application performance measurements are pending.
 
 - [Reviewed requirements](docs/product/REQUIREMENTS.md)
@@ -22,4 +25,5 @@ Application performance measurements are pending.
 - [Development workflow](docs/DEVELOPMENT.md)
 
 Run `CARGO_NET_OFFLINE=true just check` with the
-[local gate prerequisites](docs/TESTING.md#local-gates) installed.
+[local gate prerequisites](docs/TESTING.md#local-gates) installed. The
+[synthetic media gate](docs/TESTING.md#synthetic-media-gate) runs separately.

@@ -173,7 +173,7 @@ struct RawSettings {
     authorization: Authorization,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraSettings {
     pub device: PathBuf,
@@ -185,14 +185,14 @@ pub struct CameraSettings {
     pub startup_timeout_seconds: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputFormat {
     H264,
     Mjpeg,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioSettings {
     #[serde(default = "audio_enabled")]

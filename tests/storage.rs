@@ -184,6 +184,37 @@ fn storage_acknowledges_committed_intent_and_restores_it_after_reopen() {
 }
 
 #[test]
+fn storage_restores_an_arm_committed_during_shutdown() {
+    let f = Fixture::new();
+    let mut storage = f.open();
+    let (mut core, effect) = f.restore(&storage);
+    assert_eq!(effect, None);
+    let arm = request(&mut core, Command::Arm);
+
+    assert_eq!(core.begin_shutdown(), None);
+    assert!(!core.is_shutdown_complete());
+    assert_eq!(desired(&mut core), DesiredState::Disarmed);
+    for command in [Command::Arm, Command::Disarm] {
+        assert_eq!(core.request(ORIGIN, command), ControlResult::Busy);
+    }
+    assert_eq!(
+        storage.apply_intent(&mut core, arm).unwrap(),
+        Some(IntentCompletion::Acknowledged {
+            desired: DesiredState::Armed,
+            media: None,
+        })
+    );
+    assert!(core.is_shutdown_complete());
+    assert_eq!(desired(&mut core), DesiredState::Armed);
+    assert_eq!(core.request(ORIGIN, Command::Disarm), ControlResult::Busy);
+    drop(storage);
+
+    let (mut restarted, effect) = f.restore(&f.open());
+    assert!(matches!(effect, Some(MediaEffect::Acquire(_))));
+    assert_eq!(desired(&mut restarted), DesiredState::Armed);
+}
+
+#[test]
 fn storage_rolls_back_rejected_intent_and_incident_writes() {
     let f = Fixture::new();
     let mut storage = f.open();

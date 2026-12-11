@@ -1,6 +1,7 @@
 # NAS Discovery
 
-**Status** · Initial inventory and host probes completed. Container pilot pending.
+**Status** · Initial discovery and short isolated container probes completed.
+Qualification of the product capture path remains pending.
 
 Read [NAS operations](../.agents/skills/nas-operations/SKILL.md) before
 connecting. Follow [specification section 3](product/TECHNICAL_SPECIFICATION.md#3-environment-discovery).
@@ -47,7 +48,8 @@ the smallest proposed follow-up with its impact.
 Owner-side discovery verified the x86_64 Debian 12 UGOS base, kernel 6.18.15,
 Intel Core i5-1235U with 12 logical CPUs, Docker 29.6.2 and Compose 5.1.3.
 Existing Btrfs HDD and NVMe user volumes and Intel iHD render capability were
-identified. Container device grants and service-path permissions remain open.
+identified. Container device grants were established in the short
+probe below. Service-path permissions remain to be verified.
 
 - For 1920 × 1080, the USB 2K HD Camera advertises 30 fps for both H.264
   and MJPEG. The supplied 1080p/15 fps default is not an advertised native
@@ -59,12 +61,57 @@ identified. Container device grants and service-path permissions remain open.
   nonmonotonic DTS warnings. No media file, deployment or Telegram app test
   resulted from the probe. A separate generated-frame 1080p/15 fps host
   VA-API H.264 encode succeeded with the output discarded. Container
-  passthrough and representative workload performance remain unverified.
+  passthrough and workload performance were investigated in the short probe
+  below.
 - The USB microphone enumerates mono signed 16-bit little-endian at 16 kHz.
   Host FFmpeg has no ALSA input. Direct libasound raw and plug probes
   negotiated the format but returned EIO and zero frames, including with
   concurrent video. The service needs an explicit video-only degraded state
   when audio fails. A/V synchronization remains unverified.
+
+## Container probe evidence
+
+The supervising operator ran a short isolated probe on 2026-12-11. The
+Debian Bookworm container used FFmpeg 5.1.9 with Intel iHD and ALSA support.
+It ran as UID/GID 65532 with supplemental groups 44, 29 and 105 and scoped
+grants for the camera, microphone PCM/control and render nodes. It had a
+read-only root filesystem, no network and no added capabilities.
+
+- Native H.264 1080p30 and 320 × 180 grayscale at 5 fps ran for five seconds
+  and produced about 19.9 Mb/s. Startup needed DTS correction. A concurrent
+  native-copy and raw ALSA capture failed MPEG-TS muxing on a malformed H.264
+  packet. Native copy still requires timestamp, framing and closed-cut
+  qualification.
+- The container successfully read mono S16_LE at 16 kHz via ALSA using
+  period 640 and buffer 3200. FFmpeg also encoded AAC during concurrent
+  video capture. The successful container configuration resolves the
+  earlier host-only EIO result for that probe setup.
+- A five-second VA-API pipeline encoded H.264 at 1080p15 with a 15-frame GOP
+  and zero B-frames, sampled grayscale, and encoded mono AAC at 16 kHz.
+  It produced 75 video packets including five keyframes, and 80 AAC packets.
+  Audio started 64 ms earlier, matching one 1,024-sample AAC frame at that
+  rate. The short probe measured 0.698 CPU seconds over 5.055 elapsed seconds
+  with hardware decode and encode, and 3.557 CPU seconds over 5.130 elapsed
+  seconds with CPU decode and VA-API encode. Process peak RSS was 139.0 MiB
+  and 152.6 MiB respectively.
+
+The operator verified release of the camera and microphone and removal of
+the disposable container and image. The figures describe individual FFmpeg
+runs. Stable device-mode qualification, long-run A/V synchronization and
+complete service resource acceptance remain with the supervising operator
+in a separately authorized target pilot.
+[Measurement method](MEASUREMENTS.md#method)
+
+### Capture component probe and timing correction
+
+The separate probe of the imported capture component on the NAS used Debian
+Bookworm FFmpeg 5.1.9. ALSA produced valid AAC. No camera or grayscale frames
+cleared timestamp validation.
+
+The later timestamp correction (`da417cb`) passed camera and ALSA capture
+separately on Debian Bookworm and Ubuntu Noble. Integrating that correction
+and retesting on this branch remain pending. Service wiring and long-run
+A/V continuity still require verification.
 
 ## Isolated pilot
 

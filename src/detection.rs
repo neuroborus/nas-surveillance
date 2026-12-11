@@ -144,6 +144,15 @@ impl Detector {
     /// maximum interval, the arriving sample starts fresh timing evidence.
     /// Invalid samples leave the detector unchanged.
     pub fn observe(&mut self, timestamp: Duration, frame: &[u8]) -> Result<Detection, FrameError> {
+        self.observe_with_gap(timestamp, frame, false)
+    }
+
+    pub(crate) fn observe_with_gap(
+        &mut self,
+        timestamp: Duration,
+        frame: &[u8],
+        source_changed: bool,
+    ) -> Result<Detection, FrameError> {
         let expected = self.background.len();
         if frame.len() != expected {
             return Err(FrameError::InvalidLength {
@@ -170,7 +179,7 @@ impl Detector {
         }
         self.last_sample = Some(timestamp);
 
-        let gap = elapsed > self.config.max_sample_interval;
+        let gap = source_changed || elapsed > self.config.max_sample_interval;
         let threshold = f32::from(self.config.pixel_threshold);
         let changed_pixels = self.count_changed(|index| {
             (f32::from(frame[index]) - self.background[index]).abs() >= threshold

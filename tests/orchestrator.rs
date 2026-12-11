@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use nas_surveillance::orchestrator::{
     ActorId, ActualState, AdapterAvailability, Command, ControlOrigin, ControlResult, Denial,
     DesiredState, EffectOutcome, IntentCompletion, IntentWrite, MediaCompletion, MediaEffect,
-    MediaFailure, Orchestrator, RecordingId, RouteId, SessionId, Status,
+    MediaFailure, Orchestrator, RecordingId, RetryId, RouteId, SessionId, Status,
 };
 
 const ALLOWED: &[(ActorId, RouteId)] = &[(ActorId(1), RouteId(10)), (ActorId(2), RouteId(20))];
@@ -37,16 +39,28 @@ struct FakeMedia {
     session: Option<SessionId>,
     recorder: Option<RecordingId>,
     pending: Option<MediaEffect>,
+    retry: Option<RetryId>,
 }
 
 impl FakeMedia {
     fn dispatch(&mut self, effect: MediaEffect) {
         match effect {
             MediaEffect::Acquire(session) => {
+                assert!(self.retry.is_none());
                 assert!(self.session.replace(session).is_none());
             }
             MediaEffect::CancelAcquisition(session) => {
                 assert_eq!(self.pending, Some(MediaEffect::Acquire(session)));
+                return;
+            }
+            MediaEffect::ScheduleRetry { retry, .. } => {
+                assert!(self.pending.is_none());
+                assert!(self.session.is_none());
+                assert!(self.retry.replace(retry).is_none());
+                return;
+            }
+            MediaEffect::CancelRetry(retry) => {
+                assert_eq!(self.retry.take(), Some(retry));
                 return;
             }
             MediaEffect::StartRecording(recording) => {
@@ -93,7 +107,7 @@ impl FakeMedia {
                 }
                 MediaCompletion::Release(session, outcome)
             }
-            _ => panic!("cancellation leaves the original operation pending"),
+            _ => panic!("expected an in-flight media operation"),
         }
     }
 }
@@ -165,9 +179,23 @@ impl Fixture {
 
     fn finish_media(&mut self, outcome: EffectOutcome) -> Option<MediaEffect> {
         let completion = self.media.finish(outcome);
+        self.report_media(completion)
+    }
+
+    fn report_media(&mut self, completion: MediaCompletion) -> Option<MediaEffect> {
         let next = self.core.complete_media(completion);
         self.dispatch(next);
         next
+    }
+
+    fn expire_retry(&mut self) -> SessionId {
+        let retry = self.media.retry.take().expect("pending retry");
+        let Some(MediaEffect::Acquire(session)) =
+            self.report_media(MediaCompletion::RetryElapsed(retry))
+        else {
+            panic!("expected acquisition after retry timer");
+        };
+        session
     }
 
     fn start_recording(&mut self) -> RecordingId {
@@ -294,19 +322,248 @@ fn restored_arm_releases_partial_acquisition_before_failure() {
         }
     );
 
-    assert_eq!(f.finish_media(EffectOutcome::Failed), None);
+    assert!(matches!(
+        f.finish_media(EffectOutcome::Failed),
+        Some(MediaEffect::ScheduleRetry { .. })
+    ));
     assert_eq!(f.media.session, None);
     let failed = f.status();
     assert_eq!(failed.desired, DesiredState::Armed);
     assert_eq!(failed.actual, ActualState::Error);
     assert_eq!(failed.adapter, AdapterAvailability::Available);
     assert_eq!(failed.last_media_failure, Some(MediaFailure::Acquisition));
-    assert_eq!(f.commit(Command::Disarm), None);
+    let retry = f.media.retry.expect("pending retry");
+    assert_eq!(
+        f.commit(Command::Disarm),
+        Some(MediaEffect::CancelRetry(retry))
+    );
     assert_eq!(f.status().actual, ActualState::Disarmed);
     assert!(matches!(
         f.commit(Command::Arm),
         Some(MediaEffect::Acquire(_))
     ));
+}
+
+#[test]
+fn retry_backoff_is_bounded_and_only_matching_timers_can_acquire() {
+    let mut f = Fixture::restore(DesiredState::Armed);
+    let mut old_retry = None;
+    for delay_ms in [100, 200, 400] {
+        let old_session = f.media.session.unwrap();
+        let Some(MediaEffect::ScheduleRetry { retry, delay }) =
+            f.finish_media(EffectOutcome::Failed)
+        else {
+            panic!("expected backoff after acquisition failure");
+        };
+        assert_eq!(delay, Duration::from_millis(delay_ms));
+        assert_eq!(f.status().actual, ActualState::Error);
+        assert_eq!(f.status().desired, DesiredState::Armed);
+        if let Some(old_retry) = old_retry {
+            assert_ne!(retry, old_retry);
+            assert_eq!(
+                f.report_media(MediaCompletion::RetryElapsed(old_retry)),
+                None
+            );
+        }
+        assert_ne!(f.expire_retry(), old_session);
+        assert_eq!(f.report_media(MediaCompletion::RetryElapsed(retry)), None);
+        assert_eq!(f.status().actual, ActualState::Initializing);
+        old_retry = Some(retry);
+    }
+    assert_eq!(f.finish_media(EffectOutcome::Failed), None);
+    assert_eq!(f.status().actual, ActualState::Error);
+    assert_eq!(f.media.session, None);
+    assert_eq!(f.media.retry, None);
+    assert_eq!(
+        f.core.request(VERIFIED, Command::Arm),
+        ControlResult::Acknowledged(DesiredState::Armed)
+    );
+    assert_eq!(f.commit(Command::Disarm), None);
+    assert!(matches!(
+        f.commit(Command::Arm),
+        Some(MediaEffect::Acquire(_))
+    ));
+    assert!(matches!(
+        f.finish_media(EffectOutcome::Failed),
+        Some(MediaEffect::ScheduleRetry { delay, .. }) if delay == Duration::from_millis(100)
+    ));
+}
+
+#[test]
+fn disarm_invalidates_a_timer_even_after_rearm() {
+    let mut f = Fixture::restore(DesiredState::Armed);
+    f.finish_media(EffectOutcome::Failed);
+    let old = f.media.retry.unwrap();
+    assert_eq!(
+        f.commit(Command::Disarm),
+        Some(MediaEffect::CancelRetry(old))
+    );
+    assert_eq!(f.report_media(MediaCompletion::RetryElapsed(old)), None);
+    assert!(matches!(
+        f.commit(Command::Arm),
+        Some(MediaEffect::Acquire(_))
+    ));
+    f.finish_media(EffectOutcome::Failed);
+    let current = f.media.retry.unwrap();
+    assert_ne!(old, current);
+    assert_eq!(f.report_media(MediaCompletion::RetryElapsed(old)), None);
+    f.expire_retry();
+    assert_eq!(f.status().actual, ActualState::Initializing);
+}
+
+#[test]
+fn idle_source_loss_waits_for_release_and_stale_reports_cannot_stop_replacement() {
+    let mut f = Fixture::restore(DesiredState::Armed);
+    let old = f.media.session.unwrap();
+    f.finish_media(EffectOutcome::Succeeded);
+    assert_eq!(
+        f.report_media(MediaCompletion::SourceLost(old)),
+        Some(MediaEffect::Release(old))
+    );
+    assert_eq!(
+        f.status().last_media_failure,
+        Some(MediaFailure::SourceLost)
+    );
+    assert_eq!(f.report_media(MediaCompletion::SourceLost(old)), None);
+    assert_eq!(f.finish_media(EffectOutcome::Failed), None);
+    assert_eq!(f.status().actual, ActualState::Stopping);
+    assert_eq!(f.media.retry, None);
+    assert!(matches!(
+        f.finish_media(EffectOutcome::Succeeded),
+        Some(MediaEffect::ScheduleRetry { .. })
+    ));
+    let retry = f.media.retry.unwrap();
+    let replacement = f.expire_retry();
+    assert_ne!(old, replacement);
+    f.finish_media(EffectOutcome::Succeeded);
+    for stale in [
+        MediaCompletion::SourceLost(old),
+        MediaCompletion::Acquisition(old, EffectOutcome::Failed),
+        MediaCompletion::Release(old, EffectOutcome::Succeeded),
+        MediaCompletion::RetryElapsed(retry),
+    ] {
+        assert_eq!(f.report_media(stale), None);
+    }
+    assert_eq!(f.status().actual, ActualState::Armed);
+    assert_eq!(f.status().last_media_failure, None);
+    assert_eq!(f.media.session, Some(replacement));
+    f.report_media(MediaCompletion::SourceLost(replacement));
+    assert!(matches!(
+        f.finish_media(EffectOutcome::Succeeded),
+        Some(MediaEffect::ScheduleRetry { delay, .. }) if delay == Duration::from_millis(100)
+    ));
+}
+
+#[test]
+fn disarm_clears_loss_recovery_and_rearm_waits_for_release() {
+    let mut f = Fixture::restore(DesiredState::Armed);
+    let old = f.media.session.unwrap();
+    f.finish_media(EffectOutcome::Succeeded);
+    assert_eq!(
+        f.report_media(MediaCompletion::SourceLost(old)),
+        Some(MediaEffect::Release(old))
+    );
+    assert_eq!(f.commit(Command::Disarm), None);
+    assert_eq!(f.commit(Command::Arm), None);
+    assert_eq!(f.status().actual, ActualState::Stopping);
+    let Some(MediaEffect::Acquire(new)) = f.finish_media(EffectOutcome::Succeeded) else {
+        panic!("expected fresh acquisition after release");
+    };
+    assert_ne!(old, new);
+}
+
+#[test]
+fn recording_source_loss_seals_once_then_releases_before_retry() {
+    for already_finalizing in [false, true] {
+        let mut f = Fixture::restore(DesiredState::Armed);
+        f.finish_media(EffectOutcome::Succeeded);
+        let recording = f.start_recording();
+        f.finish_media(EffectOutcome::Succeeded);
+        let session = recording.session();
+        if already_finalizing {
+            let effect = f.core.stop_recording();
+            assert_eq!(effect, Some(MediaEffect::Finalize(recording)));
+            f.dispatch(effect);
+        }
+        let expected = (!already_finalizing).then_some(MediaEffect::Finalize(recording));
+        assert_eq!(
+            f.report_media(MediaCompletion::SourceLost(session)),
+            expected
+        );
+        assert_eq!(f.status().actual, ActualState::Stopping);
+        assert_eq!(f.report_media(MediaCompletion::SourceLost(session)), None);
+        assert_eq!(f.core.start_recording(), None);
+        assert_eq!(
+            f.finish_media(EffectOutcome::Failed),
+            Some(MediaEffect::Release(session))
+        );
+        assert!(matches!(
+            f.finish_media(EffectOutcome::Succeeded),
+            Some(MediaEffect::ScheduleRetry { .. })
+        ));
+        f.expire_retry();
+    }
+}
+
+#[test]
+fn source_loss_during_acquisition_waits_for_cancelled_operation() {
+    for outcome in [EffectOutcome::Succeeded, EffectOutcome::Failed] {
+        let mut f = Fixture::restore(DesiredState::Armed);
+        let session = f.media.session.unwrap();
+        assert_eq!(
+            f.report_media(MediaCompletion::SourceLost(session)),
+            Some(MediaEffect::CancelAcquisition(session))
+        );
+        let mut effect = f.finish_media(outcome);
+        if outcome == EffectOutcome::Succeeded {
+            assert_eq!(effect, Some(MediaEffect::Release(session)));
+            effect = f.finish_media(EffectOutcome::Succeeded);
+        }
+        assert!(matches!(effect, Some(MediaEffect::ScheduleRetry { .. })));
+        assert_eq!(
+            f.status().last_media_failure,
+            Some(MediaFailure::SourceLost)
+        );
+    }
+}
+
+#[test]
+fn shutdown_cancels_backoff_and_ignores_late_timer() {
+    let mut f = Fixture::restore(DesiredState::Armed);
+    f.finish_media(EffectOutcome::Failed);
+    let retry = f.media.retry.unwrap();
+    let effect = f.core.begin_shutdown();
+    assert_eq!(effect, Some(MediaEffect::CancelRetry(retry)));
+    f.dispatch(effect);
+    assert!(f.core.is_shutdown_complete());
+    assert_eq!(f.report_media(MediaCompletion::RetryElapsed(retry)), None);
+    assert_eq!(f.core.begin_shutdown(), None);
+    assert_eq!(f.status().desired, DesiredState::Armed);
+}
+
+#[test]
+fn shutdown_during_source_loss_finishes_recording_and_waits_for_release() {
+    let mut f = Fixture::restore(DesiredState::Armed);
+    f.finish_media(EffectOutcome::Succeeded);
+    let recording = f.start_recording();
+    f.finish_media(EffectOutcome::Succeeded);
+    let session = recording.session();
+    assert_eq!(
+        f.report_media(MediaCompletion::SourceLost(session)),
+        Some(MediaEffect::Finalize(recording))
+    );
+    assert_eq!(f.core.begin_shutdown(), None);
+    assert!(!f.core.is_shutdown_complete());
+    assert_eq!(
+        f.finish_media(EffectOutcome::Succeeded),
+        Some(MediaEffect::Release(session))
+    );
+    assert!(!f.core.is_shutdown_complete());
+    assert_eq!(f.finish_media(EffectOutcome::Failed), None);
+    assert!(!f.core.is_shutdown_complete());
+    assert_eq!(f.finish_media(EffectOutcome::Succeeded), None);
+    assert!(f.core.is_shutdown_complete());
+    assert_eq!(f.status().desired, DesiredState::Armed);
 }
 
 #[test]

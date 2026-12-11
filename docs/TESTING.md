@@ -56,6 +56,53 @@ cargo test --locked --workspace
 crate. With the locked dependencies cached, run it offline with
 `CARGO_NET_OFFLINE=true just check`.
 
+### Synthetic media gate
+
+Run `CARGO_NET_OFFLINE=true just check-media` at Runner FINALIZE for capture
+and recorder media changes. It requires FFmpeg and FFprobe on Linux. FFmpeg
+must support lavfi synthetic video and audio sources, `-readrate_initial_burst`,
+libx264 and native AAC encoding, H.264 and AAC decoding, MPEG-TS and ADTS
+streams, and raw grayscale and PCM output. Missing required tools block the
+media gate. The regular workspace gate leaves media cases ignored and requires
+neither tool.
+
+The media suite drives the public synthetic capture session, probes the exact
+leased streams and decodes each tested video fragment independently. It
+compares frame cadence and closed keyframe spacing with the fragment duration
+limit, feeds grayscale samples into the detector and compares decoded flash
+and tone markers across cuts and audio recovery. It also exercises encoder
+selection and fallback, source loss with VA-API selected, missing and falsely
+flagged cuts, boundary timeouts with incoming frames, and 1 fps capture with
+the shortest configured timeout. Cleanup cases cover retry exhaustion,
+restart with a failed session still held, and lease revocation under queue
+and scratch pressure. Synthetic VA-API failures exercise the supervisor
+without opening a render node. Target-device qualification uses the separate
+NAS pilot.
+
+The accepted capture component passed synthetic tests. Its focused
+workstation runs with FFmpeg and FFprobe 6.1.1 decoded three independent
+13 fps fragments bounded by a two-second GOP and
+decoded mono 32 kHz AAC before and after a microphone reopen. All four
+decoded flash and tone marker pairs were within 140 ms, with less than
+100 ms change in offset from the first to the last. A separate pressure
+case observed bounded staging, revoked held leases at stop and reacquired
+scratch on restart. A focused supervisor case observed explicit encoder
+failure, auto fallback at startup and during capture, camera recovery, and
+three-attempt exhaustion for each source. The full gate is run at Runner
+FINALIZE.
+
+The recorder media tests use the same synthetic capture entry point. A
+focused run for the accepted recorder with FFmpeg and FFprobe 6.1.1 decoded
+a retained closed-IDR TS fragment at 13 fps and an AAC ADTS unit to 1,024 samples.
+The tests observed activation, time eviction, source loss and a settled audio
+gap over retained video. At 1 fps, a focused test retained three adjacent
+one-second GOPs and decoded the first independently. A 32 KiB idle case
+retained readable video, reported the evicted audio interval, and found
+the archive directory empty. It also checked that coverage and byte
+queries reflected lease revocation immediately on stop, before polling
+for loss reports. The media cases are included in `check-media`.
+[Recording monitor](ARCHITECTURE.md#recording-monitor)
+
 ## Behavioral coverage
 
 Use [test-authoring](../.agents/skills/test-authoring/SKILL.md),
@@ -71,16 +118,22 @@ storage and media adapters. They exercise fail-closed authorization, adapter
 availability, restored intent, delayed and failed intent writes, busy and
 duplicate requests, and partial acquisition cleanup. They also cover recording
 transitions, late completions scoped to their original operations, and teardown
-after finalization or release failure. Retry scheduling,
-actual media capture and playable output, and delivery require later tests.
+after finalization or release failure. Focused offline tests for the accepted
+lifecycle component covered source loss during initialization, idle monitoring
+and recording, including in-progress finalization. They verified that recovery
+waits for confirmed release, the retry schedule stops after three attempts,
+and disarm and shutdown invalidate pending timers. Replacement sessions ignore
+stale reports. Rearm waits for release during source-loss teardown, and
+shutdown waits for recording finalization and confirmed release.
 
 The SQLite integration tests use isolated workspace directories. They cover
 schema initialization, refusal of unrelated or future databases, rejection
 of symlinked state directories even with a trailing slash or dot, intent
 acknowledgement and restart, atomic incident and initial-part allocation,
 redacted write failures, bounded lock contention on write and commit, and
-restored event history with stable archive names. These cases exercise
-metadata persistence on the workstation.
+restored event history with stable archive names. The late-arm regression
+checks that a committed arm settles shutdown without acquiring media, then
+restores armed intent and requests acquisition after SQLite reopens.
 
 Focused media storage fixtures use isolated workspace directories. They cover
 migration from the original schema, foreign names and symlinks, independent
@@ -129,6 +182,14 @@ also cover invalid configuration and samples, state preservation after sample
 rejection, and inclusive size, area, magnitude and timing limits.
 [Detector contract](ARCHITECTURE.md#offline-detection)
 
+Focused offline tests for the accepted recorder exercised calibration, sensor
+noise, slow drift, rapid illumination, obstruction and renewed activity before
+stabilization. They verified that sample gaps and camera generation changes
+reset quiet timing evidence. Media-time cases covered per-track alignment
+deadlines and missing ranges at AAC priming and padding boundaries. The
+late-GOP regression queried the settled gap before and after arrival and
+verified that only the portion beyond the boundary adds coverage.
+
 | Area | Evidence to collect as features land |
 | --- | --- |
 | Detection | Target calibration and detection latency with sampled camera input |
@@ -147,8 +208,16 @@ reproduction procedure, and sanitized evidence. Keep workstation tests distinct
 from live target receipts and distinguish measured results from spec targets.
 The [measurements plan](MEASUREMENTS.md) covers the target resource scenarios.
 
-Target calibration, capture and A/V behavior, playable recording and rollover,
-Telegram delivery, deployment and resource acceptance remain pending. The
-supervising operator owns target validation and readiness reporting through
-the existing Telegram relay.
+The synthetic results above are from the accepted source components. In the
+older Bookworm NAS probe, ALSA produced valid AAC and no camera or grayscale
+frames cleared timestamp validation. The separate `da417cb` fix passed camera
+and ALSA capture on Bookworm and Ubuntu Noble. Integration and retest on this
+branch remain pending.
+[Capture component probe](NAS_DISCOVERY.md#capture-component-probe-and-timing-correction)
+
+Service wiring, target calibration, capture and A/V behavior, playable
+recording, Telegram delivery, deployment and resource acceptance remain
+pending. The supervising operator owns target validation and readiness
+reporting through the existing Telegram relay, including full-duration
+rollover, long-run A/V sync and preview timing.
 [Initial host observations](NAS_DISCOVERY.md#initial-findings)

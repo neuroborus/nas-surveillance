@@ -1,0 +1,2230 @@
+//! Supervised Linux capture and a transport-neutral media handoff.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt,
+    fs::{File, OpenOptions},
+    io::{self, BufReader, Write},
+    mem::MaybeUninit,
+    os::{
+        fd::{AsRawFd, FromRawFd, RawFd},
+        unix::{
+            fs::{FileExt, MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Child, ChildStderr, ChildStdout, Command, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use crate::{
+    config::{AudioSettings, CameraSettings, Encoder, InputFormat, Settings},
+    detection::DetectorConfig,
+    encoding::{
+        self, AAC_SAMPLES, AnnexB, CLOCK, Framed, PMT_PID, Packet, Pes, STREAM_PID, TS_SIZE,
+        adts_length, nanos, optional_read, rounded, ticks, unwrap,
+    },
+};
+
+pub use crate::encoding::{AudioFormat, VideoEncoder, VideoFormat};
+
+const POLL: Duration = Duration::from_millis(20);
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+const SOURCE_CLOCK_TOLERANCE: Duration = Duration::from_millis(250);
+const MAX_READ: usize = 64 * 1024;
+const REOPEN_BACKOFF_MS: [u64; 3] = [100, 200, 400];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureError {
+    AlreadyActive,
+    ScratchUnavailable,
+    InvalidSyntheticInput,
+    WorkerStart,
+    WorkerFailed,
+    ShutdownTimeout,
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::AlreadyActive => "capture still owns a session",
+            Self::ScratchUnavailable => "cannot reserve private capture scratch",
+            Self::InvalidSyntheticInput => "invalid generated media settings",
+            Self::WorkerStart => "cannot start capture worker",
+            Self::WorkerFailed => "capture worker failed",
+            Self::ShutdownTimeout => "capture has not released its resources",
+        })
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Camera,
+    Microphone,
+}
+
+impl Source {
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Camera => 0,
+            Self::Microphone => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackState {
+    Disabled,
+    Starting,
+    Running,
+    Reopening,
+    Exhausted,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackStatus {
+    pub state: TrackState,
+    pub generation: u64,
+    pub discontinuities: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureStatus {
+    pub camera: TrackStatus,
+    pub microphone: TrackStatus,
+    pub encoder: VideoEncoder,
+    /// Page-rounded charge for open, queued and leased units.
+    pub scratch_used: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gap {
+    SourceInterrupted,
+    UnsafeCut,
+    TimestampReset,
+    UnitLimit,
+    QueueFull,
+    ScratchLimit,
+    ScratchIo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceFailure {
+    Unavailable,
+    EncoderUnavailable,
+    EncoderFailed,
+    BoundaryTimeout,
+    EndOfInput,
+    ProcessExit,
+    Timeout,
+    TimestampReset,
+    InvalidOutput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    Started,
+    Lost(SourceFailure),
+    AudioDegraded(SourceFailure),
+    Reopening { attempt: u8 },
+    Recovered,
+    RetryExhausted,
+    EncoderFallback(SourceFailure),
+    Discontinuity(Gap),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureEvent {
+    pub source: Source,
+    pub generation: u64,
+    /// Session-relative host monotonic time of the latest occurrence.
+    pub at: Duration,
+    pub kind: EventKind,
+    pub occurrences: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    pub generation: u64,
+    /// Signed nanoseconds from the session epoch. AAC priming can precede it.
+    pub presentation_ns: i64,
+    pub decode_ns: i64,
+    pub playable_duration: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RandomAccess {
+    ClosedIdr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    /// Video-only MPEG-TS containing PAT/PMT and an in-band SPS/PPS at the IDR.
+    H264 {
+        format: VideoFormat,
+        boundary: RandomAccess,
+        frames: u32,
+    },
+    AacLc {
+        format: AudioFormat,
+        /// Total decoded samples in the access unit, including unusable samples.
+        samples: u16,
+        priming: u16,
+        padding: u16,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitInfo {
+    pub timing: Timing,
+    pub codec: Codec,
+    pub bytes: u64,
+}
+
+pub struct GraySample {
+    pub generation: u64,
+    pub timestamp: Duration,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+/// A read-only, revocable right to one complete encoded unit.
+pub struct MediaLease {
+    info: UnitInfo,
+    scratch_bytes: u64,
+    id: u64,
+    shared: Weak<Shared>,
+}
+
+impl MediaLease {
+    pub fn info(&self) -> UnitInfo {
+        self.info
+    }
+
+    pub(crate) fn scratch_bytes(&self) -> u64 {
+        self.scratch_bytes
+    }
+
+    /// Reads at most 64 KiB per call. Returns BrokenPipe after revocation.
+    pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let revoked = || io::Error::from(io::ErrorKind::BrokenPipe);
+        let shared = self.shared.upgrade().ok_or_else(revoked)?;
+        if shared.revoked.load(Ordering::Acquire) {
+            return Err(revoked());
+        }
+        let state = shared.lock();
+        if shared.revoked.load(Ordering::Acquire) {
+            return Err(revoked());
+        }
+        let file = &state
+            .units
+            .get(&self.id)
+            .ok_or_else(revoked)?
+            .1
+            .file
+            .as_ref()
+            .ok_or_else(revoked)?;
+        if offset >= self.info.bytes {
+            return Ok(0);
+        }
+        let length = buffer.len().min(MAX_READ);
+        file.read_at(&mut buffer[..length], offset)
+    }
+}
+
+impl Drop for MediaLease {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.lock().units.remove(&self.id);
+        }
+    }
+}
+
+/// Timing and fault controls for one FFmpeg-generated input.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SyntheticTrack {
+    pub start_delay: Duration,
+    /// End the first generation after this much source time.
+    pub first_run: Option<Duration>,
+    /// Leave the source unavailable on every reopen attempt.
+    pub fail_reopens: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub enum SyntheticVaapi {
+    #[default]
+    Unavailable,
+    /// Use a software stream while exercising hardware selection and recovery.
+    Emulated,
+    /// Inject an encoder failure after the given duration of generated media.
+    FailsAfter(Duration),
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub enum SyntheticVideoCuts {
+    #[default]
+    Normal,
+    /// Omit the first cut after the opening IDR.
+    MissingFirst,
+    /// Flag an inter picture as random access at the first cut deadline.
+    FalseFirst,
+    /// Hide all random-access signals after the opening IDR.
+    SuppressAfterFirst,
+}
+
+/// Generated, repeating white flashes and 1 kHz tones on common second
+/// boundaries. Fault controls never open a camera, microphone or render node.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SyntheticInput {
+    pub video: SyntheticTrack,
+    pub audio: SyntheticTrack,
+    pub vaapi: SyntheticVaapi,
+    pub audio_clock_ppm: i32,
+    /// Perturb cut detection during the initial video generation.
+    pub video_cuts: SyntheticVideoCuts,
+}
+
+pub struct Capture<'a> {
+    settings: &'a Settings,
+    active: Weak<Scratch>,
+}
+
+impl<'a> Capture<'a> {
+    pub fn new(settings: &'a Settings) -> Self {
+        Self {
+            settings,
+            active: Weak::new(),
+        }
+    }
+
+    /// Start supervised V4L2 and optional ALSA acquisition. Device startup is
+    /// asynchronous. Use the track states or events to observe readiness.
+    pub fn start(&mut self) -> Result<CaptureSession, CaptureError> {
+        self.start_with(None)
+    }
+
+    /// Start the same capture pipeline with generated inputs and anonymous
+    /// kernel tmpfs scratch. The configured byte and queue limits still apply.
+    pub fn start_synthetic(
+        &mut self,
+        input: SyntheticInput,
+    ) -> Result<CaptureSession, CaptureError> {
+        if !(-5_000..=5_000).contains(&input.audio_clock_ppm)
+            || [input.video.first_run, input.audio.first_run]
+                .into_iter()
+                .flatten()
+                .any(|length| length.is_zero() || length > Duration::from_secs(3600))
+            || matches!(input.vaapi, SyntheticVaapi::FailsAfter(length)
+                if length.is_zero() || length > Duration::from_secs(3600))
+        {
+            return Err(CaptureError::InvalidSyntheticInput);
+        }
+        self.start_with(Some(input))
+    }
+
+    fn start_with(
+        &mut self,
+        synthetic: Option<SyntheticInput>,
+    ) -> Result<CaptureSession, CaptureError> {
+        if self.active.upgrade().is_some() {
+            return Err(CaptureError::AlreadyActive);
+        }
+
+        let settings = self.settings;
+        let storage = settings.storage();
+        let recording = settings.recording();
+        let audio = settings.audio();
+        let camera = settings.camera();
+        let root = synthetic
+            .is_none()
+            .then_some(storage.scratch_path.as_path());
+        let scratch = Arc::new(Scratch::new(root, storage.scratch_bytes)?);
+        self.active = Arc::downgrade(&scratch);
+        let encoder = match recording.encoder {
+            Encoder::Software => VideoEncoder::Software,
+            Encoder::Vaapi => VideoEncoder::Vaapi,
+            Encoder::Auto if recording.render_device.is_some() => VideoEncoder::Vaapi,
+            Encoder::Auto => VideoEncoder::Software,
+        };
+
+        let audio_queue = (u64::from(audio.sample_rate_hz) * u64::from(recording.segment_seconds))
+            .div_ceil(AAC_SAMPLES as u64) as usize;
+        let queue = recording.capture_queue_segments as usize;
+        let shared = Arc::new(Shared {
+            epoch: Instant::now(),
+            cancelled: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+            queue_limits: [queue, audio_queue * queue],
+            inner: Mutex::new(State::new(audio.enabled, encoder, Arc::clone(&scratch))),
+        });
+        let timeout = Duration::from_secs(u64::from(camera.startup_timeout_seconds));
+        let (input_period, output_grace) = video_cadence(camera);
+        let mut session = CaptureSession {
+            shared: Arc::clone(&shared),
+            workers: Vec::with_capacity(2),
+            // Allow for source age at ingress and the supervisor's wait for
+            // a verified closing IDR, including filter and PES lookahead.
+            video_publication_wait: 2 * timeout
+                + SOURCE_CLOCK_TOLERANCE
+                + Duration::from_secs(recording.segment_seconds.into())
+                + output_grace
+                + input_period,
+        };
+        let segment_limit = recording.max_segment_bytes;
+        if audio.enabled {
+            session.spawn(Worker {
+                shared: Arc::clone(&shared),
+                scratch: Arc::clone(&scratch),
+                config: TrackConfig::Audio(audio.clone()),
+                synthetic,
+                timeout,
+                segment_limit,
+            })?;
+        }
+        session.spawn(Worker {
+            shared,
+            scratch,
+            config: TrackConfig::Video(VideoConfig {
+                camera: camera.clone(),
+                detector: settings.detector_config(),
+                encoder,
+                render_device: recording.render_device.clone(),
+                fallback: matches!(recording.encoder, Encoder::Auto),
+                gop: recording.segment_seconds * camera.output_fps,
+                bitrate: recording.bitrate_kbps,
+            }),
+            synthetic,
+            timeout,
+            segment_limit,
+        })?;
+        Ok(session)
+    }
+}
+
+pub struct CaptureSession {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+    video_publication_wait: Duration,
+}
+
+impl CaptureSession {
+    fn spawn(&mut self, worker: Worker) -> Result<(), CaptureError> {
+        let completion = WorkerCompletion {
+            shared: Arc::clone(&worker.shared),
+            source: worker.config.source(),
+        };
+        completion.shared.lock().workers += 1;
+        let handle = thread::Builder::new()
+            .name(
+                match worker.config.source() {
+                    Source::Camera => "capture-camera",
+                    Source::Microphone => "capture-microphone",
+                }
+                .into(),
+            )
+            .spawn(move || {
+                let _completion = completion;
+                worker.supervise();
+            })
+            .map_err(|_| CaptureError::WorkerStart)?;
+        self.workers.push(handle);
+        Ok(())
+    }
+
+    /// Current host monotonic time on this session's media timeline.
+    pub fn elapsed(&self) -> Duration {
+        self.shared.epoch.elapsed()
+    }
+
+    pub fn status(&self) -> CaptureStatus {
+        let state = self.shared.lock();
+        CaptureStatus {
+            camera: state.tracks[0],
+            microphone: state.tracks[1],
+            encoder: state.encoder,
+            scratch_used: state
+                .scratch
+                .as_ref()
+                .map_or(0, |scratch| scratch.used.load(Ordering::Acquire)),
+        }
+    }
+
+    /// Take the latest unread detector frame, if available.
+    pub fn take_gray(&self) -> Option<GraySample> {
+        self.shared.lock().gray.take()
+    }
+
+    pub fn take_event(&self) -> Option<CaptureEvent> {
+        self.shared.lock().events.pop_front()
+    }
+
+    pub(crate) fn take_events(&self) -> VecDeque<CaptureEvent> {
+        std::mem::take(&mut self.shared.lock().events)
+    }
+
+    pub(crate) fn pending_units(&self) -> usize {
+        self.shared.lock().queue.len()
+    }
+
+    pub(crate) fn video_publication_wait(&self) -> Duration {
+        self.video_publication_wait
+    }
+
+    pub(crate) fn leases_revoked(&self) -> bool {
+        self.shared.revoked.load(Ordering::Acquire)
+    }
+
+    /// Take a complete unit in publication order. Use its timestamps to
+    /// order units across independent video and audio delivery.
+    pub fn take_unit(&self) -> Option<MediaLease> {
+        if self.shared.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut state = self.shared.lock();
+        if self.shared.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        let (source, id) = state.queue.pop_front()?;
+        state.queued[source.index()] -= 1;
+        let (info, draft) = state.units.get(&id)?;
+        Some(MediaLease {
+            info: *info,
+            scratch_bytes: draft.charged,
+            id,
+            shared: Arc::downgrade(&self.shared),
+        })
+    }
+
+    /// Cancel acquisition, revoke outstanding leases and release scratch.
+    /// A timeout keeps the session reserved and can be retried.
+    pub fn stop(&mut self) -> Result<(), CaptureError> {
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        self.shared.cancelled.store(true, Ordering::Release);
+        self.shared.revoked.store(true, Ordering::Release);
+        while self.workers.iter().any(|worker| !worker.is_finished()) {
+            if Instant::now() >= deadline {
+                return Err(CaptureError::ShutdownTimeout);
+            }
+            thread::sleep(POLL);
+        }
+        self.shared.reclaim(deadline)?;
+        let mut failed = false;
+        for worker in self.workers.drain(..) {
+            failed |= worker.join().is_err();
+        }
+        for track in &mut self.shared.lock().tracks {
+            if !matches!(track.state, TrackState::Disabled | TrackState::Exhausted) {
+                track.state = TrackState::Stopped;
+            }
+        }
+        if failed {
+            Err(CaptureError::WorkerFailed)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+// Release the failed startup reservation after the last worker has reaped
+// its child and dropped its own scratch reference.
+struct WorkerCompletion {
+    shared: Arc<Shared>,
+    source: Source,
+}
+
+impl Drop for WorkerCompletion {
+    fn drop(&mut self) {
+        let reclaim = {
+            let mut state = self.shared.lock();
+            let track = &mut state.tracks[self.source.index()];
+            if track.state != TrackState::Exhausted {
+                track.state = TrackState::Stopped;
+            }
+            state.workers -= 1;
+            state.startup_failed && state.workers == 0
+        };
+        if reclaim {
+            let _ = self.shared.reclaim(Instant::now() + STOP_TIMEOUT);
+        }
+    }
+}
+
+struct Shared {
+    epoch: Instant,
+    cancelled: AtomicBool,
+    revoked: AtomicBool,
+    queue_limits: [usize; 2],
+    inner: Mutex<State>,
+}
+
+struct State {
+    scratch: Option<Arc<Scratch>>,
+    workers: usize,
+    startup_failed: bool,
+    tracks: [TrackStatus; 2],
+    encoder: VideoEncoder,
+    events: VecDeque<CaptureEvent>,
+    gray: Option<GraySample>,
+    last_gray: Option<Duration>,
+    queue: VecDeque<(Source, u64)>,
+    queued: [usize; 2],
+    units: BTreeMap<u64, (UnitInfo, Draft)>,
+    next_id: u64,
+    playable_end: [Option<i64>; 2],
+}
+
+impl State {
+    fn new(audio: bool, encoder: VideoEncoder, scratch: Arc<Scratch>) -> Self {
+        let starting = TrackStatus {
+            state: TrackState::Starting,
+            generation: 0,
+            discontinuities: 0,
+        };
+        let microphone = TrackStatus {
+            state: if audio {
+                TrackState::Starting
+            } else {
+                TrackState::Disabled
+            },
+            ..starting
+        };
+        Self {
+            scratch: Some(scratch),
+            workers: 0,
+            startup_failed: false,
+            tracks: [starting, microphone],
+            encoder,
+            events: VecDeque::new(),
+            gray: None,
+            last_gray: None,
+            queue: VecDeque::new(),
+            queued: [0; 2],
+            units: BTreeMap::new(),
+            next_id: 0,
+            playable_end: [None, None],
+        }
+    }
+
+    fn event(&mut self, source: Source, at: Duration, kind: EventKind) {
+        let track = &mut self.tracks[source.index()];
+        if matches!(kind, EventKind::Discontinuity(_)) {
+            track.discontinuities = track.discontinuities.saturating_add(1);
+        }
+        let mut event = CaptureEvent {
+            source,
+            generation: track.generation,
+            at,
+            kind,
+            occurrences: 1,
+        };
+        // One slot per source and finite event value, including retry number.
+        if let Some(index) = self
+            .events
+            .iter()
+            .position(|old| old.kind == kind && old.source == source)
+            && let Some(old) = self.events.remove(index)
+        {
+            event.occurrences = old.occurrences.saturating_add(1);
+        }
+        self.events.push_back(event);
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn reclaim(&self, deadline: Instant) -> Result<(), CaptureError> {
+        loop {
+            let state = match self.inner.try_lock() {
+                Ok(state) => Some(state),
+                Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(mut state) = state {
+                state.gray = None;
+                state.queue.clear();
+                state.queued = [0; 2];
+                while !state.units.is_empty() && Instant::now() < deadline {
+                    state.units.pop_first();
+                }
+                if state.units.is_empty() && state.workers == 0 {
+                    state.scratch = None;
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(CaptureError::ShutdownTimeout);
+            }
+            thread::sleep(POLL);
+        }
+    }
+
+    fn publish(&self, source: Source, timing: Timing, codec: Codec, draft: Draft) {
+        let mut state = self.lock();
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let index = source.index();
+        if state.queued[index] >= self.queue_limits[index] {
+            state.event(
+                source,
+                self.epoch.elapsed(),
+                EventKind::Discontinuity(Gap::QueueFull),
+            );
+            return;
+        }
+        if !timing.playable_duration.is_zero() {
+            if state.playable_end[index].is_some_and(|end| timing.presentation_ns < end) {
+                state.event(
+                    source,
+                    self.epoch.elapsed(),
+                    EventKind::Discontinuity(Gap::TimestampReset),
+                );
+                return;
+            }
+            state.playable_end[index] =
+                Some(timing.presentation_ns + timing.playable_duration.as_nanos() as i64);
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        state.queued[index] += 1;
+        state.queue.push_back((source, id));
+        let info = UnitInfo {
+            timing,
+            codec,
+            bytes: draft.length,
+        };
+        state.units.insert(id, (info, draft));
+    }
+
+    fn gap(&self, source: Source, gap: Gap) {
+        self.lock()
+            .event(source, self.epoch.elapsed(), EventKind::Discontinuity(gap));
+    }
+
+    fn sample(&self, config: DetectorConfig, generation: u64, timestamp: Duration, bytes: &[u8]) {
+        let mut state = self.lock();
+        if self.cancelled.load(Ordering::Acquire)
+            || state
+                .last_gray
+                .is_some_and(|last| timestamp < last + config.min_sample_period)
+        {
+            return;
+        }
+        state.last_gray = Some(timestamp);
+        let mut pixels = state
+            .gray
+            .take()
+            .map_or_else(Vec::new, |sample| sample.pixels);
+        pixels.clear();
+        pixels.extend_from_slice(bytes);
+        state.gray = Some(GraySample {
+            generation,
+            timestamp,
+            width: config.width,
+            height: config.height,
+            pixels,
+        });
+    }
+}
+
+struct Scratch {
+    root: Option<File>,
+    limit: u64,
+    used: AtomicU64,
+    page: u64,
+}
+
+impl Scratch {
+    fn new(root: Option<&Path>, limit: u64) -> Result<Self, CaptureError> {
+        let root = root
+            .map(open_scratch)
+            .transpose()
+            .map_err(|_| CaptureError::ScratchUnavailable)?;
+        // SAFETY: sysconf has no pointer arguments.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 {
+            return Err(CaptureError::ScratchUnavailable);
+        }
+        let scratch = Self {
+            root,
+            limit,
+            used: AtomicU64::new(0),
+            page: page as u64,
+        };
+        scratch
+            .file()
+            .map_err(|_| CaptureError::ScratchUnavailable)?;
+        Ok(scratch)
+    }
+
+    fn file(&self) -> io::Result<File> {
+        // SAFETY: the string literals are NUL-terminated. The directory
+        // descriptor is live, and a successful call yields a new owned fd.
+        let fd = unsafe {
+            match &self.root {
+                Some(root) => libc::openat(
+                    root.as_raw_fd(),
+                    c".".as_ptr(),
+                    libc::O_TMPFILE | libc::O_EXCL | libc::O_CLOEXEC | libc::O_RDWR,
+                    0o600 as libc::mode_t,
+                ),
+                None => libc::memfd_create(c"surveillance-capture".as_ptr(), libc::MFD_CLOEXEC),
+            }
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a new owned descriptor.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn draft(self: &Arc<Self>, limit: u64) -> Result<Draft, Gap> {
+        let file = self.file().map_err(|_| Gap::ScratchIo)?;
+        Ok(Draft {
+            file: Some(file),
+            scratch: Arc::clone(self),
+            length: 0,
+            charged: 0,
+            limit,
+        })
+    }
+}
+
+fn open_scratch(path: &Path) -> io::Result<File> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = root.metadata()?;
+    // SAFETY: geteuid has no pointer arguments. fstatfs initializes the
+    // provided statfs on success. flock borrows the live directory fd.
+    unsafe {
+        let mut stat = MaybeUninit::<libc::statfs>::uninit();
+        if metadata.uid() != libc::geteuid()
+            || metadata.mode() & 0o777 != 0o700
+            || libc::fstatfs(root.as_raw_fd(), stat.as_mut_ptr()) != 0
+            || stat.assume_init().f_type != libc::TMPFS_MAGIC
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        if libc::flock(root.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(root)
+}
+
+struct Draft {
+    file: Option<File>,
+    scratch: Arc<Scratch>,
+    length: u64,
+    charged: u64,
+    limit: u64,
+}
+
+impl Draft {
+    fn append(&mut self, bytes: &[u8]) -> Result<(), Gap> {
+        let length = self.length + bytes.len() as u64;
+        if length > self.limit {
+            return Err(Gap::UnitLimit);
+        }
+        let charge = length.div_ceil(self.scratch.page) * self.scratch.page;
+        let additional = charge - self.charged;
+        if additional != 0 {
+            self.scratch
+                .used
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(additional)
+                        .filter(|&total| total <= self.scratch.limit)
+                })
+                .map_err(|_| Gap::ScratchLimit)?;
+            self.charged = charge;
+        }
+        self.file
+            .as_mut()
+            .expect("draft has a file")
+            .write_all(bytes)
+            .map_err(|_| Gap::ScratchIo)?;
+        self.length = length;
+        Ok(())
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        // Short concurrent reservations must keep counting this file until
+        // its anonymous tmpfs pages have been released.
+        drop(self.file.take());
+        self.scratch.used.fetch_sub(self.charged, Ordering::AcqRel);
+    }
+}
+
+struct VideoConfig {
+    camera: CameraSettings,
+    detector: DetectorConfig,
+    encoder: VideoEncoder,
+    render_device: Option<PathBuf>,
+    fallback: bool,
+    gop: u32,
+    bitrate: u32,
+}
+
+fn video_cadence(camera: &CameraSettings) -> (Duration, Duration) {
+    let second = Duration::from_secs(1);
+    let input_period = second / camera.input_fps;
+    // The fps filter looks ahead to the next input. A PES without a
+    // declared length also needs the next output to confirm its end.
+    let output_grace = 2 * (second / camera.output_fps) + input_period;
+    (input_period, output_grace)
+}
+
+enum TrackConfig {
+    Video(VideoConfig),
+    Audio(AudioSettings),
+}
+
+impl TrackConfig {
+    fn source(&self) -> Source {
+        match self {
+            Self::Video(_) => Source::Camera,
+            Self::Audio(_) => Source::Microphone,
+        }
+    }
+}
+
+struct Worker {
+    shared: Arc<Shared>,
+    scratch: Arc<Scratch>,
+    config: TrackConfig,
+    synthetic: Option<SyntheticInput>,
+    timeout: Duration,
+    segment_limit: u64,
+}
+
+impl Worker {
+    fn supervise(mut self) {
+        let source = self.config.source();
+        let mut generation = 0;
+        let mut reopen = 0;
+        let mut ever_ready = false;
+        while !self.cancelled() {
+            generation += 1;
+            {
+                let mut state = self.shared.lock();
+                state.tracks[source.index()].generation = generation;
+                if reopen > 0 {
+                    state.tracks[source.index()].state = TrackState::Reopening;
+                    state.event(
+                        source,
+                        self.shared.epoch.elapsed(),
+                        EventKind::Reopening { attempt: reopen },
+                    );
+                }
+            }
+            let mut attempt = Attempt::new(&self, generation, reopen);
+            let mut child = None;
+            let failure = match attempt.capture(&mut child) {
+                Ok(()) => SourceFailure::EndOfInput,
+                Err(failure) => failure,
+            };
+            if self.cancelled() {
+                return;
+            }
+            if attempt.ready {
+                ever_ready = true;
+                reopen = 0;
+            }
+
+            let at = self.shared.epoch.elapsed();
+            let exhausted = usize::from(reopen) == REOPEN_BACKOFF_MS.len();
+            {
+                let mut state = self.shared.lock();
+                state.tracks[source.index()].state = if exhausted {
+                    TrackState::Exhausted
+                } else {
+                    TrackState::Reopening
+                };
+                state.event(
+                    source,
+                    at,
+                    match source {
+                        Source::Camera => EventKind::Lost(failure),
+                        Source::Microphone => EventKind::AudioDegraded(failure),
+                    },
+                );
+                state.event(
+                    source,
+                    at,
+                    EventKind::Discontinuity(if failure == SourceFailure::TimestampReset {
+                        Gap::TimestampReset
+                    } else {
+                        Gap::SourceInterrupted
+                    }),
+                );
+                if source == Source::Camera {
+                    state.gray = None;
+                }
+                if exhausted {
+                    if source == Source::Camera {
+                        self.shared.cancelled.store(true, Ordering::Release);
+                        if !ever_ready {
+                            self.shared.revoked.store(true, Ordering::Release);
+                            state.startup_failed = true;
+                        }
+                    }
+                    state.event(source, at, EventKind::RetryExhausted);
+                } else if let TrackConfig::Video(config) = &mut self.config
+                    && config.fallback
+                    && config.encoder == VideoEncoder::Vaapi
+                    && matches!(
+                        failure,
+                        SourceFailure::EncoderUnavailable | SourceFailure::EncoderFailed
+                    )
+                {
+                    config.encoder = VideoEncoder::Software;
+                    state.encoder = config.encoder;
+                    state.event(source, at, EventKind::EncoderFallback(failure));
+                }
+            }
+            if exhausted {
+                return;
+            }
+
+            // Report the outage before reaping. If kernel I/O still holds
+            // the child, keep ownership and defer reopening the device.
+            drop(child);
+            self.wait_until(
+                Instant::now() + Duration::from_millis(REOPEN_BACKOFF_MS[usize::from(reopen)]),
+            );
+            reopen += 1;
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.shared.cancelled.load(Ordering::Acquire)
+    }
+
+    fn wait_until(&self, deadline: Instant) {
+        while !self.cancelled() {
+            let time = deadline.saturating_duration_since(Instant::now());
+            if time.is_zero() {
+                break;
+            }
+            thread::sleep(time.min(POLL));
+        }
+    }
+}
+
+struct Attempt<'a> {
+    worker: &'a Worker,
+    source: Source,
+    generation: u64,
+    reopen: u8,
+    deadline: Instant,
+    ingress: Option<(i64, i64, Instant)>,
+    output: Option<Instant>,
+    boundary: Option<Instant>,
+    injected_encoder_failure: bool,
+    gray: bool,
+    ready: bool,
+}
+
+impl<'a> Attempt<'a> {
+    fn new(worker: &'a Worker, generation: u64, reopen: u8) -> Self {
+        Self {
+            worker,
+            source: worker.config.source(),
+            generation,
+            reopen,
+            deadline: Instant::now() + worker.timeout,
+            ingress: None,
+            output: None,
+            boundary: None,
+            injected_encoder_failure: false,
+            gray: false,
+            ready: false,
+        }
+    }
+
+    fn capture(&mut self, process: &mut Option<ReapedChild>) -> Result<(), SourceFailure> {
+        let synthetic = self.worker.synthetic;
+        if let Some(input) = synthetic {
+            let track = match self.source {
+                Source::Camera => input.video,
+                Source::Microphone => input.audio,
+            };
+            if self.reopen != 0 && track.fail_reopens {
+                return Err(SourceFailure::Unavailable);
+            }
+            if self.generation == 1 {
+                self.worker.wait_until(
+                    self.deadline
+                        .min(Instant::now() + track.start_delay.min(self.worker.timeout)),
+                );
+                if Instant::now() >= self.deadline {
+                    return Err(SourceFailure::Timeout);
+                }
+            }
+        }
+        if self.worker.cancelled() {
+            return Ok(());
+        }
+        self.check_deadline()?;
+
+        let mut command = encoding::ffmpeg();
+        let mut gray = None;
+        let mut gray_writer = None;
+        let mut processor = match &self.worker.config {
+            TrackConfig::Video(config) => {
+                let (read, write) = UnixStream::pair().map_err(|_| SourceFailure::Unavailable)?;
+                read.set_nonblocking(true)
+                    .map_err(|_| SourceFailure::Unavailable)?;
+                let fd = write.as_raw_fd();
+                // SAFETY: the writer remains open until spawn completes. The
+                // child only invokes fcntl between fork and exec.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                self.video_command(&mut command, config, fd)?;
+                gray = Some(GrayPipe::new(read, config.detector));
+                gray_writer = Some(write);
+                let cuts = synthetic
+                    .filter(|_| self.generation == 1)
+                    .map_or(SyntheticVideoCuts::Normal, |input| input.video_cuts);
+                Processor::Video(Box::new(VideoOutput::new(config, cuts)))
+            }
+            TrackConfig::Audio(config) => {
+                self.audio_command(&mut command, config)?;
+                Processor::Audio(AudioOutput::new(config.sample_rate_hz))
+            }
+        };
+        let child = process.insert(ReapedChild(
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|_| SourceFailure::Unavailable)?,
+        ));
+        drop(gray_writer);
+        let stdout = child.0.stdout.take().ok_or(SourceFailure::Unavailable)?;
+        let stderr = child.0.stderr.take().ok_or(SourceFailure::Unavailable)?;
+        set_nonblocking(&stdout).map_err(|_| SourceFailure::Unavailable)?;
+        set_nonblocking(&stderr).map_err(|_| SourceFailure::Unavailable)?;
+
+        let mut pipes = Pipes::new(stdout, stderr, gray);
+        loop {
+            if self.worker.cancelled() {
+                return Ok(());
+            }
+            self.check_deadline()?;
+            let active = pipes.drain(self, &mut processor)?;
+            self.update_ready();
+            if pipes.finished()
+                && let Some(status) = child.0.try_wait().map_err(|_| SourceFailure::ProcessExit)?
+            {
+                if !status.success() {
+                    return Err(pipes.failure.unwrap_or(SourceFailure::ProcessExit));
+                }
+                if pipes.packets.is_partial() {
+                    return Err(SourceFailure::InvalidOutput);
+                }
+                if self.injected_encoder_failure {
+                    return Err(SourceFailure::EncoderFailed);
+                }
+                return processor.finish(self);
+            }
+            if !active {
+                pipes.poll()?;
+            }
+        }
+    }
+
+    fn check_deadline(&self) -> Result<(), SourceFailure> {
+        let now = Instant::now();
+        let timeout = self.worker.timeout;
+        let (input_period, output_grace, gop) = match &self.worker.config {
+            TrackConfig::Video(config) => {
+                let (input_period, output_grace) = video_cadence(&config.camera);
+                (
+                    input_period,
+                    output_grace,
+                    Duration::from_secs(1) * config.gop / config.camera.output_fps,
+                )
+            }
+            TrackConfig::Audio(_) => (Duration::ZERO, Duration::ZERO, Duration::ZERO),
+        };
+        if self
+            .ingress
+            .is_some_and(|(_, _, last)| now - last >= timeout + input_period)
+        {
+            return Err(SourceFailure::Timeout);
+        }
+        if !self.ready {
+            let grace = if self.ingress.is_some() {
+                output_grace + input_period
+            } else {
+                input_period
+            };
+            if now >= self.deadline + grace {
+                return Err(SourceFailure::Timeout);
+            }
+        } else {
+            if self
+                .output
+                .is_some_and(|last| now - last >= timeout + output_grace)
+            {
+                return Err(SourceFailure::Timeout);
+            }
+            if self
+                .boundary
+                .is_some_and(|last| now - last >= gop + timeout + output_grace)
+            {
+                return Err(SourceFailure::BoundaryTimeout);
+            }
+        }
+        Ok(())
+    }
+
+    fn update_ready(&mut self) {
+        if self.ready
+            || self.worker.cancelled()
+            || self.ingress.is_none()
+            || self.output.is_none()
+            || (self.source == Source::Camera && (!self.gray || self.boundary.is_none()))
+        {
+            return;
+        }
+        self.ready = true;
+        let mut state = self.worker.shared.lock();
+        state.tracks[self.source.index()].state = TrackState::Running;
+        let kind = if self.reopen > 0 {
+            EventKind::Recovered
+        } else {
+            EventKind::Started
+        };
+        state.event(self.source, self.elapsed(), kind);
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.worker.shared.epoch.elapsed()
+    }
+
+    fn ingress(
+        &mut self,
+        pts: i64,
+        samples: i64,
+        rate: i64,
+        slack: i64,
+    ) -> Result<(), SourceFailure> {
+        let session_time = ticks(self.elapsed(), rate);
+        let tolerance = ticks(SOURCE_CLOCK_TOLERANCE, rate);
+        if pts < -tolerance
+            || pts > session_time + tolerance
+            || session_time - pts > ticks(self.worker.timeout, rate) + tolerance
+            || self.ingress.is_some_and(|(previous, count, _)| {
+                let delta = pts - previous;
+                delta <= 0 || (delta - count).abs() > slack
+            })
+        {
+            return Err(SourceFailure::TimestampReset);
+        }
+        self.ingress = Some((pts, samples, Instant::now()));
+        Ok(())
+    }
+
+    fn time_filter(
+        &self,
+        rate: i64,
+        synthetic_start: Option<Duration>,
+        drift_ppm: i32,
+    ) -> Result<String, SourceFailure> {
+        if let Some(start) = synthetic_start {
+            let offset = ticks(start, rate);
+            let scale = 1.0 + f64::from(drift_ppm) / 1_000_000.0;
+            Ok(format!("round((PTS-STARTPTS)*{scale:.6})+{offset}"))
+        } else {
+            // Pair realtime with a monotonic midpoint. Each source open,
+            // including recovery, uses the same session Instant as origin.
+            let before = self.elapsed();
+            let realtime = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| SourceFailure::TimestampReset)?;
+            let after = self.elapsed();
+            let origin = realtime
+                .checked_sub(before + (after - before) / 2)
+                .ok_or(SourceFailure::TimestampReset)?;
+            Ok(format!("PTS-{}", ticks(origin, rate)))
+        }
+    }
+
+    fn video_command(
+        &mut self,
+        command: &mut Command,
+        config: &VideoConfig,
+        gray_fd: RawFd,
+    ) -> Result<(), SourceFailure> {
+        let camera = &config.camera;
+        let detector = config.detector;
+        let mut actual_encoder = config.encoder;
+        let mut miss_first_cut = false;
+        let mut synthetic_start = None;
+        if let Some(input) = self.worker.synthetic {
+            let mut length = if self.generation == 1 {
+                input.video.first_run
+            } else {
+                None
+            };
+            miss_first_cut = self.generation == 1
+                && matches!(
+                    input.video_cuts,
+                    SyntheticVideoCuts::MissingFirst | SyntheticVideoCuts::FalseFirst
+                );
+            if config.encoder == VideoEncoder::Vaapi {
+                match input.vaapi {
+                    SyntheticVaapi::Unavailable => return Err(SourceFailure::EncoderUnavailable),
+                    SyntheticVaapi::Emulated => {}
+                    SyntheticVaapi::FailsAfter(duration) => {
+                        if length.is_none_or(|end| duration < end) {
+                            length = Some(duration);
+                            self.injected_encoder_failure = true;
+                        }
+                    }
+                }
+            }
+            actual_encoder = VideoEncoder::Software;
+            let start = self.elapsed();
+            synthetic_start = Some(start);
+            let mut graph = format!(
+                "color=c=black:s={}x{}:r={},drawbox=color=white:t=fill:enable='lt(mod(t+{:.9},1),0.24)'",
+                camera.width,
+                camera.height,
+                camera.input_fps,
+                start.as_secs_f64(),
+            );
+            if let Some(length) = length {
+                graph.push_str(&format!(",trim=duration={:.9}", length.as_secs_f64()));
+            }
+            command.args([
+                "-re",
+                "-readrate_initial_burst",
+                "0.001",
+                "-f",
+                "lavfi",
+                "-i",
+                &graph,
+            ]);
+        } else {
+            if actual_encoder == VideoEncoder::Vaapi {
+                let device = config
+                    .render_device
+                    .as_deref()
+                    .ok_or(SourceFailure::EncoderUnavailable)?;
+                encoding::render_device(command, device);
+            }
+            let input_format = match camera.input_format {
+                InputFormat::H264 => "h264",
+                InputFormat::Mjpeg => "mjpeg",
+            };
+            command
+                .args([
+                    "-probesize",
+                    "1048576",
+                    "-analyzeduration",
+                    "1000000",
+                    "-threads",
+                    "2",
+                    "-f",
+                    "v4l2",
+                    "-timestamps",
+                    "abs",
+                    "-input_format",
+                    input_format,
+                    "-video_size",
+                    &format!("{}x{}", camera.width, camera.height),
+                    "-framerate",
+                    &camera.input_fps.to_string(),
+                    "-i",
+                ])
+                .arg(&camera.device);
+        }
+        let time = self.time_filter(CLOCK, synthetic_start, 0)?;
+        let period =
+            (detector.min_sample_period.as_nanos() * CLOCK as u128).div_ceil(1_000_000_000);
+        let upload = match actual_encoder {
+            VideoEncoder::Software => "format=yuv420p",
+            VideoEncoder::Vaapi => "format=nv12,hwupload@capture",
+        };
+        let filters = format!(
+            "[0:v]settb=1/{CLOCK},setpts='{time}',showinfo@ingress=checksum=0,split[encode][sample];\
+             [encode]fps=fps={}:round=up,{upload}[video];\
+             [sample]select='isnan(prev_selected_pts)+gte(pts-prev_selected_pts,{period})',\
+             scale={}:{}:flags=area,format=gray,showinfo@gray=checksum=0[gray]",
+            camera.output_fps, detector.width, detector.height
+        );
+        command.args(["-filter_complex", &filters, "-map", "[video]"]);
+        encoding::video_encoder(
+            command,
+            actual_encoder,
+            config.bitrate,
+            config.gop,
+            miss_first_cut,
+        );
+        encoding::transport_output(command);
+        command.args([
+            "-map",
+            "[gray]",
+            "-c:v",
+            "rawvideo",
+            "-threads:v",
+            "1",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            &format!("pipe:{gray_fd}"),
+        ]);
+        Ok(())
+    }
+
+    fn audio_command(
+        &self,
+        command: &mut Command,
+        config: &AudioSettings,
+    ) -> Result<(), SourceFailure> {
+        let rate = i64::from(config.sample_rate_hz);
+        let (start, drift) = if let Some(input) = self.worker.synthetic {
+            let start = self.elapsed();
+            let drift = input.audio_clock_ppm;
+            let scale = 1.0 + f64::from(drift) / 1_000_000.0;
+            let mut graph = format!(
+                "aevalsrc='if(lt(mod(t*{scale:.6}+{:.9},1),0.24),0.7*sin(2*PI*1000*t),0)':s={rate}:n={}",
+                start.as_secs_f64(),
+                rate / 50
+            );
+            if self.generation == 1
+                && let Some(length) = input.audio.first_run
+            {
+                graph.push_str(&format!(",atrim=duration={:.9}", length.as_secs_f64()));
+            }
+            command.args([
+                "-re",
+                "-readrate_initial_burst",
+                "0.001",
+                "-f",
+                "lavfi",
+                "-i",
+                &graph,
+            ]);
+            (Some(start), drift)
+        } else {
+            command.args([
+                "-f",
+                "alsa",
+                "-sample_rate",
+                &rate.to_string(),
+                "-channels",
+                "1",
+                "-i",
+                &config.device,
+            ]);
+            (None, 0)
+        };
+        let time = self.time_filter(rate, start, drift)?;
+        let filters = format!(
+            "asettb=1/{rate},asetpts='{time}',ashowinfo@ingress,\
+             aresample={rate}:async={}:min_comp=0.002:min_hard_comp=3600:comp_duration=1:max_soft_comp=0.01,\
+             asetnsamples=n={AAC_SAMPLES}:p=0,asettb=1/{rate},asetpts=N+STARTPTS,ashowinfo@pcm",
+            rate / 100
+        );
+        command.args([
+            "-map",
+            "0:a:0",
+            "-af",
+            &filters,
+            "-c:a",
+            "aac",
+            "-profile:a",
+            "aac_low",
+            "-ac",
+            "1",
+            "-b:a",
+            &format!("{}k", config.bitrate_kbps),
+        ]);
+        encoding::transport_output(command);
+        Ok(())
+    }
+}
+
+struct ReapedChild(Child);
+
+impl Drop for ReapedChild {
+    fn drop(&mut self) {
+        // A task stuck in kernel I/O can delay wait. The session keeps the
+        // scratch reservation while its worker is waiting to reap the child.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn set_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
+    let fd = fd.as_raw_fd();
+    // SAFETY: fcntl borrows a live descriptor and takes an integer flag.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+struct GrayPipe {
+    socket: UnixStream,
+    frame: Framed,
+    timestamps: VecDeque<Duration>,
+    detector: DetectorConfig,
+    eof: bool,
+}
+
+impl GrayPipe {
+    fn new(socket: UnixStream, detector: DetectorConfig) -> Self {
+        Self {
+            socket,
+            frame: Framed::new(detector.width * detector.height),
+            timestamps: VecDeque::new(),
+            detector,
+            eof: false,
+        }
+    }
+
+    fn timestamp(&mut self, pts: i64) -> Result<(), SourceFailure> {
+        if self.timestamps.len() == 64 {
+            return Err(SourceFailure::InvalidOutput);
+        }
+        let timestamp = Duration::from_nanos(nanos(pts, CLOCK).max(0) as u64);
+        self.timestamps.push_back(timestamp);
+        Ok(())
+    }
+
+    fn drain(
+        &mut self,
+        attempt: &mut Attempt<'_>,
+        stderr_eof: bool,
+    ) -> Result<bool, SourceFailure> {
+        let mut active = false;
+        for _ in 0..8 {
+            if self.eof || (self.timestamps.is_empty() && !stderr_eof) {
+                break;
+            }
+            let Some(count) = optional_read(&mut self.socket, self.frame.remaining())
+                .map_err(|_| SourceFailure::InvalidOutput)?
+            else {
+                break;
+            };
+            active = true;
+            if count == 0 {
+                if self.frame.is_partial() || !self.timestamps.is_empty() {
+                    return Err(SourceFailure::InvalidOutput);
+                }
+                self.eof = true;
+                break;
+            }
+            if let Some(frame) = self.frame.accept(count) {
+                let timestamp = self
+                    .timestamps
+                    .pop_front()
+                    .ok_or(SourceFailure::InvalidOutput)?;
+                attempt
+                    .worker
+                    .shared
+                    .sample(self.detector, attempt.generation, timestamp, frame);
+                attempt.gray = true;
+            }
+        }
+        Ok(active)
+    }
+}
+
+struct Pipes {
+    stdout: BufReader<ChildStdout>,
+    stderr: ChildStderr,
+    gray: Option<GrayPipe>,
+    packets: Framed,
+    stdout_eof: bool,
+    stderr_eof: bool,
+    line: Vec<u8>,
+    oversized: bool,
+    failure: Option<SourceFailure>,
+}
+
+impl Pipes {
+    fn new(stdout: ChildStdout, stderr: ChildStderr, gray: Option<GrayPipe>) -> Self {
+        Self {
+            stdout: BufReader::with_capacity(TS_SIZE * 128, stdout),
+            stderr,
+            gray,
+            packets: Framed::new(TS_SIZE),
+            stdout_eof: false,
+            stderr_eof: false,
+            line: Vec::with_capacity(1024),
+            oversized: false,
+            failure: None,
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.stdout_eof && self.stderr_eof && self.gray.as_ref().is_none_or(|gray| gray.eof)
+    }
+
+    fn drain(
+        &mut self,
+        attempt: &mut Attempt<'_>,
+        processor: &mut Processor,
+    ) -> Result<bool, SourceFailure> {
+        let mut active = self.drain_stderr(attempt, processor)?;
+        if let Some(gray) = &mut self.gray {
+            active |= gray.drain(attempt, self.stderr_eof)?;
+        }
+        for _ in 0..128 {
+            if self.stdout_eof {
+                break;
+            }
+            let Some(count) = optional_read(&mut self.stdout, self.packets.remaining())
+                .map_err(|_| SourceFailure::InvalidOutput)?
+            else {
+                break;
+            };
+            active = true;
+            if count == 0 {
+                self.stdout_eof = true;
+                break;
+            }
+            if let Some(bytes) = self.packets.accept(count) {
+                let bytes: [u8; TS_SIZE] = bytes.try_into().expect("fixed TS packet");
+                let packet = Packet::parse(&bytes).ok_or(SourceFailure::InvalidOutput)?;
+                // FFmpeg logs PCM metadata before encoding the corresponding
+                // packet. Drain again if stdout became readable after stderr.
+                if matches!(processor, Processor::Audio(_))
+                    && packet.pid == STREAM_PID
+                    && packet.start
+                {
+                    self.drain_stderr(attempt, processor)?;
+                }
+                processor.packet(attempt, packet)?;
+            }
+        }
+        Ok(active)
+    }
+
+    fn drain_stderr(
+        &mut self,
+        attempt: &mut Attempt<'_>,
+        processor: &mut Processor,
+    ) -> Result<bool, SourceFailure> {
+        if self.stderr_eof {
+            return Ok(false);
+        }
+        let mut bytes = [0; 8192];
+        let Some(count) = optional_read(&mut self.stderr, &mut bytes)
+            .map_err(|_| SourceFailure::InvalidOutput)?
+        else {
+            return Ok(false);
+        };
+        if count == 0 {
+            self.stderr_eof = true;
+        }
+        for &byte in &bytes[..count] {
+            match byte {
+                b'\n' => {
+                    if !self.oversized
+                        && let Ok(line) = std::str::from_utf8(&self.line)
+                    {
+                        if line.starts_with("[showinfo@ingress ")
+                            && let Some(pts) = field(line, " pts:")
+                        {
+                            let TrackConfig::Video(config) = &attempt.worker.config else {
+                                return Err(SourceFailure::InvalidOutput);
+                            };
+                            let dimensions = |line: &str| -> Option<(u32, u32)> {
+                                let (width, height) = value(line, " s:")?.split_once('x')?;
+                                Some((width.parse().ok()?, height.parse().ok()?))
+                            };
+                            if dimensions(line) != Some((config.camera.width, config.camera.height))
+                            {
+                                return Err(SourceFailure::InvalidOutput);
+                            }
+                            let step = CLOCK / i64::from(config.camera.input_fps);
+                            attempt.ingress(pts, step, CLOCK, (step / 2).max(CLOCK / 125))?;
+                        } else if line.starts_with("[ashowinfo@ingress ")
+                            && let (Some(pts), Some(samples)) =
+                                (field(line, " pts:"), field(line, " nb_samples:"))
+                        {
+                            let Processor::Audio(output) = processor else {
+                                return Err(SourceFailure::InvalidOutput);
+                            };
+                            let rate = field(line, " rate:")
+                                .filter(|&rate| rate > 0)
+                                .ok_or(SourceFailure::InvalidOutput)?;
+                            let samples = rounded(samples * output.rate(), rate);
+                            attempt.ingress(pts, samples, output.rate(), output.rate() / 25)?;
+                        } else if line.starts_with("[showinfo@gray ")
+                            && let Some(pts) = field(line, " pts:")
+                        {
+                            self.gray
+                                .as_mut()
+                                .ok_or(SourceFailure::InvalidOutput)?
+                                .timestamp(pts)?;
+                        } else if line.starts_with("[ashowinfo@pcm ")
+                            && let (Some(pts), Some(samples)) =
+                                (field(line, " pts:"), field(line, " nb_samples:"))
+                        {
+                            let Processor::Audio(output) = processor else {
+                                return Err(SourceFailure::InvalidOutput);
+                            };
+                            output.pcm(pts, samples)?;
+                        } else if (line.starts_with("[video4linux2,v4l2 ")
+                            || line.starts_with("[alsa "))
+                            && (line.contains("Input/output error") || line.contains("Cannot open"))
+                        {
+                            self.failure = Some(SourceFailure::Unavailable);
+                        } else if attempt.worker.synthetic.is_none()
+                            && let TrackConfig::Video(config) = &attempt.worker.config
+                            && config.encoder == VideoEncoder::Vaapi
+                            && self.failure != Some(SourceFailure::Unavailable)
+                            && let Some(failure) = vaapi_failure(line)
+                        {
+                            self.failure = Some(failure);
+                        }
+                    }
+                    self.oversized = false;
+                    self.line.clear();
+                }
+                _ if self.line.len() == 4096 => self.oversized = true,
+                _ => self.line.push(byte),
+            }
+        }
+        Ok(true)
+    }
+
+    fn poll(&self) -> Result<(), SourceFailure> {
+        let fd = |descriptor, enabled| libc::pollfd {
+            fd: if enabled { descriptor } else { -1 },
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut fds = [
+            fd(self.stdout.get_ref().as_raw_fd(), !self.stdout_eof),
+            fd(self.stderr.as_raw_fd(), !self.stderr_eof),
+            self.gray.as_ref().map_or_else(
+                || fd(-1, false),
+                |gray| {
+                    fd(
+                        gray.socket.as_raw_fd(),
+                        !gray.eof && (!gray.timestamps.is_empty() || self.stderr_eof),
+                    )
+                },
+            ),
+        ];
+        // SAFETY: fds is a live contiguous array for this bounded poll.
+        let result = unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                POLL.as_millis() as i32,
+            )
+        };
+        if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err(SourceFailure::InvalidOutput);
+        }
+        Ok(())
+    }
+}
+
+fn vaapi_failure(line: &str) -> Option<SourceFailure> {
+    let upload = line.starts_with("[hwupload@capture ") || line.starts_with("[hwupload ");
+    let output_diagnostic = if line.starts_with("[vost#") {
+        line.split_once("] ").map_or(line, |(_, message)| message)
+    } else {
+        line
+    };
+    if output_diagnostic == "Unknown encoder 'h264_vaapi'"
+        || (line.starts_with("Invalid device specification \"vaapi=")
+            && line.ends_with("\": unknown device type"))
+        || line.starts_with("Device creation failed:")
+        || (line.starts_with("[AVHWDeviceContext ")
+            && (line.contains("Failed") || line.contains("No VA display")))
+        || (upload
+            && (line.contains("Query format failed")
+                || line.contains("A hardware device reference is required")))
+    {
+        return Some(SourceFailure::EncoderUnavailable);
+    }
+
+    // Only classify diagnostics tied to the selected hardware path. Generic
+    // output errors can also follow input failure or process interruption.
+    if (line.starts_with("[h264_vaapi ") || upload)
+        && ["Failed", "Error", "Unable", "No usable"]
+            .iter()
+            .any(|message| line.contains(message))
+    {
+        return Some(SourceFailure::EncoderFailed);
+    }
+    None
+}
+
+fn value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    line.split_once(name)?.1.split_whitespace().next()
+}
+
+fn field(line: &str, name: &str) -> Option<i64> {
+    value(line, name)?.parse().ok()
+}
+
+enum Processor {
+    Video(Box<VideoOutput>),
+    Audio(AudioOutput),
+}
+
+impl Processor {
+    fn packet(
+        &mut self,
+        attempt: &mut Attempt<'_>,
+        packet: Packet<'_>,
+    ) -> Result<(), SourceFailure> {
+        match self {
+            Self::Video(video) => video.packet(attempt, packet),
+            Self::Audio(audio) => audio.packet(attempt, packet),
+        }
+    }
+
+    fn finish(&mut self, attempt: &mut Attempt<'_>) -> Result<(), SourceFailure> {
+        match self {
+            Self::Video(video) => {
+                video.finish_picture(attempt)?;
+                video.publish(attempt);
+            }
+            Self::Audio(audio) if audio.pending.is_some() || !audio.pcm.is_empty() => {
+                return Err(SourceFailure::InvalidOutput);
+            }
+            Self::Audio(_) => {}
+        }
+        attempt.update_ready();
+        Ok(())
+    }
+}
+
+fn check_counter(last: &mut Option<u8>, packet: &Packet<'_>) -> Result<(), SourceFailure> {
+    if last.is_some_and(|counter| (counter + 1) & 15 != packet.counter) {
+        return Err(SourceFailure::InvalidOutput);
+    }
+    *last = Some(packet.counter);
+    Ok(())
+}
+
+fn append(attempt: &Attempt<'_>, draft: &mut Option<Draft>, bytes: &[u8]) {
+    if let Some(open) = draft
+        && let Err(gap) = open.append(bytes)
+    {
+        *draft = None;
+        attempt.worker.shared.gap(attempt.source, gap);
+    }
+}
+
+fn draft(attempt: &Attempt<'_>) -> Option<Draft> {
+    match attempt.worker.scratch.draft(attempt.worker.segment_limit) {
+        Ok(draft) => Some(draft),
+        Err(gap) => {
+            attempt.worker.shared.gap(attempt.source, gap);
+            None
+        }
+    }
+}
+
+struct Picture {
+    length: Option<usize>,
+    received: usize,
+    annex_b: AnnexB,
+    boundary: Option<Fragment>,
+}
+
+struct Fragment {
+    first_frame: i64,
+    frames: u32,
+    draft: Option<Draft>,
+}
+
+struct VideoOutput {
+    format: VideoFormat,
+    gop: u32,
+    continuity: Option<u8>,
+    tables: [Option<[u8; TS_SIZE]>; 2],
+    last_frame: Option<i64>,
+    first_frame: Option<i64>,
+    cuts: SyntheticVideoCuts,
+    picture: Option<Picture>,
+    fragment: Option<Fragment>,
+}
+
+impl VideoOutput {
+    fn new(config: &VideoConfig, cuts: SyntheticVideoCuts) -> Self {
+        Self {
+            format: VideoFormat {
+                width: config.camera.width,
+                height: config.camera.height,
+                frames_per_second: config.camera.output_fps,
+            },
+            gop: config.gop,
+            continuity: None,
+            tables: [None, None],
+            last_frame: None,
+            first_frame: None,
+            cuts,
+            picture: None,
+            fragment: None,
+        }
+    }
+
+    fn packet(
+        &mut self,
+        attempt: &mut Attempt<'_>,
+        packet: Packet<'_>,
+    ) -> Result<(), SourceFailure> {
+        if packet.payload.is_empty() {
+            return Ok(());
+        }
+        match packet.pid {
+            0 | PMT_PID if packet.start => {
+                self.tables[usize::from(packet.pid == PMT_PID)] = Some(*packet.bytes);
+                return Ok(());
+            }
+            STREAM_PID => check_counter(&mut self.continuity, &packet)?,
+            _ => return Ok(()),
+        }
+        let payload = if packet.start {
+            self.finish_picture(attempt)?;
+            let pes = Pes::parse(packet.payload, 0xe0).ok_or(SourceFailure::InvalidOutput)?;
+            let fps = i64::from(self.format.frames_per_second);
+            let pts = unwrap(pes.pts, ticks(attempt.elapsed(), CLOCK));
+            let frame = rounded(pts * fps, CLOCK);
+            if pes.pts != pes.dts || (pts - rounded(frame * CLOCK, fps)).abs() > 1 {
+                return Err(SourceFailure::InvalidOutput);
+            }
+            if let Some(last) = self.last_frame
+                && frame != last + 1
+            {
+                return Err(SourceFailure::TimestampReset);
+            }
+            let offset = frame - *self.first_frame.get_or_insert(frame);
+            let random_access = match self.cuts {
+                SyntheticVideoCuts::FalseFirst if offset == i64::from(self.gop) => true,
+                SyntheticVideoCuts::SuppressAfterFirst if offset > 0 => false,
+                _ => packet.random_access,
+            };
+            if self.last_frame.is_none() && !random_access {
+                self.discard(attempt);
+            }
+            self.last_frame = Some(frame);
+            if let Some(open) = &self.fragment {
+                let elapsed = frame - open.first_frame;
+                let bound = i64::from(self.gop);
+                if elapsed > bound || (elapsed == bound && !random_access) {
+                    self.discard(attempt);
+                }
+            }
+            let boundary = if random_access {
+                // Both drafts count against the same scratch budget until
+                // the new picture proves the preceding fragment can close.
+                let mut open = draft(attempt);
+                for table in &self.tables {
+                    let table = table.as_ref().ok_or(SourceFailure::InvalidOutput)?;
+                    append(attempt, &mut open, table);
+                }
+                Some(Fragment {
+                    first_frame: frame,
+                    frames: 0,
+                    draft: open,
+                })
+            } else {
+                None
+            };
+            self.picture = Some(Picture {
+                length: pes.length,
+                received: 0,
+                annex_b: AnnexB::default(),
+                boundary,
+            });
+            pes.payload
+        } else {
+            packet.payload
+        };
+
+        let picture = self.picture.as_mut().ok_or(SourceFailure::InvalidOutput)?;
+        picture.received += payload.len();
+        if picture
+            .length
+            .is_some_and(|length| picture.received > length)
+        {
+            return Err(SourceFailure::InvalidOutput);
+        }
+        picture.annex_b.inspect(payload);
+        if let Some(open) = picture.boundary.as_mut().or(self.fragment.as_mut()) {
+            append(attempt, &mut open.draft, packet.bytes);
+        }
+        if picture.length == Some(picture.received) {
+            self.finish_picture(attempt)?;
+        }
+        Ok(())
+    }
+
+    fn finish_picture(&mut self, attempt: &mut Attempt<'_>) -> Result<(), SourceFailure> {
+        let Some(picture) = self.picture.take() else {
+            return Ok(());
+        };
+        if picture
+            .length
+            .is_some_and(|length| length != picture.received)
+            || !picture.annex_b.has_picture()
+        {
+            return Err(SourceFailure::InvalidOutput);
+        }
+        if let Some(boundary) = picture.boundary {
+            if !picture.annex_b.is_idr() {
+                self.discard(attempt);
+                return Ok(());
+            }
+            self.publish(attempt);
+            self.fragment = Some(boundary);
+            attempt.boundary = Some(Instant::now());
+        } else if !picture.annex_b.is_inter() {
+            self.discard(attempt);
+            return Ok(());
+        }
+        attempt.output = Some(Instant::now());
+        if let Some(open) = &mut self.fragment {
+            open.frames += 1;
+        }
+        Ok(())
+    }
+
+    fn discard(&mut self, attempt: &Attempt<'_>) {
+        self.fragment = None;
+        attempt.worker.shared.gap(Source::Camera, Gap::UnsafeCut);
+    }
+
+    fn publish(&mut self, attempt: &Attempt<'_>) {
+        let Some(Fragment {
+            first_frame,
+            frames,
+            draft: Some(draft),
+        }) = self.fragment.take()
+        else {
+            return;
+        };
+        if !(1..=self.gop).contains(&frames) {
+            return;
+        }
+        let fps = self.format.frames_per_second;
+        let time = nanos(first_frame, i64::from(fps));
+        attempt.worker.shared.publish(
+            Source::Camera,
+            Timing {
+                generation: attempt.generation,
+                presentation_ns: time,
+                decode_ns: time,
+                playable_duration: Duration::from_secs(u64::from(frames)) / fps,
+            },
+            Codec::H264 {
+                format: self.format,
+                boundary: RandomAccess::ClosedIdr,
+                frames,
+            },
+            draft,
+        );
+    }
+}
+
+struct AudioUnit {
+    expected: usize,
+    received: usize,
+    pts: i64,
+    samples: u16,
+    priming: u16,
+    draft: Option<Draft>,
+}
+
+struct AudioOutput {
+    format: AudioFormat,
+    continuity: Option<u8>,
+    pcm: VecDeque<(i64, u16)>,
+    pending: Option<AudioUnit>,
+    primed: bool,
+}
+
+impl AudioOutput {
+    fn new(sample_rate_hz: u32) -> Self {
+        Self {
+            format: AudioFormat { sample_rate_hz },
+            continuity: None,
+            pcm: VecDeque::new(),
+            pending: None,
+            primed: false,
+        }
+    }
+
+    fn rate(&self) -> i64 {
+        i64::from(self.format.sample_rate_hz)
+    }
+
+    fn pcm(&mut self, pts: i64, samples: i64) -> Result<(), SourceFailure> {
+        if !(1..=AAC_SAMPLES).contains(&samples) || self.pcm.len() == 128 {
+            return Err(SourceFailure::InvalidOutput);
+        }
+        self.pcm.push_back((pts, samples as u16));
+        Ok(())
+    }
+
+    fn packet(
+        &mut self,
+        attempt: &mut Attempt<'_>,
+        packet: Packet<'_>,
+    ) -> Result<(), SourceFailure> {
+        if packet.pid != STREAM_PID || packet.payload.is_empty() {
+            return Ok(());
+        }
+        check_counter(&mut self.continuity, &packet)?;
+        let payload = if packet.start {
+            if self.pending.is_some() {
+                return Err(SourceFailure::InvalidOutput);
+            }
+            let pes = Pes::parse(packet.payload, 0xc0).ok_or(SourceFailure::InvalidOutput)?;
+            let expected = adts_length(pes.payload, self.format.sample_rate_hz)
+                .filter(|&length| Some(length) == pes.length)
+                .ok_or(SourceFailure::InvalidOutput)?;
+            let (mut pts, mut samples) = *self.pcm.front().ok_or(SourceFailure::InvalidOutput)?;
+            let mut priming = 0;
+            if !self.primed {
+                pts -= AAC_SAMPLES;
+                priming = AAC_SAMPLES as u16;
+                samples = priming;
+                self.primed = true;
+            } else {
+                self.pcm.pop_front();
+            }
+            let expected_pts = rounded(pts * CLOCK, self.rate());
+            if pes.pts != pes.dts || (unwrap(pes.pts, expected_pts) - expected_pts).abs() > 1 {
+                return Err(SourceFailure::InvalidOutput);
+            }
+            self.pending = Some(AudioUnit {
+                expected,
+                received: 0,
+                pts,
+                samples,
+                priming,
+                draft: draft(attempt),
+            });
+            pes.payload
+        } else {
+            packet.payload
+        };
+        let unit = self.pending.as_mut().ok_or(SourceFailure::InvalidOutput)?;
+        unit.received += payload.len();
+        if unit.received > unit.expected {
+            return Err(SourceFailure::InvalidOutput);
+        }
+        append(attempt, &mut unit.draft, payload);
+        if unit.received == unit.expected {
+            let unit = self.pending.take().expect("complete audio unit");
+            let playable = unit.samples - unit.priming;
+            if playable != 0 {
+                attempt.output = Some(Instant::now());
+            }
+            if let Some(draft) = unit.draft {
+                let rate = self.rate();
+                let time = nanos(unit.pts, rate);
+                attempt.worker.shared.publish(
+                    Source::Microphone,
+                    Timing {
+                        generation: attempt.generation,
+                        presentation_ns: time,
+                        decode_ns: time,
+                        playable_duration: Duration::from_nanos(
+                            nanos(i64::from(playable), rate) as u64
+                        ),
+                    },
+                    Codec::AacLc {
+                        format: self.format,
+                        samples: AAC_SAMPLES as u16,
+                        priming: unit.priming,
+                        padding: AAC_SAMPLES as u16 - unit.samples,
+                    },
+                    draft,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SourceFailure, vaapi_failure};
+
+    #[test]
+    fn vaapi_diagnostics_distinguish_hardware_and_source_failures() {
+        for line in [
+            "Invalid device specification \"vaapi=capture:/dev/dri/renderD128\": unknown device type",
+            "Unknown encoder 'h264_vaapi'",
+            "[vost#0:0 @ 0x1234] Unknown encoder 'h264_vaapi'",
+            "[hwupload@capture @ 0x1234] Query format failed for 'hwupload@capture': Invalid argument",
+            "[hwupload @ 0x1234] A hardware device reference is required to upload frames to.",
+        ] {
+            assert_eq!(
+                vaapi_failure(line),
+                Some(SourceFailure::EncoderUnavailable),
+                "{line}"
+            );
+        }
+
+        assert_eq!(
+            vaapi_failure("[hwupload@capture @ 0x1234] Failed to upload frame: -5"),
+            Some(SourceFailure::EncoderFailed)
+        );
+        for line in [
+            "Invalid device specification \"other=capture:\": unknown device type",
+            "[vost#0:0 @ 0x1234] Unknown encoder 'libx264'",
+            "[video4linux2,v4l2 @ 0x1234] ioctl(VIDIOC_DQBUF): Input/output error",
+            "Error reinitializing filters!",
+            "[scale @ 0x1234] Query format failed: Invalid argument",
+        ] {
+            assert_eq!(vaapi_failure(line), None, "{line}");
+        }
+    }
+}
