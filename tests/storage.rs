@@ -3,7 +3,7 @@ use std::{
     os::unix::fs::symlink,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use nas_surveillance::{
@@ -44,6 +44,10 @@ impl Fixture {
         let example = include_str!("../config.example.toml")
             .replace("control = []", "control = [{ actor = 1001, route = 2001 }]")
             .replace("delivery_routes = []", "delivery_routes = [2001]")
+            .replace(
+                "min_archive_free_bytes = 10000000000",
+                "min_archive_free_bytes = 1",
+            )
             .replace("/data/state", &format!("/data/state{suffix}"))
             .replace("/data/", &format!("{}/", root.display()));
         let settings = Settings::parse(&example).unwrap();
@@ -113,7 +117,7 @@ fn storage_migrates_an_empty_database_and_rejects_a_future_schema() {
     };
     assert_eq!(version(), 0);
     let storage = f.open();
-    assert_eq!(version(), 3);
+    assert_eq!(version(), 7);
     let (mut core, effect) = f.restore(&storage);
     assert_eq!(desired(&mut core), DesiredState::Disarmed);
     assert_eq!(effect, None);
@@ -122,12 +126,12 @@ fn storage_migrates_an_empty_database_and_rejects_a_future_schema() {
     assert!(!f.root.join("spool").exists());
     drop(storage);
 
-    raw.pragma_update(None, "user_version", 4).unwrap();
+    raw.pragma_update(None, "user_version", 8).unwrap();
     assert_eq!(
         Storage::open(&f.settings).err(),
         Some(StorageError::IncompatibleDatabase)
     );
-    assert_eq!(version(), 4);
+    assert_eq!(version(), 8);
 }
 
 #[test]
@@ -237,6 +241,20 @@ fn storage_rolls_back_rejected_intent_and_incident_writes() {
     assert_eq!(desired(&mut core), DesiredState::Disarmed);
     assert_ne!(request(&mut core, Command::Arm), arm);
     assert_eq!(storage.start_incident(100), Err(StorageError::Constraint));
+    raw.execute_batch(
+        "DROP TRIGGER reject_part;
+         CREATE TRIGGER reject_preview BEFORE INSERT ON preview_intents BEGIN
+             SELECT RAISE(ABORT, 'fixture private data');
+         END;",
+    )
+    .unwrap();
+    assert_eq!(storage.start_incident(100), Err(StorageError::Constraint));
+    let part_count: i64 = raw
+        .query_row("SELECT count(*) FROM event_parts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(part_count, 0);
+    raw.execute_batch("DROP TRIGGER reject_arm; DROP TRIGGER reject_preview;")
+        .unwrap();
 
     drop(storage);
     let reopened = f.open();
@@ -311,4 +329,215 @@ fn storage_restores_owned_part_names_and_pages_incident_history() {
     assert_ne!(initial.archive_name(), other.archive_name());
     assert_ne!(initial.archive_name(), followups[0].archive_name());
     assert_eq!(initial.archive_name().components().count(), 1);
+}
+
+const ACCOUNTING_SCHEMA: &[&str] = &[
+    r"
+    CREATE TABLE intent (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        armed INTEGER NOT NULL CHECK (armed IN (0, 1))
+    ) STRICT;
+    INSERT INTO intent VALUES (1, 0);
+
+    CREATE TABLE incidents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
+        triggered_at_ms INTEGER NOT NULL CHECK (triggered_at_ms >= 0)
+    ) STRICT;
+    CREATE TABLE event_parts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
+        incident_id INTEGER NOT NULL REFERENCES incidents(id)
+    ) STRICT;
+    CREATE INDEX event_parts_by_incident ON event_parts(incident_id, id);
+",
+    include_str!("../src/storage/media.sql"),
+    include_str!("../src/storage/media_accounting.sql"),
+];
+const RETENTION_SCHEMA: &str = include_str!("../src/storage/media_retention.sql");
+const READINESS_SCHEMA: &str = include_str!("../src/storage/delivery_readiness.sql");
+const CHECKPOINT_SCHEMA: &str = include_str!("../src/storage/delivery_checkpoints.sql");
+
+fn historical_storage(f: &Fixture, version: u32, extensions: &[&str]) -> Connection {
+    fs::create_dir(f.root.join("state")).unwrap();
+    let raw = f.connect();
+    raw.pragma_update(None, "application_id", 0x4E41_5356)
+        .unwrap();
+    raw.pragma_update(None, "user_version", version).unwrap();
+    for sql in ACCOUNTING_SCHEMA.iter().chain(extensions) {
+        raw.execute_batch(sql).unwrap();
+    }
+    raw.execute_batch(
+        "UPDATE intent SET armed = 1;
+         INSERT INTO incidents VALUES (7, 9);
+         INSERT INTO event_parts VALUES (11, 7);
+         INSERT INTO media_jobs(id, media_key, incident_key, part_key, route, expiry, notice_pending)
+             VALUES (31, 16, 7, 11, 2001, 'retention', 1);",
+    )
+    .unwrap();
+    raw
+}
+
+#[test]
+fn storage_migrates_accounting_and_retention_and_rolls_back_a_busy_commit() {
+    use nas_surveillance::{delivery::DeliveryFailure, storage::MediaStorage};
+
+    for (version, extensions) in [(3, [].as_slice()), (4, [RETENTION_SCHEMA].as_slice())] {
+        let f = Fixture::new();
+        let raw = historical_storage(&f, version, extensions);
+        // A shared read lock permits the migration's writes but prevents
+        // COMMIT in rollback-journal mode.
+        raw.execute_batch("BEGIN; SELECT armed FROM intent")
+            .unwrap();
+        assert_eq!(Storage::open(&f.settings).err(), Some(StorageError::Busy));
+        raw.execute_batch("ROLLBACK").unwrap();
+        let persisted = raw
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap();
+        assert_eq!(persisted, version);
+        let has_preview: bool = raw
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'preview_intents')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!has_preview);
+        drop(raw);
+
+        for _ in 0..2 {
+            let store = MediaStorage::open(&f.settings).unwrap();
+            let (mut core, _) = f.restore(store.storage());
+            assert_eq!(desired(&mut core), DesiredState::Armed);
+            let incident = store.storage().recent_incidents().unwrap()[0];
+            assert_eq!(incident.triggered_at_ms, 9);
+            assert_eq!(
+                store.storage().parts_after(incident.id, None).unwrap()[0].archive_name(),
+                Path::new("part-11.mp4")
+            );
+            let [(job, route, status)] = store
+                .delivery_status_after(ORIGIN, None)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(route, RouteId(2001));
+            assert_eq!(
+                store.notices_after(RouteId(2001), None).unwrap()[0].job,
+                job
+            );
+            assert_eq!(status.failure, Some(DeliveryFailure::Retention));
+            assert!(status.failure_notice_pending);
+        }
+    }
+}
+
+#[test]
+fn storage_rejects_delivery_branches_and_mixed_shapes_before_migrating() {
+    for (version, extensions) in [
+        (4, [READINESS_SCHEMA].as_slice()),
+        (5, [READINESS_SCHEMA, CHECKPOINT_SCHEMA].as_slice()),
+        (4, [RETENTION_SCHEMA, READINESS_SCHEMA].as_slice()),
+        (3, [RETENTION_SCHEMA].as_slice()),
+    ] {
+        let f = Fixture::new();
+        let raw = historical_storage(&f, version, extensions);
+        assert_eq!(
+            Storage::open(&f.settings).err(),
+            Some(StorageError::IncompatibleDatabase)
+        );
+        assert_eq!(
+            raw.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            version
+        );
+        assert_eq!(
+            raw.query_row("SELECT id FROM media_jobs", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            31
+        );
+    }
+}
+
+#[test]
+fn storage_migration_recovers_owned_grants_and_publications() {
+    use std::io::{Read, Write};
+
+    use nas_surveillance::storage::{MediaError, MediaStorage};
+
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    for (version, extensions) in [(3, [].as_slice()), (4, [RETENTION_SCHEMA].as_slice())] {
+        let f = Fixture::new();
+        let source = Fixture::new();
+        let mut store = MediaStorage::open(&source.settings).unwrap();
+        let writing = store.begin_spool(None).unwrap();
+        let mut grant = store.grow(writing, 4, 0).unwrap();
+        grant.source.write_all(b"save").unwrap();
+        drop(grant);
+        let event = store.start_incident(1).unwrap();
+        let publication = store.begin_archive(event).unwrap();
+        let mut grant = store.grow(publication, 1, 4).unwrap();
+        grant.output.as_mut().unwrap().write_all(b"clip").unwrap();
+        drop(grant);
+        drop(store);
+
+        let raw = historical_storage(&f, version, extensions);
+        // Keep the real file claims produced by public reservations. Copy
+        // their common v3 columns and inject the pre-installation checkpoint.
+        raw.execute(
+            "ATTACH DATABASE ? AS fixture",
+            [source.root.join("state/surveillance.db").to_str().unwrap()],
+        )
+        .unwrap();
+        raw.execute_batch(
+            "INSERT INTO incidents SELECT * FROM fixture.incidents;
+             INSERT INTO event_parts SELECT * FROM fixture.event_parts;
+             INSERT INTO media(id, part, spool_incident, phase, source_bytes, output_bytes,
+                               source_identity, output_identity, writeback_failed, writeback_pending)
+                 SELECT id, part, spool_incident, phase, source_bytes, output_bytes,
+                        source_identity, output_identity, writeback_failed, writeback_pending
+                 FROM fixture.media;
+             INSERT INTO media_jobs(id, media, media_key, incident_key, part_key, route)
+                 SELECT 32, id, id, 1, part, 2001 FROM media WHERE part IS NOT NULL;",
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE media SET phase = 'publishing', closed_ms = ? WHERE part IS NOT NULL",
+            [time],
+        )
+        .unwrap();
+        drop(raw);
+        for dir in ["recordings", "spool"] {
+            fs::rename(source.root.join(dir), f.root.join(dir)).unwrap();
+        }
+
+        let job = {
+            let mut store = MediaStorage::open(&f.settings).unwrap();
+            assert!(store.pending_recovery_after(None).unwrap().is_empty());
+            assert_eq!(store.writers_after(None).unwrap(), [writing]);
+            let grant = store.grow(writing, 0, 0).unwrap();
+            assert_eq!(grant.source.limit(), 4);
+            assert_eq!(store.retire_at(writing, time), Err(MediaError::Unavailable));
+            drop(grant);
+            let [(job, route)] = store
+                .automatic_jobs_after_at(publication, None, time)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(route, RouteId(2001));
+            let mut prep = store.begin_delivery(job, time).unwrap();
+            let mut bytes = Vec::new();
+            prep.source().unwrap().read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"clip");
+            job
+        };
+        let store = MediaStorage::open(&f.settings).unwrap();
+        assert_eq!(store.writers_after(None).unwrap(), [writing]);
+        assert_eq!(
+            fs::read(f.root.join("recordings").join(event.archive_name())).unwrap(),
+            b"clip"
+        );
+        assert!(store.delivery_status(job).unwrap().retry_at_ms.is_some());
+        assert_eq!(store.notices_after(RouteId(2001), None).unwrap().len(), 1);
+    }
 }

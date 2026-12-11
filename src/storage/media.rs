@@ -1,14 +1,18 @@
-//! Owned media reservations, publication and upload leases.
+//! Owned media reservations, publication, upload leases and retention.
 
 use super::{EventPart, IncidentId, Storage, StorageError};
-use crate::{config::Settings, orchestrator::RouteId};
+use crate::{
+    config::Settings,
+    delivery::DeliverySignal,
+    orchestrator::{ActorId, RouteId},
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{
     collections::HashMap,
     ffi::CString,
     fmt, fs,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Take, Write},
     mem::MaybeUninit,
     os::{
         fd::AsRawFd,
@@ -18,11 +22,23 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
-    time::{Duration, Instant, UNIX_EPOCH},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod retention;
+pub use retention::ExpiryNotice;
+use retention::{CleanupCursors, LAST_MEDIA, Sweep};
+mod checkpoints;
+pub(crate) use checkpoints::PendingSource;
+mod scheduler;
+pub(crate) use scheduler::{AdmissionPass, FileCandidate, Maintenance};
+
 const BATCH: i64 = 32;
+const MAX_RECOVERY_FAILURES: usize = 32;
 const MAX_SPOOL_WRITERS: i64 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,11 +83,17 @@ impl From<io::Error> for MediaError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MediaId(i64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MediaJobId(i64);
+
+impl fmt::Display for MediaJobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryFailure {
@@ -84,6 +106,15 @@ pub struct RecoveryFailure {
 pub enum RecoveryTransition {
     Publication,
     Retirement,
+    PreviewDeletion,
+    PreviewVerification,
+}
+
+/// The recorder's assessment after storage has replayed accepted publications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewRecovery {
+    Recoverable,
+    Unrecoverable,
 }
 
 /// Reservation-scoped handles. A failed growth leaves previous handles valid.
@@ -179,14 +210,41 @@ impl Write for MediaWriter {
 }
 /// A single upload attempt. Drop it after the bounded send terminates.
 pub struct UploadLease {
-    file: File,
+    file: Option<Take<File>>,
+    byte_len: u64,
     job: MediaJobId,
     deadline: Instant,
-    _held: Arc<()>,
+    held: Option<Arc<AtomicBool>>,
     owner: Arc<File>,
+    delivery_signal: Weak<DeliverySignal>,
+}
+
+impl Drop for UploadLease {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        drop(self.held.take());
+        if let Some(signal) = self.delivery_signal.upgrade() {
+            signal.wake();
+        }
+    }
 }
 
 impl UploadLease {
+    pub fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+
+    pub(crate) fn identity(&self) -> Weak<AtomicBool> {
+        Arc::downgrade(self.held.as_ref().expect("live lease"))
+    }
+
+    pub(crate) fn set_receipt_pending(&self, pending: bool) {
+        self.held
+            .as_ref()
+            .expect("live lease")
+            .store(pending, Ordering::Release);
+    }
+
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -197,7 +255,31 @@ impl Read for UploadLease {
         if Instant::now() >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        self.file.read(buf)
+        let file = self.file.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        let read = file.read(buf)?;
+        if read == 0 && !buf.is_empty() && file.limit() != 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(read)
+    }
+}
+
+impl Seek for UploadLease {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        if Instant::now() >= self.deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let file = self.file.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        let offset = match position {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(delta) => (self.byte_len - file.limit()).checked_add_signed(delta),
+            SeekFrom::End(delta) => self.byte_len.checked_add_signed(delta),
+        }
+        .filter(|&offset| offset <= self.byte_len)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        file.get_mut().seek(SeekFrom::Start(offset))?;
+        file.set_limit(self.byte_len - offset);
+        Ok(offset)
     }
 }
 
@@ -300,7 +382,7 @@ struct WriteSpace {
 impl WriteSpace {
     fn open(database: &Path) -> Result<Self, MediaError> {
         Ok(Self {
-            failure_db: Storage::open_database(database)?.db,
+            failure_db: Storage::open_database(database)?,
             reserved: 0,
             files: HashMap::new(),
             #[cfg(test)]
@@ -507,12 +589,15 @@ fn persist_writeback_failure(db: &Connection, id: MediaId) -> io::Result<()> {
 struct Media {
     id: MediaId,
     part: Option<i64>,
+    spool_incident: Option<i64>,
+    closed_ms: Option<i64>,
     source_bytes: u64,
     output_bytes: u64,
     source: Option<Vec<u8>>,
     output: Option<Vec<u8>>,
     writeback_failed: bool,
     writeback_pending: bool,
+    automatic_preview: bool,
 }
 
 impl Media {
@@ -526,6 +611,9 @@ impl Media {
             output: row.get(5)?,
             writeback_failed: row.get(6)?,
             writeback_pending: row.get(7)?,
+            spool_incident: row.get(8)?,
+            closed_ms: row.get(9)?,
+            automatic_preview: row.get(10)?,
         })
     }
 
@@ -538,7 +626,7 @@ impl Media {
     }
 }
 
-const FIELDS: &str = "id, part, source_bytes, output_bytes, source_identity, output_identity, writeback_failed, writeback_pending";
+const FIELDS: &str = "id, part, source_bytes, output_bytes, source_identity, output_identity, writeback_failed, writeback_pending, spool_incident, closed_ms, automatic_preview";
 
 const CLAIM_BYTES: usize = 45;
 
@@ -560,6 +648,13 @@ type ObserveIdentity = fn(&File, &fs::Metadata) -> Result<FileIdentity, MediaErr
 
 const USED_BYTES: &str = "SELECT bytes FROM media_usage WHERE spool = ?";
 
+struct DispatchSource {
+    media: MediaId,
+    route: RouteId,
+    legacy_spool: bool,
+    closed_ms: i64,
+}
+
 /// The synchronous owner issues file handles for workers outside SQLite.
 pub struct MediaStorage {
     storage: Storage,
@@ -567,16 +662,33 @@ pub struct MediaStorage {
     spool: Budget,
     archive_writers: i64,
     writers: HashMap<MediaId, Weak<()>>,
-    leases: HashMap<MediaJobId, Weak<()>>,
+    leases: HashMap<MediaJobId, (MediaId, Weak<AtomicBool>)>,
+    cleanup: CleanupCursors,
+    publication_replay: Sweep,
+    maintenance_file: Option<MediaId>,
+    preview_sweep: Sweep,
     pending_claims: HashMap<PathBuf, (File, [u8; CLAIM_BYTES])>,
     recovery_failures: Vec<RecoveryFailure>,
     archive_floor: u64,
-    delivery_routes: Vec<RouteId>,
     lease_limit: usize,
     lease_time: Duration,
+    delivery: checkpoints::Policy,
+    pending_jobs: usize,
+    archive_workers: usize,
+    delivery_signal: Weak<DeliverySignal>,
+    control_origins: Vec<(ActorId, RouteId)>,
+    delivery_jobs: Sweep,
+    delivery_attempts: Sweep,
+    delivery_intent_cursor: (i64, i64),
+    delivery_intent_upper: i64,
+    delivery_expiry: Option<i64>,
+    delivery_pass_expiry: Option<i64>,
+    retention_ms: i64,
     owner: Arc<File>,
     spaces: [Arc<Mutex<WriteSpace>>; 2],
     observe_identity: ObserveIdentity,
+    #[cfg(test)]
+    unlink: fn(&Path) -> io::Result<()>,
 }
 
 impl MediaStorage {
@@ -619,18 +731,35 @@ impl MediaStorage {
             archive_writers: i64::from(settings.recording().pending_parts),
             writers: HashMap::new(),
             leases: HashMap::new(),
+            cleanup: CleanupCursors::default(),
+            publication_replay: Sweep::default(),
+            maintenance_file: None,
+            preview_sweep: Sweep::default(),
             pending_claims: HashMap::new(),
             recovery_failures: Vec::new(),
             archive_floor: config.min_archive_free_bytes,
-            delivery_routes: settings.delivery_routes().to_vec(),
             lease_limit: settings.delivery().archive_workers as usize + 1,
             lease_time: Duration::from_secs(u64::from(settings.delivery().attempt_timeout_seconds)),
+            delivery: checkpoints::Policy::new(settings.delivery()),
+            pending_jobs: settings.delivery().pending_jobs as usize,
+            archive_workers: settings.delivery().archive_workers as usize,
+            delivery_signal: Weak::new(),
+            control_origins: settings.control_origins().to_vec(),
+            delivery_jobs: Sweep::default(),
+            delivery_attempts: Sweep::default(),
+            delivery_intent_cursor: (0, i64::MIN),
+            delivery_intent_upper: 0,
+            delivery_expiry: None,
+            delivery_pass_expiry: None,
+            retention_ms: i64::from(config.retention_days) * 86_400_000,
             owner: Arc::new(owner),
             spaces: [
                 Arc::new(Mutex::new(WriteSpace::open(&database)?)),
                 Arc::new(Mutex::new(WriteSpace::open(&database)?)),
             ],
             observe_identity,
+            #[cfg(test)]
+            unlink: |path| fs::remove_file(path),
         };
         for (pool, reserved) in store.saved_grants()?.into_iter().enumerate() {
             store.spaces[pool]
@@ -638,14 +767,41 @@ impl MediaStorage {
                 .map_err(|_| MediaError::File)?
                 .reserved = reserved;
         }
+        store.save_delivery_routes(settings.delivery_routes())?;
         store.recover()?;
+        store.recover_delivery_attempts()?;
+        store.sweep_previews()?;
         Ok(store)
     }
 
-    /// Transitions that failed during startup replay and are still pending.
-    /// Retry them through publication or retirement after resolving the error.
+    /// A bounded sample of the most recently observed recovery failures.
+    /// Pending work stays in SQLite and can be retried even if its diagnostic
+    /// was evicted.
     pub fn recovery_failures(&self) -> &[RecoveryFailure] {
         &self.recovery_failures
+    }
+
+    /// Discover up to 32 interrupted publications and staging retirements
+    /// in media ID order. Retry the returned IDs through `publish` or `retire`.
+    pub fn pending_recovery_after(
+        &self,
+        after: Option<MediaId>,
+    ) -> Result<Vec<(MediaId, RecoveryTransition)>, MediaError> {
+        let mut query = self.storage.db.prepare(
+            "SELECT id, phase = 'publishing' FROM media
+             WHERE (phase = 'publishing' OR (phase = 'deleting' AND automatic_preview = 0))
+               AND id > ? ORDER BY id LIMIT ?",
+        )?;
+        Ok(query
+            .query_map((after.map_or(0, |id| id.0), BATCH), |row| {
+                let transition = if row.get::<_, bool>(1)? {
+                    RecoveryTransition::Publication
+                } else {
+                    RecoveryTransition::Retirement
+                };
+                Ok((MediaId(row.get(0)?), transition))
+            })?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn storage(&self) -> &Storage {
@@ -661,23 +817,30 @@ impl MediaStorage {
     }
 
     pub fn begin_archive(&mut self, part: EventPart) -> Result<MediaId, MediaError> {
-        self.begin(Some(part), None)
+        self.begin(Some(part), None, false)
     }
 
-    /// Register a preview or transfer copy, optionally tied to an incident.
+    /// Register legacy spool work, optionally tied to an incident.
     pub fn begin_spool(&mut self, incident: Option<IncidentId>) -> Result<MediaId, MediaError> {
-        self.begin(None, incident)
+        self.begin(None, incident, false)
+    }
+
+    /// Allocate the incident's automatic preview writer. Resume an existing
+    /// writer through its saved media ID instead of allocating a second one.
+    pub fn begin_preview(&mut self, incident: IncidentId) -> Result<MediaId, MediaError> {
+        self.begin(None, Some(incident), true)
     }
 
     fn begin(
         &mut self,
         part: Option<EventPart>,
         incident: Option<IncidentId>,
+        preview: bool,
     ) -> Result<MediaId, MediaError> {
         let db = &self.storage.db;
         let writers: i64 = db.query_row(
             "SELECT count(*) FROM media INDEXED BY media_writers
-             WHERE phase != 'ready' AND (part IS NULL) = ?",
+             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL) AND (part IS NULL) = ?",
             [part.is_none()],
             |row| row.get(0),
         )?;
@@ -689,18 +852,114 @@ impl MediaStorage {
         if writers >= limit {
             return Err(MediaError::Pressure);
         }
-        db.execute(
-            "INSERT INTO media(part, spool_incident, phase) VALUES (?, ?, 'writing')",
-            (part.map(|part| part.id.0), incident.map(|id| id.0)),
+        let inserted = db.execute(
+            "INSERT INTO media(part, spool_incident, phase, automatic_preview)
+             SELECT ?1, ?2, 'writing', ?3 WHERE NOT ?3 OR (
+                 EXISTS (SELECT 1 FROM pending_preview_intents WHERE incident = ?2 AND job IS NULL)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM media WHERE spool_incident = ?2 AND automatic_preview = 1
+                 )
+             )",
+            (part.map(|part| part.id.0), incident.map(|id| id.0), preview),
         )?;
+        if inserted != 1 {
+            return Err(MediaError::Unavailable);
+        }
         Ok(MediaId(db.last_insert_rowid()))
+    }
+
+    /// Record a producer failure before publication is accepted. Recovery
+    /// decides the fate of an accepted publication that could not be replayed.
+    pub fn fail_preview(&mut self, incident: IncidentId) -> Result<(), MediaError> {
+        self.record_preview_failure(incident, "producer_failed")
+    }
+
+    /// Reconcile after open has replayed accepted publications. Verify ready
+    /// sources and ask the producer about previews that are not yet ready.
+    pub fn reconcile_preview_intents(
+        &mut self,
+        mut recovery: impl FnMut(IncidentId, Option<MediaId>) -> PreviewRecovery,
+    ) -> Result<(), MediaError> {
+        let mut cursor = 0;
+        loop {
+            let pending = {
+                let mut query = self.storage.db.prepare(
+                    "SELECT i.incident, m.id, coalesce(m.phase = 'ready', 0)
+                     FROM pending_preview_intents i LEFT JOIN media m
+                     ON m.spool_incident = i.incident AND m.automatic_preview = 1
+                     WHERE i.incident > ?
+                     GROUP BY i.incident ORDER BY i.incident LIMIT ?",
+                )?;
+                query
+                    .query_map((cursor, BATCH), |row| {
+                        Ok((
+                            IncidentId(row.get(0)?),
+                            row.get::<_, Option<i64>>(1)?.map(MediaId),
+                            row.get::<_, bool>(2)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            if pending.is_empty() {
+                return self.sweep_previews();
+            }
+            for (incident, media, ready) in pending {
+                cursor = incident.0;
+                if media.is_some_and(|id| self.maintenance_file == Some(id)) {
+                    continue;
+                }
+                if let Some(id) = media.filter(|_| ready) {
+                    let source = self.get(id, "ready")?;
+                    match self.open_committed_source(&source) {
+                        Ok(Some(_)) => self.recovery_failures.retain(|failure| failure.media != id),
+                        Ok(None) => self.record_preview_failure(incident, "unrecoverable")?,
+                        Err(error) => self.record_recovery_failure(
+                            id,
+                            RecoveryTransition::PreviewVerification,
+                            error,
+                        ),
+                    }
+                } else if recovery(incident, media) == PreviewRecovery::Unrecoverable {
+                    self.record_preview_failure(incident, "unrecoverable")?;
+                }
+            }
+        }
+    }
+
+    fn record_preview_failure(
+        &mut self,
+        incident: IncidentId,
+        reason: &str,
+    ) -> Result<(), MediaError> {
+        let tx = self.storage.db.transaction()?;
+        tx.execute(
+            "UPDATE preview_intents SET failure = ?2, notice_pending = (job IS NULL)
+             WHERE incident = ?1 AND route IN (
+                 SELECT route FROM pending_preview_intents WHERE incident = ?1
+             ) AND NOT EXISTS (
+                 SELECT 1 FROM media
+                 WHERE spool_incident = ?1 AND automatic_preview = 1
+                 AND phase IN ('ready', 'publishing') AND ?2 = 'producer_failed'
+             )",
+            (incident.0, reason),
+        )?;
+        tx.execute(
+            "UPDATE media_jobs SET expiry = 'missing', retry_at_ms = 0, notice_pending = 1
+             WHERE EXISTS (SELECT 1 FROM pending_media_jobs p WHERE p.id = media_jobs.id) AND id IN (
+                 SELECT job FROM preview_intents WHERE incident = ? AND failure IS NOT NULL
+             )",
+            [incident.0],
+        )?;
+        tx.commit()?;
+        self.wake_delivery();
+        Ok(())
     }
 
     /// Discover interrupted writers in bounded pages after a restart.
     pub fn writers_after(&self, after: Option<MediaId>) -> Result<Vec<MediaId>, MediaError> {
         let mut query = self.storage.db.prepare(
             "SELECT id FROM media INDEXED BY media_writers
-             WHERE phase != 'ready' AND phase = 'writing' AND id > ? ORDER BY id LIMIT ?",
+             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL) AND phase = 'writing' AND id > ? ORDER BY id LIMIT ?",
         )?;
         Ok(query
             .query_map((after.map_or(0, |id| id.0), BATCH), |row| {
@@ -844,7 +1103,7 @@ impl MediaStorage {
     fn saved_grants(&self) -> Result<[u128; 2], MediaError> {
         let mut query = self.storage.db.prepare(
             "SELECT part IS NULL, source_bytes, output_bytes FROM media INDEXED BY media_writers
-             WHERE phase != 'ready'",
+             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL)",
         )?;
         let rows = query.query_map([], |row| {
             Ok((
@@ -866,25 +1125,26 @@ impl MediaStorage {
         Ok(reserved)
     }
 
-    fn release_grant(&self, media: &Media) -> Result<(), MediaError> {
+    fn grant_release(&self, media: &Media) -> GrantRelease {
         let budget = self.writer_budget(media.volume());
-        let mut space = self.spaces[budget.pool]
-            .lock()
-            .map_err(|_| MediaError::File)?;
-        space.reserved -= grant_blocks(media.source_bytes, media.output_bytes, budget.unit);
-        space.files.remove(&(media.id, false));
-        space.files.remove(&(media.id, true));
-        Ok(())
+        GrantRelease {
+            space: Arc::clone(&self.spaces[budget.pool]),
+            id: media.id,
+            blocks: grant_blocks(media.source_bytes, media.output_bytes, budget.unit),
+        }
     }
 
     /// Accept a prepared output. A retry of an accepted publication uses
-    /// the original closure time and routes. Recording owns format validation.
+    /// the original closure time and routes. Pass an empty route list for an
+    /// automatic preview. Preview and archive publication use the incident's
+    /// registered destinations when available. Recording owns format validation.
     pub fn publish(
         &mut self,
         id: MediaId,
         closed_ms: i64,
         routes: &[RouteId],
     ) -> Result<(), MediaError> {
+        self.require_idle_writer(id)?;
         match self.get(id, "publishing") {
             Ok(_) => {}
             Err(MediaError::Unavailable) => self.prepare_publication(id, closed_ms, routes)?,
@@ -904,13 +1164,7 @@ impl MediaStorage {
         if media.writeback_failed || media.writeback_pending {
             return Err(MediaError::File);
         }
-        if closed_ms < 0
-            || (media.part.is_none() && routes.is_empty())
-            || routes.len() > self.delivery_routes.len()
-            || routes.iter().enumerate().any(|(i, route)| {
-                !self.delivery_routes.contains(route) || routes[..i].contains(route)
-            })
-        {
+        if closed_ms < 0 || (media.automatic_preview && !routes.is_empty()) {
             return Err(MediaError::Unavailable);
         }
         if media.part.is_some() {
@@ -930,13 +1184,51 @@ impl MediaStorage {
         if updated != 1 {
             return Err(MediaError::File);
         }
-        for route in routes {
-            tx.execute(
-                "INSERT INTO media_jobs(media, media_key, route, incident_key, part_key)
-                 SELECT m.id, m.id, ?, coalesce(p.incident_id, m.spool_incident), m.part
-                 FROM media m LEFT JOIN event_parts p ON p.id = m.part WHERE m.id = ?",
-                (route.0 as i64, id.0),
+        if media.automatic_preview {
+            let jobs = tx.execute(
+                "INSERT INTO media_jobs(media, media_key, route, incident_key, kind)
+                 SELECT m.id, m.id, i.route, i.incident, 'preview'
+                 FROM media m JOIN pending_preview_intents i ON i.incident = m.spool_incident
+                 WHERE m.id = ? AND i.job IS NULL ORDER BY i.route",
+                [id.0],
             )?;
+            if jobs == 0 {
+                return Err(MediaError::Unavailable);
+            }
+            tx.execute(
+                "UPDATE preview_intents AS i SET job = j.id
+                 FROM media_jobs j WHERE j.media = ? AND i.incident = j.incident_key
+                 AND i.route = j.route",
+                [id.0],
+            )?;
+        } else {
+            let registered = tx.execute(
+                "INSERT INTO media_jobs(media, media_key, route, incident_key, part_key, kind)
+                 SELECT m.id, m.id, i.route, p.incident_id, p.id, 'archive'
+                 FROM media m JOIN event_parts p ON p.id = m.part
+                 JOIN preview_intents i ON i.incident = p.incident_id
+                 WHERE m.id = ? ORDER BY i.route",
+                [id.0],
+            )?;
+            if registered == 0 {
+                if (media.part.is_none() && routes.is_empty())
+                    || routes.len() > self.storage.delivery_routes.len()
+                    || routes.iter().enumerate().any(|(i, route)| {
+                        !self.storage.delivery_routes.contains(route) || routes[..i].contains(route)
+                    })
+                {
+                    return Err(MediaError::Unavailable);
+                }
+                for route in routes {
+                    tx.execute(
+                        "INSERT INTO media_jobs(media, media_key, route, incident_key, part_key, kind)
+                         SELECT m.id, m.id, ?, coalesce(p.incident_id, m.spool_incident), m.part,
+                                CASE WHEN m.part IS NULL THEN 'legacy_spool' ELSE 'archive' END
+                         FROM media m LEFT JOIN event_parts p ON p.id = m.part WHERE m.id = ?",
+                        (route.0 as i64, id.0),
+                    )?;
+                }
+            }
         }
         tx.commit()?;
         self.writers.remove(&id);
@@ -960,38 +1252,27 @@ impl MediaStorage {
         Ok(file)
     }
 
+    #[cfg(test)]
     fn install(&self, media: &Media) -> Result<u64, MediaError> {
-        let ready = self.ready_path(media);
-        let (file, limit) = if media.part.is_some() {
-            let file = match self.owned(&ready, media.output.as_deref(), false)? {
-                Some(file) => file,
-                None => {
-                    let file = self.staged_output(media)?;
-                    install_link(&file, &ready)?;
-                    file
-                }
-            };
-            (file, media.output_bytes)
-        } else {
-            (self.staged_output(media)?, media.source_bytes)
-        };
-        let size = check_output(&file, limit)?;
-        self.budget(media.volume()).directory.sync_all()?;
-        Ok(size)
+        self.file_io(media).install(media)
     }
 
     fn finish_publication(&mut self, id: MediaId) -> Result<(), MediaError> {
         let media = self.get(id, "publishing")?;
-        let size = self.install(&media)?;
-        if media.part.is_some() {
-            self.remove_staging(&media)?;
-        }
+        let io = self.file_io(&media);
+        let size = io.run(&media, RecoveryTransition::Publication)?;
+        self.commit_file_transition(&media, RecoveryTransition::Publication, size)?;
+        self.grant_release(&media).run()
+    }
+
+    fn commit_publication(&mut self, media: &Media, size: u64) -> Result<(), MediaError> {
         self.storage.db.execute(
             "UPDATE media SET phase = 'ready', source_bytes = ?, output_bytes = 0 WHERE id = ?",
-            (size, id.0),
+            (size, media.id.0),
         )?;
-        self.release_grant(&media)?;
-        self.recovery_failures.retain(|failure| failure.media != id);
+        self.wake_delivery();
+        self.recovery_failures
+            .retain(|failure| failure.media != media.id);
         Ok(())
     }
 
@@ -1000,150 +1281,427 @@ impl MediaStorage {
         id: MediaId,
         after: Option<MediaJobId>,
     ) -> Result<Vec<(MediaJobId, RouteId)>, MediaError> {
+        self.all_jobs_after_at(id, after, wall_time_ms()?)
+    }
+
+    /// Offer automatic obligations only. Incident-linked legacy spool sends
+    /// are available through the existing per-media API.
+    pub fn automatic_jobs_after(
+        &self,
+        id: MediaId,
+        after: Option<MediaJobId>,
+    ) -> Result<Vec<(MediaJobId, RouteId)>, MediaError> {
+        self.jobs_after_at(id, after, wall_time_ms()?, true)
+    }
+
+    /// List automatic work eligible at the supplied UTC millisecond time.
+    pub fn automatic_jobs_after_at(
+        &self,
+        id: MediaId,
+        after: Option<MediaJobId>,
+        now_ms: i64,
+    ) -> Result<Vec<(MediaJobId, RouteId)>, MediaError> {
+        self.jobs_after_at(id, after, now_ms, true)
+    }
+
+    /// List eligible automatic and legacy jobs at the supplied UTC millisecond time.
+    pub fn all_jobs_after_at(
+        &self,
+        id: MediaId,
+        after: Option<MediaJobId>,
+        now_ms: i64,
+    ) -> Result<Vec<(MediaJobId, RouteId)>, MediaError> {
+        self.jobs_after_at(id, after, now_ms, false)
+    }
+
+    fn jobs_after_at(
+        &self,
+        id: MediaId,
+        after: Option<MediaJobId>,
+        now_ms: i64,
+        automatic_only: bool,
+    ) -> Result<Vec<(MediaJobId, RouteId)>, MediaError> {
         let mut query = self.storage.db.prepare(
-            "SELECT j.id, j.route FROM media_jobs j JOIN media m ON m.id = j.media
-             WHERE m.id = ? AND m.phase = 'ready' AND j.id > ? AND j.confirmed = 0 AND j.expiry IS NULL
-             ORDER BY j.id",
+            "SELECT r.id, r.route, r.closed_ms FROM ready_media_jobs r JOIN media_jobs j USING (id)
+             WHERE r.media = ?1 AND r.id > ?2
+               AND ((r.kind = 'legacy_spool' AND NOT ?3) OR (r.kind != 'legacy_spool'
+                   AND r.retry_at_ms <= ?4 AND j.attempt_count < ?5 AND NOT EXISTS (
+                       SELECT 1 FROM delivery_attempts a WHERE a.job = r.id AND a.outcome IS NULL
+                   )
+               ))
+             ORDER BY r.id",
         )?;
-        let mut rows = query.query((id.0, after.map_or(0, |id| id.0)))?;
+        let mut rows = query.query((
+            id.0,
+            after.map_or(0, |id| id.0),
+            automatic_only,
+            now_ms,
+            self.delivery.max_attempts,
+        ))?;
         let mut offered = Vec::new();
         while offered.len() < BATCH as usize {
             let Some(row) = rows.next()? else { break };
             let route = RouteId(row.get::<_, i64>(1)? as u64);
-            if self.delivery_routes.contains(&route) {
+            if self.dispatch_allowed(route, row.get(2)?, now_ms) {
                 offered.push((MediaJobId(row.get(0)?), route));
             }
         }
         Ok(offered)
     }
 
+    fn dispatch_allowed(&self, route: RouteId, closed_ms: i64, now_ms: i64) -> bool {
+        self.storage.delivery_routes.contains(&route)
+            && closed_ms > self.delivery_age_cutoff(now_ms)
+    }
+
+    fn delivery_age_cutoff(&self, now_ms: i64) -> i64 {
+        now_ms.saturating_sub(self.retention_ms)
+    }
+
+    /// Legacy spool lease. Automatic delivery uses a persisted preparation.
     pub fn lease(&mut self, job: MediaJobId) -> Result<UploadLease, MediaError> {
-        self.leases.retain(|_, lease| lease.strong_count() > 0);
+        let now_ms = wall_time_ms()?;
+        let source = self.dispatch_source(job, now_ms)?;
+        if !source.legacy_spool {
+            return Err(MediaError::Unavailable);
+        }
+        self.require_lease_slot(job)?;
+        self.lease_source(job, source.media, Instant::now() + self.lease_time)
+    }
+
+    fn require_lease_slot(&mut self, job: MediaJobId) -> Result<(), MediaError> {
+        self.leases.retain(|_, (_, lease)| lease.strong_count() > 0);
         if self.leases.len() >= self.lease_limit || self.leases.contains_key(&job) {
             return Err(MediaError::Unavailable);
         }
-        let (id, route) = self.storage.db.query_row(
-            "SELECT media, route FROM media_jobs WHERE id = ? AND confirmed = 0 AND expiry IS NULL AND media IS NOT NULL",
-            [job.0],
-            |row| Ok((MediaId(row.get(0)?), RouteId(row.get::<_, i64>(1)? as u64))),
-        ).optional()?.ok_or(MediaError::Unavailable)?;
-        if !self.delivery_routes.contains(&route) {
-            return Err(MediaError::Unavailable);
-        }
-        let media = self.get(id, "ready")?;
-        let claim = if media.part.is_some() {
-            &media.output
-        } else {
-            &media.source
-        };
-        let file = self
-            .owned(&self.ready_path(&media), claim.as_deref(), false)?
-            .ok_or(MediaError::File)?;
-        let held = Arc::new(());
-        self.leases.insert(job, Arc::downgrade(&held));
-        Ok(UploadLease {
-            file,
-            job,
-            deadline: Instant::now() + self.lease_time,
-            _held: held,
-            owner: Arc::clone(&self.owner),
-        })
-    }
-
-    pub fn confirm(&mut self, lease: &UploadLease) -> Result<(), MediaError> {
-        if !Arc::ptr_eq(&self.owner, &lease.owner) {
-            return Err(MediaError::Unavailable);
-        }
-        self.storage.db.execute(
-            "UPDATE media_jobs SET confirmed = 1 WHERE id = ?",
-            [lease.job.0],
-        )?;
         Ok(())
     }
 
-    /// Release stopped staging. Accepted publications and committed files
-    /// are ineligible. A failed unlink leaves a durable, retryable deletion.
-    pub fn retire(&mut self, id: MediaId) -> Result<(), MediaError> {
-        self.require_idle_writer(id)?;
-        match self.get(id, "writing") {
-            Ok(_) => {
-                self.storage.db.execute(
-                    "UPDATE media SET phase = 'deleting' WHERE id = ? AND phase = 'writing'",
-                    [id.0],
-                )?;
-                self.writers.remove(&id);
-            }
-            Err(MediaError::Unavailable) => {}
-            Err(error) => return Err(error),
+    fn dispatch_source(&self, job: MediaJobId, now_ms: i64) -> Result<DispatchSource, MediaError> {
+        let source = self
+            .storage
+            .db
+            .query_row(
+                "SELECT media, route, kind = 'legacy_spool', closed_ms FROM ready_media_jobs WHERE id = ?",
+                [job.0],
+                |row| {
+                    Ok(DispatchSource {
+                        media: MediaId(row.get(0)?),
+                        route: RouteId(row.get::<_, i64>(1)? as u64),
+                        legacy_spool: row.get(2)?,
+                        closed_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(MediaError::Unavailable)?;
+        if !self.dispatch_allowed(source.route, source.closed_ms, now_ms) {
+            return Err(MediaError::Unavailable);
         }
-        self.finish_retirement(id)
+        Ok(source)
+    }
+
+    #[cfg(test)]
+    fn lease_at(&mut self, job: MediaJobId, now_ms: i64) -> Result<UploadLease, MediaError> {
+        self.require_lease_slot(job)?;
+        let source = self.dispatch_source(job, now_ms)?;
+        self.lease_source(job, source.media, Instant::now() + self.lease_time)
+    }
+
+    fn lease_source(
+        &mut self,
+        job: MediaJobId,
+        id: MediaId,
+        deadline: Instant,
+    ) -> Result<UploadLease, MediaError> {
+        let media = self.get(id, "ready")?;
+        let source = self.source_claim(&media);
+        let mut lease = self.reserve_upload_lease(job, &media, deadline);
+        if !source.open(&mut lease, || Ok(()))? {
+            return Err(MediaError::File);
+        }
+        Ok(lease)
+    }
+
+    fn reserve_upload_lease(
+        &mut self,
+        job: MediaJobId,
+        media: &Media,
+        deadline: Instant,
+    ) -> UploadLease {
+        let held = Arc::new(AtomicBool::new(false));
+        self.leases.insert(job, (media.id, Arc::downgrade(&held)));
+        UploadLease {
+            file: None,
+            byte_len: media.source_bytes,
+            job,
+            deadline,
+            held: Some(held),
+            owner: Arc::clone(&self.owner),
+            delivery_signal: self.delivery_signal.clone(),
+        }
+    }
+
+    fn source_claim(&self, media: &Media) -> SourceClaim {
+        SourceClaim {
+            path: self.ready_path(media),
+            identity: if media.part.is_some() {
+                &media.output
+            } else {
+                &media.source
+            }
+            .clone(),
+            observe_identity: self.observe_identity,
+        }
+    }
+
+    fn open_committed_source(&self, media: &Media) -> Result<Option<File>, MediaError> {
+        self.source_claim(media)
+            .verified_file(media.source_bytes, || Ok(()))
+    }
+
+    /// Whole-job confirmation is available only for legacy spool sends.
+    pub fn confirm(&mut self, lease: &UploadLease) -> Result<(), MediaError> {
+        if !Arc::ptr_eq(&self.owner, &lease.owner) || Instant::now() >= lease.deadline {
+            return Err(MediaError::Unavailable);
+        }
+        let updated = self.storage.db.execute(
+            "UPDATE media_jobs SET confirmed = 1
+             WHERE id = ? AND kind = 'legacy_spool' AND EXISTS (SELECT 1 FROM pending_media_jobs p WHERE p.id = media_jobs.id)",
+            [lease.job.0],
+        )?;
+        if updated != 1 {
+            return Err(MediaError::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn begin_preview_retirement(&mut self, id: MediaId, phase: &str) -> Result<bool, MediaError> {
+        let updated = self.storage.db.execute(
+            "UPDATE media SET phase = 'deleting', closed_ms = NULL
+             WHERE id = ? AND phase = ? AND automatic_preview = 1
+               AND (phase = 'deleting' OR NOT EXISTS (
+                   SELECT 1 FROM pending_preview_intents WHERE incident = media.spool_incident
+               ))",
+            (id.0, phase),
+        )?;
+        if updated != 0 {
+            self.writers.remove(&id);
+        }
+        Ok(updated != 0)
+    }
+
+    /// Reclaim a published preview once every destination is terminal and all
+    /// its live leases have stopped. Call again after a live lease is dropped.
+    /// Returns true if this call removed the storage row.
+    pub fn reclaim_preview(&mut self, id: MediaId) -> Result<bool, MediaError> {
+        let Some(media) = self.select_preview_deletion(id)? else {
+            return Ok(false);
+        };
+        let io = self.file_io(&media);
+        io.run(&media, RecoveryTransition::PreviewDeletion)?;
+        self.commit_file_transition(&media, RecoveryTransition::PreviewDeletion, 0)?;
+        Ok(true)
+    }
+
+    fn select_preview_deletion(&mut self, id: MediaId) -> Result<Option<Media>, MediaError> {
+        if self.is_leased(id) || self.maintenance_file == Some(id) {
+            return Ok(None);
+        }
+        let updated = self.storage.db.execute(
+            "UPDATE media SET preview_deleting = 1
+             WHERE id = ? AND phase = 'ready' AND automatic_preview = 1 AND (preview_deleting = 1 OR NOT EXISTS (
+                 SELECT 1 FROM pending_preview_intents WHERE incident = media.spool_incident
+             ))",
+            [id.0],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        self.get(id, "ready").map(Some)
+    }
+
+    fn commit_preview_deletion(&mut self, id: MediaId) -> Result<(), MediaError> {
+        self.storage.db.execute(
+            "DELETE FROM media WHERE id = ? AND preview_deleting = 1",
+            [id.0],
+        )?;
+        self.recovery_failures.retain(|failure| failure.media != id);
+        Ok(())
+    }
+
+    fn sweep_previews(&mut self) -> Result<(), MediaError> {
+        while self.sweep_preview_page()? {}
+        Ok(())
+    }
+
+    fn sweep_preview_page(&mut self) -> Result<bool, MediaError> {
+        let (page, more) = self.preview_page()?;
+        for (id, phase) in page {
+            let transition = if phase == "ready" {
+                RecoveryTransition::PreviewDeletion
+            } else {
+                RecoveryTransition::Retirement
+            };
+            let result = self.select_preview_cleanup(id, &phase).and_then(|media| {
+                if let Some(media) = media {
+                    let io = self.file_io(&media);
+                    let size = io.run(&media, transition)?;
+                    self.commit_file_transition(&media, transition, size)?;
+                    if transition == RecoveryTransition::Retirement {
+                        self.grant_release(&media).run()?;
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.record_recovery_failure(id, transition, error);
+            }
+        }
+        Ok(more)
+    }
+
+    fn preview_page(&mut self) -> Result<(Vec<(MediaId, String)>, bool), MediaError> {
+        let page = self.preview_sweep.page(
+            &self.storage.db,
+            LAST_MEDIA,
+            "SELECT id, phase, preview_deleting = 1 OR phase = 'deleting' OR NOT EXISTS (
+                 SELECT 1 FROM pending_preview_intents WHERE incident = media.spool_incident
+             )
+             FROM media INDEXED BY media_previews_by_id
+             WHERE automatic_preview = 1 AND id > ? AND id <= ? ORDER BY id LIMIT ?",
+            |row| Ok((row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
+        )?;
+        let selected = page
+            .into_iter()
+            .filter_map(|(id, (phase, terminal))| terminal.then_some((MediaId(id), phase)))
+            .collect();
+        Ok((selected, self.preview_sweep.more()))
+    }
+
+    fn select_preview_cleanup(
+        &mut self,
+        id: MediaId,
+        phase: &str,
+    ) -> Result<Option<Media>, MediaError> {
+        if phase == "ready" {
+            return self.select_preview_deletion(id);
+        }
+        if self.require_idle_writer(id).is_err() {
+            return Ok(None);
+        }
+        if self.begin_preview_retirement(id, phase)? {
+            self.get(id, "deleting").map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn record_recovery_failure(
+        &mut self,
+        media: MediaId,
+        transition: RecoveryTransition,
+        error: MediaError,
+    ) {
+        self.recovery_failures
+            .retain(|failure| failure.media != media);
+        if self.recovery_failures.len() == MAX_RECOVERY_FAILURES {
+            self.recovery_failures.remove(0);
+        }
+        self.recovery_failures.push(RecoveryFailure {
+            media,
+            transition,
+            error,
+        });
     }
 
     fn require_idle_writer(&self, id: MediaId) -> Result<(), MediaError> {
-        if self
-            .writers
-            .get(&id)
-            .is_some_and(|writer| writer.strong_count() > 0)
+        if self.maintenance_file == Some(id)
+            || self
+                .writers
+                .get(&id)
+                .is_some_and(|writer| writer.strong_count() > 0)
         {
             return Err(MediaError::Unavailable);
         }
         Ok(())
     }
 
-    fn finish_retirement(&mut self, id: MediaId) -> Result<(), MediaError> {
-        let media = self.get(id, "deleting")?;
-        self.remove_staging(&media)?;
-        self.storage
-            .db
-            .execute("DELETE FROM media WHERE id = ?", [id.0])?;
-        self.release_grant(&media)?;
-        self.recovery_failures.retain(|failure| failure.media != id);
-        Ok(())
+    fn file_io(&self, media: &Media) -> FileIo {
+        let source = self.source_path(media);
+        let output = self.output_path(media.id);
+        let claim = |path: PathBuf, registered: Option<&Vec<u8>>| {
+            let identity = registered.cloned().or_else(|| {
+                self.pending_claims
+                    .get(&path)
+                    .map(|(_, claim)| claim.to_vec())
+            });
+            SourceClaim {
+                path,
+                identity,
+                observe_identity: self.observe_identity,
+            }
+        };
+        FileIo {
+            source: claim(source, media.source.as_ref()),
+            output: claim(output, media.output.as_ref()),
+            ready: self.source_claim(media),
+            directory: Arc::clone(&self.budget(media.volume()).directory),
+            #[cfg(test)]
+            unlink: self.unlink,
+        }
     }
 
-    fn remove_staging(&mut self, media: &Media) -> Result<(), MediaError> {
-        self.unlink_claim(&self.source_path(media), media.source.as_deref())?;
-        if media.part.is_some() {
-            self.unlink_claim(&self.output_path(media.id), media.output.as_deref())?;
+    fn commit_file_transition(
+        &mut self,
+        media: &Media,
+        transition: RecoveryTransition,
+        size: u64,
+    ) -> Result<(), MediaError> {
+        let result = match transition {
+            RecoveryTransition::Publication => self.commit_publication(media, size),
+            RecoveryTransition::Retirement => self.commit_retirement(media),
+            RecoveryTransition::PreviewDeletion => self.commit_preview_deletion(media.id),
+            RecoveryTransition::PreviewVerification => {
+                unreachable!("verification has no file transition")
+            }
+        };
+        if result.is_ok() {
+            self.pending_claims.remove(&self.source_path(media));
+            self.pending_claims.remove(&self.output_path(media.id));
         }
-        self.budget(media.volume()).directory.sync_all()?;
-        Ok(())
+        result
+    }
+
+    fn publication_page(&mut self) -> Result<(Vec<MediaId>, bool), MediaError> {
+        let pending = self.publication_replay.page(
+            &self.storage.db,
+            LAST_MEDIA,
+            "SELECT id FROM media INDEXED BY media_publications_by_id
+             WHERE phase = 'publishing' AND id > ? AND id <= ?
+             ORDER BY id LIMIT ?",
+            |_| Ok(()),
+        )?;
+        Ok((
+            pending.into_iter().map(|(id, ())| MediaId(id)).collect(),
+            self.publication_replay.more(),
+        ))
+    }
+
+    fn replay_publication_page(&mut self) -> Result<bool, MediaError> {
+        let (pending, more) = self.publication_page()?;
+        for id in pending {
+            if let Err(error) = self.finish_publication(id) {
+                self.record_recovery_failure(id, RecoveryTransition::Publication, error);
+            }
+        }
+        Ok(more)
     }
 
     fn recover(&mut self) -> Result<(), MediaError> {
-        let mut cursor = 0;
-        loop {
-            let pending = {
-                let mut query = self.storage.db.prepare(
-                    "SELECT id, phase = 'publishing' FROM media
-                     WHERE phase IN ('publishing', 'deleting') AND id > ? ORDER BY id LIMIT ?",
-                )?;
-                query
-                    .query_map((cursor, BATCH), |row| {
-                        Ok((MediaId(row.get(0)?), row.get::<_, bool>(1)?))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            if pending.is_empty() {
-                return Ok(());
-            }
-            for (id, publishing) in pending {
-                let (transition, result) = if publishing {
-                    (RecoveryTransition::Publication, self.finish_publication(id))
-                } else {
-                    (RecoveryTransition::Retirement, self.finish_retirement(id))
-                };
-                match result {
-                    Ok(()) => {}
-                    Err(error) => self.recovery_failures.push(RecoveryFailure {
-                        media: id,
-                        transition,
-                        error,
-                    }),
-                }
-                cursor = id.0;
-            }
-        }
+        while self.replay_publication_page()? {}
+        while self.retirement_page(retention::RetirementPage::Deleting, 0)? {}
+        Ok(())
     }
 
     fn get(&self, id: MediaId, phase: &str) -> Result<Media, MediaError> {
@@ -1213,54 +1771,13 @@ impl MediaStorage {
         Ok(())
     }
 
-    fn unlink_claim(&mut self, path: &Path, registered: Option<&[u8]>) -> Result<(), MediaError> {
-        let pending = self
-            .pending_claims
-            .get(path)
-            .map(|(_, expected)| expected.as_slice());
-        if self.owned(path, registered.or(pending), false)?.is_some() {
-            fs::remove_file(path)?;
-        }
-        self.pending_claims.remove(path);
-        Ok(())
-    }
-
     fn owned(
         &self,
         path: &Path,
         expected: Option<&[u8]>,
         writable: bool,
     ) -> Result<Option<File>, MediaError> {
-        let Some(expected) = expected else {
-            return Ok(None);
-        };
-        let expected: &[u8; CLAIM_BYTES] = expected.try_into().map_err(|_| MediaError::File)?;
-        match fs::symlink_metadata(path) {
-            Ok(metadata)
-                if metadata.is_file() && metadata.ino().to_le_bytes() == expected[25..33] => {}
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        }
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(writable)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ELOOP) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let metadata = file.metadata()?;
-        Ok((metadata.is_file()
-            && (self.observe_identity)(&file, &metadata)?.encode()? == *expected)
-            .then_some(file))
+        open_owned(path, expected, writable, self.observe_identity, || Ok(()))
     }
 
     fn budget(&self, volume: Volume) -> &Budget {
@@ -1286,6 +1803,195 @@ impl MediaStorage {
             None => self.source_path(media),
         }
     }
+}
+
+pub(crate) struct GrantRelease {
+    space: Arc<Mutex<WriteSpace>>,
+    id: MediaId,
+    blocks: u128,
+}
+
+impl GrantRelease {
+    pub(crate) fn run(self) -> Result<(), MediaError> {
+        let mut space = self.space.lock().map_err(|_| MediaError::File)?;
+        space.reserved -= self.blocks;
+        space.files.remove(&(self.id, false));
+        space.files.remove(&(self.id, true));
+        Ok(())
+    }
+}
+
+struct FileIo {
+    source: SourceClaim,
+    output: SourceClaim,
+    ready: SourceClaim,
+    directory: Arc<File>,
+    #[cfg(test)]
+    unlink: fn(&Path) -> io::Result<()>,
+}
+
+impl FileIo {
+    fn open(claim: &SourceClaim) -> Result<Option<File>, MediaError> {
+        open_owned(
+            &claim.path,
+            claim.identity.as_deref(),
+            false,
+            claim.observe_identity,
+            || Ok(()),
+        )
+    }
+
+    fn install(&self, media: &Media) -> Result<u64, MediaError> {
+        let (file, limit) = if media.part.is_some() {
+            let file = match Self::open(&self.ready)? {
+                Some(file) => file,
+                None => {
+                    let file = Self::open(&self.output)?.ok_or(MediaError::File)?;
+                    check_output(&file, media.output_bytes)?;
+                    install_link(&file, &self.ready.path)?;
+                    file
+                }
+            };
+            (file, media.output_bytes)
+        } else {
+            (
+                Self::open(&self.source)?.ok_or(MediaError::File)?,
+                media.source_bytes,
+            )
+        };
+        let size = check_output(&file, limit)?;
+        self.directory.sync_all()?;
+        Ok(size)
+    }
+
+    fn unlink(&self, claim: &SourceClaim) -> Result<(), MediaError> {
+        if Self::open(claim)?.is_some() {
+            #[cfg(test)]
+            (self.unlink)(&claim.path)?;
+            #[cfg(not(test))]
+            fs::remove_file(&claim.path)?;
+        }
+        Ok(())
+    }
+
+    fn remove_staging(&self, media: &Media) -> Result<(), MediaError> {
+        self.unlink(&self.source)?;
+        if media.part.is_some() {
+            self.unlink(&self.output)?;
+        }
+        self.directory.sync_all()?;
+        Ok(())
+    }
+
+    fn run(&self, media: &Media, transition: RecoveryTransition) -> Result<u64, MediaError> {
+        match transition {
+            RecoveryTransition::Publication => {
+                let size = self.install(media)?;
+                if media.part.is_some() {
+                    self.remove_staging(media)?;
+                }
+                Ok(size)
+            }
+            RecoveryTransition::Retirement if media.closed_ms.is_none() => {
+                self.remove_staging(media)?;
+                Ok(0)
+            }
+            RecoveryTransition::Retirement | RecoveryTransition::PreviewDeletion => {
+                self.unlink(&self.ready)?;
+                self.directory.sync_all()?;
+                Ok(0)
+            }
+            RecoveryTransition::PreviewVerification => {
+                unreachable!("verification has no file transition")
+            }
+        }
+    }
+}
+
+struct SourceClaim {
+    path: PathBuf,
+    identity: Option<Vec<u8>>,
+    observe_identity: ObserveIdentity,
+}
+
+impl SourceClaim {
+    fn verified_file(
+        &self,
+        bytes: u64,
+        check: impl Fn() -> Result<(), MediaError>,
+    ) -> Result<Option<File>, MediaError> {
+        let Some(file) = open_owned(
+            &self.path,
+            self.identity.as_deref(),
+            false,
+            self.observe_identity,
+            &check,
+        )?
+        else {
+            return Ok(None);
+        };
+        let metadata = file.metadata();
+        check()?;
+        Ok((metadata?.len() == bytes).then_some(file))
+    }
+
+    fn open(
+        self,
+        lease: &mut UploadLease,
+        check: impl Fn() -> Result<(), MediaError>,
+    ) -> Result<bool, MediaError> {
+        lease.file = self
+            .verified_file(lease.byte_len, check)?
+            .map(|file| file.take(lease.byte_len));
+        Ok(lease.file.is_some())
+    }
+}
+
+fn open_owned(
+    path: &Path,
+    expected: Option<&[u8]>,
+    writable: bool,
+    observe: ObserveIdentity,
+    check: impl Fn() -> Result<(), MediaError>,
+) -> Result<Option<File>, MediaError> {
+    check()?;
+    let Some(expected) = expected else {
+        return Ok(None);
+    };
+    let expected: &[u8; CLAIM_BYTES] = expected.try_into().map_err(|_| MediaError::File)?;
+    let metadata = fs::symlink_metadata(path);
+    check()?;
+    match metadata {
+        Ok(metadata) if metadata.is_file() && metadata.ino().to_le_bytes() == expected[25..33] => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    check()?;
+    let file = match file {
+        Ok(file) => file,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata();
+    check()?;
+    let metadata = metadata?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let identity = observe(&file, &metadata);
+    check()?;
+    Ok((identity?.encode()? == *expected).then_some(file))
 }
 
 impl Budget {
@@ -1471,6 +2177,13 @@ fn grant_blocks(source: u64, output: u64, unit: u64) -> u128 {
     data + tails * u128::from(unit)
 }
 
+fn wall_time_ms() -> Result<i64, MediaError> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| MediaError::Unavailable)?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| MediaError::Unavailable)
+}
+
 fn check_output(file: &File, limit: u64) -> Result<u64, MediaError> {
     let size = file.metadata()?.len();
     if size == 0 || size > limit {
@@ -1512,6 +2225,11 @@ fn install_link(file: &File, ready: &Path) -> Result<(), MediaError> {
 }
 
 #[cfg(test)]
+mod checkpoint_tests;
+#[cfg(test)]
+mod scheduler_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::EventPartId;
@@ -1521,13 +2239,13 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    const ROUTE: RouteId = RouteId(2001);
-    const OTHER: RouteId = RouteId(2002);
+    pub(super) const ROUTE: RouteId = RouteId(2001);
+    pub(super) const OTHER: RouteId = RouteId(2002);
 
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
 
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let root = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("target")
@@ -1541,26 +2259,36 @@ mod tests {
             Self(root)
         }
 
-        fn settings(&self, routes: &str) -> Settings {
+        pub(super) fn settings(&self, routes: &str) -> Settings {
+            Settings::parse(&self.settings_text(routes)).unwrap()
+        }
+
+        fn settings_with_retention(&self, routes: &str, retention: &str) -> Settings {
             Settings::parse(
-                &include_str!("../../config.example.toml")
-                    .replace("/data/", &format!("{}/", self.0.display()))
-                    .replace("control = []", "control = [{ actor = 1001, route = 2001 }]")
-                    .replace("delivery_routes = []", routes)
-                    .replace(
-                        "min_archive_free_bytes = 10000000000",
-                        "min_archive_free_bytes = 1",
-                    )
-                    .replace(
-                        "# max_archive_bytes = 50000000000",
-                        "max_archive_bytes = 1048576",
-                    )
-                    .replace("spool_bytes = 536870912", "spool_bytes = 134217728"),
+                &self
+                    .settings_text(routes)
+                    .replace("retention_days = 30", retention),
             )
             .unwrap()
         }
 
-        fn open(&self) -> MediaStorage {
+        pub(super) fn settings_text(&self, routes: &str) -> String {
+            include_str!("../../config.example.toml")
+                .replace("/data/", &format!("{}/", self.0.display()))
+                .replace("control = []", "control = [{ actor = 1001, route = 2001 }]")
+                .replace("delivery_routes = []", routes)
+                .replace(
+                    "min_archive_free_bytes = 10000000000",
+                    "min_archive_free_bytes = 1",
+                )
+                .replace(
+                    "# max_archive_bytes = 50000000000",
+                    "max_archive_bytes = 1048576",
+                )
+                .replace("spool_bytes = 536870912", "spool_bytes = 134217728")
+        }
+
+        pub(super) fn open(&self) -> MediaStorage {
             MediaStorage::open(&self.settings("delivery_routes = [2001, 2002]")).unwrap()
         }
     }
@@ -1574,6 +2302,1269 @@ mod tests {
     fn archive(store: &mut MediaStorage) -> (EventPart, MediaId) {
         let part = store.start_incident(1).unwrap();
         (part, store.begin_archive(part).unwrap())
+    }
+
+    fn legacy_incident(store: &mut MediaStorage, now: i64) -> Result<EventPart, MediaError> {
+        let tx = store.storage.db.transaction()?;
+        tx.execute("INSERT INTO incidents(triggered_at_ms) VALUES (?)", [now])?;
+        let incident = IncidentId(tx.last_insert_rowid());
+        let part = super::super::insert_part(&tx, incident)?;
+        tx.commit()?;
+        Ok(part)
+    }
+
+    const DAY_MS: i64 = 86_400_000;
+
+    fn ready_archive(
+        store: &mut MediaStorage,
+        part: EventPart,
+        closed: i64,
+        routes: &[RouteId],
+    ) -> MediaId {
+        let id = store.begin_archive(part).unwrap();
+        let mut grant = store.grow(id, 1, 4).unwrap();
+        grant.output.as_mut().unwrap().write_all(b"clip").unwrap();
+        drop(grant);
+        store.publish(id, closed, routes).unwrap();
+        id
+    }
+
+    fn ready_spool(
+        store: &mut MediaStorage,
+        incident: IncidentId,
+        routes: &[RouteId],
+    ) -> (MediaId, PathBuf) {
+        let id = store.begin_spool(Some(incident)).unwrap();
+        let mut grant = store.grow(id, 4, 0).unwrap();
+        grant.source.write_all(b"clip").unwrap();
+        drop(grant);
+        store.publish(id, 1, routes).unwrap();
+        (id, store.ready_path(&store.get(id, "ready").unwrap()))
+    }
+
+    pub(super) fn publish_original(
+        store: &mut MediaStorage,
+        part: EventPart,
+        routes: &[RouteId],
+    ) -> MediaId {
+        let media = store.begin_archive(part).unwrap();
+        let mut grant = store.grow(media, 1, 4).unwrap();
+        grant.output.as_mut().unwrap().write_all(b"full").unwrap();
+        drop(grant);
+        store.publish(media, 10, routes).unwrap();
+        media
+    }
+
+    pub(super) fn job_for(store: &MediaStorage, media: MediaId, route: RouteId) -> MediaJobId {
+        store
+            .storage
+            .db
+            .query_row(
+                "SELECT id FROM media_jobs WHERE media_key = ? AND route = ?",
+                (media.0, route.0 as i64),
+                |row| row.get(0).map(MediaJobId),
+            )
+            .unwrap()
+    }
+
+    fn job_outcome(
+        store: &MediaStorage,
+        media: MediaId,
+        route: RouteId,
+    ) -> (Option<i64>, bool, Option<String>, bool, i64, Option<i64>) {
+        store
+            .storage
+            .db
+            .query_row(
+                "SELECT media, confirmed, expiry, notice_pending, incident_key, part_key
+             FROM media_jobs WHERE media_key = ? AND route = ?",
+                (media.0, route.0 as i64),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn retention_default_uses_closure_time_and_waits_for_live_lease() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let closed = 50;
+        let expires = closed + 30 * DAY_MS;
+        let part = legacy_incident(&mut store, 1).unwrap();
+        let id = ready_archive(&mut store, part, closed, &[ROUTE, OTHER]);
+        let original = fixture.0.join("recordings").join(part.archive_name());
+        let next = store.append_part(part.incident).unwrap();
+        let next_id = ready_archive(&mut store, next, closed + 1, &[]);
+        let next_path = fixture.0.join("recordings").join(next.archive_name());
+        let foreign = fixture.0.join("recordings").join("part-9999.mp4");
+        fs::write(&foreign, b"unrelated").unwrap();
+        drop(store);
+
+        let mut store = fixture.open();
+        assert_eq!(
+            store.retire_at(id, expires - 1),
+            Err(MediaError::Unavailable)
+        );
+        assert!(store.maintain(expires - 1).unwrap().is_empty());
+        let jobs = store.jobs_after_at(id, None, expires - 1, false).unwrap();
+        let mut held = store.lease_at(jobs[0].0, expires - 1).unwrap();
+        assert!(
+            store
+                .jobs_after_at(id, None, expires, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.lease_at(jobs[1].0, expires).err(),
+            Some(MediaError::Unavailable)
+        );
+        assert_eq!(store.retire_at(id, expires), Err(MediaError::Unavailable));
+        assert!(store.maintain(expires).unwrap().is_empty());
+        let mut bytes = Vec::new();
+        held.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"clip");
+        store
+            .storage
+            .db
+            .execute(
+                "UPDATE media_jobs SET confirmed = 1 WHERE id = ?",
+                [jobs[0].0.0],
+            )
+            .unwrap();
+        assert_eq!(store.get(id, "ready").unwrap().closed_ms, Some(closed));
+        assert_eq!(fs::read(&original).unwrap(), b"clip");
+        drop(held);
+
+        assert!(store.maintain(expires).unwrap().is_empty());
+        assert!(!original.exists());
+        assert!(next_path.exists());
+        assert_eq!(fs::read(foreign).unwrap(), b"unrelated");
+        assert_eq!(
+            store.storage().parts_after(part.incident, None).unwrap(),
+            [next]
+        );
+        let receipt = (None, true, None, false, part.incident.0, Some(part.id.0));
+        assert_eq!(job_outcome(&store, id, ROUTE), receipt);
+        drop(store);
+
+        let mut store = fixture.open();
+        let notices = store.notices_after(OTHER, None).unwrap();
+        assert_eq!(
+            notices,
+            [ExpiryNotice {
+                job: jobs[1].0,
+                media: id,
+                incident: Some(part.incident),
+                part: Some(part.id),
+                route: OTHER,
+            }]
+        );
+        assert!(
+            store
+                .notices_after(OTHER, Some(jobs[1].0))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.acknowledge_notice(ROUTE, jobs[1].0),
+            Err(MediaError::Unavailable)
+        );
+        store.acknowledge_notice(OTHER, jobs[1].0).unwrap();
+        store.retire_at(next_id, expires + 1).unwrap();
+        assert!(store.storage().recent_incidents().unwrap().is_empty());
+        drop(store);
+
+        let store = fixture.open();
+        assert!(store.notices_after(OTHER, None).unwrap().is_empty());
+        assert_eq!(job_outcome(&store, id, ROUTE), receipt);
+        assert_eq!(
+            job_outcome(&store, id, OTHER),
+            (
+                None,
+                false,
+                Some("retention".into()),
+                false,
+                part.incident.0,
+                Some(part.id.0)
+            )
+        );
+    }
+
+    #[test]
+    fn retention_replays_before_or_after_unlink_and_preserves_replacements() {
+        for state in ["owned", "missing", "symlink", "replacement"] {
+            let fixture = Fixture::new();
+            let mut store = fixture.open();
+            let part = legacy_incident(&mut store, 1).unwrap();
+            let id = ready_archive(&mut store, part, 1, &[ROUTE, OTHER]);
+            let original = fixture.0.join("recordings").join(part.archive_name());
+            assert!(store.select_retirement(id, 1 + 30 * DAY_MS).unwrap());
+            assert_eq!(store.notices_after(ROUTE, None).unwrap().len(), 1);
+            if state != "owned" {
+                fs::remove_file(&original).unwrap();
+            }
+            if state == "symlink" {
+                let target = fixture.0.join("untouched");
+                fs::write(&target, b"foreign").unwrap();
+                symlink(target, &original).unwrap();
+            } else if state == "replacement" {
+                fs::write(&original, b"foreign").unwrap();
+            }
+            drop(store);
+
+            let mut store =
+                MediaStorage::open(&fixture.settings("delivery_routes = [2001]")).unwrap();
+            assert_eq!(store.recovery_failures().len(), 0);
+            assert!(store.storage().recent_incidents().unwrap().is_empty());
+            assert_eq!(
+                store.notices_after(OTHER, None),
+                Err(MediaError::Unavailable)
+            );
+            assert_eq!(
+                store.notices_after(ROUTE, None).unwrap()[0].part,
+                Some(part.id)
+            );
+            match state {
+                "symlink" => {
+                    assert!(fs::symlink_metadata(&original).unwrap().is_symlink());
+                    assert_eq!(fs::read(&original).unwrap(), b"foreign");
+                }
+                "replacement" => assert_eq!(fs::read(&original).unwrap(), b"foreign"),
+                _ => assert!(!original.exists()),
+            }
+            let (_, next) = archive(&mut store);
+            store.grow(next, 1, 4).unwrap();
+        }
+    }
+
+    #[test]
+    fn retention_spool_waits_for_terminal_destinations_and_lease_release() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let part = legacy_incident(&mut store, 1).unwrap();
+        let archived = ready_archive(&mut store, part, 1, &[]);
+        let (spool, path) = ready_spool(&mut store, part.incident, &[ROUTE, OTHER]);
+        let [(first, _), (last, _)] = store
+            .jobs_after_at(spool, None, 1, false)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(store.retire_at(spool, 1), Err(MediaError::Unavailable));
+        let held = store.lease_at(first, 1).unwrap();
+        store.confirm(&held).unwrap();
+        // Simulate a route update while a previously authorized upload still holds its handle.
+        store
+            .replace_delivery_authorization(&fixture.settings("delivery_routes = [2001]"))
+            .unwrap();
+        assert_eq!(store.lease_at(last, 1).err(), Some(MediaError::Unavailable));
+        assert_eq!(store.retire_at(spool, 1), Err(MediaError::Unavailable));
+        let expires = 30 * DAY_MS + 1;
+        store.retire_at(archived, expires).unwrap();
+        assert!(
+            store
+                .storage()
+                .parts_after(part.incident, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.storage().recent_incidents().unwrap()[0].id,
+            part.incident
+        );
+
+        assert!(store.maintain(expires).unwrap().is_empty());
+        assert_eq!(
+            job_outcome(&store, spool, OTHER),
+            (
+                Some(spool.0),
+                false,
+                Some("retired".into()),
+                false,
+                part.incident.0,
+                None
+            )
+        );
+        assert!(path.exists());
+        assert_eq!(
+            store.retire_at(spool, expires),
+            Err(MediaError::Unavailable)
+        );
+        drop(held);
+        assert!(store.maintain(expires).unwrap().is_empty());
+        assert!(!path.exists());
+        assert!(store.storage().recent_incidents().unwrap().is_empty());
+        drop(store);
+
+        // Reauthorizing the route cannot resurrect its terminal spool delivery.
+        let mut store = fixture.open();
+        assert_eq!(
+            store.lease_at(last, expires).err(),
+            Some(MediaError::Unavailable)
+        );
+        assert_eq!(
+            job_outcome(&store, spool, OTHER),
+            (
+                None,
+                false,
+                Some("retired".into()),
+                false,
+                part.incident.0,
+                None
+            )
+        );
+        assert_eq!(
+            job_outcome(&store, spool, ROUTE),
+            (None, true, None, false, part.incident.0, None)
+        );
+    }
+
+    #[test]
+    fn retention_pages_past_failed_unlinks_and_retries_durable_selection() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let files: Vec<_> = (0..=BATCH)
+            .map(|_| {
+                let part = legacy_incident(&mut store, 1).unwrap();
+                let id = ready_archive(&mut store, part, 1, &[ROUTE]);
+                (id, fixture.0.join("recordings").join(part.archive_name()))
+            })
+            .collect();
+        store.unlink = |path| {
+            if path
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("part-")
+                .is_some_and(|id| id.parse::<i64>().unwrap() <= BATCH)
+            {
+                // Exercise an actual filesystem unlink error at the owned unlink boundary.
+                return fs::remove_file(path.parent().unwrap());
+            }
+            fs::remove_file(path)
+        };
+        let expires = 30 * DAY_MS + 1;
+        let failures = store.maintain(expires).unwrap();
+        assert_eq!(failures.len(), BATCH as usize);
+        assert!(
+            failures
+                .iter()
+                .zip(&files)
+                .all(|(failure, (id, path))| failure.media == *id
+                    && failure.error == MediaError::File
+                    && path.exists())
+        );
+        let (last, last_path) = files.last().unwrap();
+        assert!(last_path.exists());
+        assert_eq!(
+            store.notices_after(ROUTE, None).unwrap().len(),
+            BATCH as usize
+        );
+        assert_eq!(
+            store.get(files[0].0, "deleting").unwrap().closed_ms,
+            Some(1)
+        );
+
+        assert_eq!(store.maintain(expires).unwrap(), failures);
+        assert!(!last_path.exists());
+        let first_page = store.notices_after(ROUTE, None).unwrap();
+        let next = store
+            .notices_after(ROUTE, Some(first_page.last().unwrap().job))
+            .unwrap();
+        assert_eq!(next[0].media, *last);
+        drop(store);
+
+        let settings = fixture.settings("delivery_routes = [2001, 2002]");
+        let mut store = MediaStorage::open_with_identity(&settings, |file, metadata| {
+            if metadata.is_file() {
+                return Err(MediaError::File);
+            }
+            observe_identity(file, metadata)
+        })
+        .unwrap();
+        assert_eq!(store.recovery_failures(), failures);
+        store.observe_identity = observe_identity;
+        store.retire_at(files[0].0, expires).unwrap();
+        assert!(!files[0].1.exists());
+        assert_eq!(store.recovery_failures(), &failures[1..]);
+        assert!(store.maintain(expires).unwrap().is_empty());
+        assert_eq!(store.recovery_failures().len(), 0);
+        assert!(store.storage().recent_incidents().unwrap().is_empty());
+        assert!(files.iter().all(|(_, path)| !path.exists()));
+        assert_eq!(store.notices_after(ROUTE, None).unwrap(), first_page);
+    }
+
+    #[test]
+    fn retention_advances_past_a_page_of_leases() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        store.lease_limit = BATCH as usize;
+        let mut leases = Vec::new();
+        for _ in 0..BATCH {
+            let part = legacy_incident(&mut store, 1).unwrap();
+            let id = ready_archive(&mut store, part, 1, &[ROUTE]);
+            let job = store.jobs_after_at(id, None, 1, false).unwrap()[0].0;
+            leases.push((id, store.lease_at(job, 1).unwrap()));
+        }
+        let part = legacy_incident(&mut store, 1).unwrap();
+        let later = ready_archive(&mut store, part, 1, &[]);
+        let expires = 30 * DAY_MS + 1;
+        assert!(store.maintain(expires).unwrap().is_empty());
+        assert!(store.get(later, "ready").is_ok());
+        // A producer can fill the next page while the sweep is in progress.
+        let mut arrivals = Vec::new();
+        for _ in 0..BATCH {
+            let part = legacy_incident(&mut store, 1).unwrap();
+            arrivals.push(ready_archive(&mut store, part, 1, &[]));
+        }
+        assert!(store.maintain(expires).unwrap().is_empty());
+        assert_eq!(
+            store.get(later, "ready").err(),
+            Some(MediaError::Unavailable)
+        );
+        assert!(arrivals.iter().all(|&id| store.get(id, "ready").is_ok()));
+
+        let first = leases[0].0;
+        drop(leases);
+        assert!(store.maintain(expires).unwrap().is_empty());
+        assert_eq!(
+            store.get(first, "ready").err(),
+            Some(MediaError::Unavailable)
+        );
+        assert!(arrivals.iter().all(|&id| store.get(id, "ready").is_ok()));
+    }
+
+    #[test]
+    fn retention_configured_expiry_releases_archive_cap_for_new_growth() {
+        let fixture = Fixture::new();
+        let settings =
+            fixture.settings_with_retention("delivery_routes = [2001]", "retention_days = 1");
+        let mut store = MediaStorage::open(&settings).unwrap();
+        store.spaces[0].lock().unwrap().available_override = Some(u64::MAX);
+        let part = legacy_incident(&mut store, 1).unwrap();
+        ready_archive(&mut store, part, 1, &[]);
+        let original = fixture.0.join("recordings").join(part.archive_name());
+        let (_, new) = archive(&mut store);
+        assert!(store.maintain(DAY_MS).unwrap().is_empty());
+        assert_eq!(fs::read(&original).unwrap(), b"clip");
+        assert_eq!(
+            store.grow(new, 1_048_575, 1).err(),
+            Some(MediaError::Pressure)
+        );
+        assert!(store.maintain(DAY_MS + 1).unwrap().is_empty());
+        assert!(!original.exists());
+        assert_eq!(
+            store.grow(new, 1_048_575, 1).unwrap().source.limit(),
+            1_048_575
+        );
+    }
+
+    #[test]
+    fn readiness_migrates_populated_v3_without_reclassifying_incident_spool() {
+        let fixture = Fixture::new();
+        for folder in ["state", "recordings", "spool"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(fixture.0.join(folder))
+                .unwrap();
+        }
+        let raw = Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+        raw.pragma_update(None, "application_id", super::super::APPLICATION_ID)
+            .unwrap();
+        raw.pragma_update(None, "user_version", 3).unwrap();
+        raw.pragma_update(None, "foreign_keys", true).unwrap();
+        for migration in &super::super::MIGRATIONS[..3] {
+            raw.execute_batch(migration).unwrap();
+        }
+        raw.execute_batch(
+            "UPDATE intent SET armed = 1;
+             INSERT INTO incidents VALUES (7, 9);
+             INSERT INTO event_parts VALUES (11, 7);
+             INSERT INTO media_jobs(id, media_key, incident_key, part_key, route, expiry, notice_pending)
+                 VALUES (31, 16, 7, 11, 2002, 'retention', 1);",
+        ).unwrap();
+        let mut claims = Vec::new();
+        for (id, part, incident, name, bytes) in [
+            (
+                17,
+                Some(11),
+                None,
+                "recordings/part-11.mp4",
+                b"full".as_slice(),
+            ),
+            (
+                18,
+                None,
+                Some(7),
+                "spool/media-18.stage",
+                b"spool".as_slice(),
+            ),
+        ] {
+            let path = fixture.0.join(name);
+            fs::write(&path, bytes).unwrap();
+            let file = File::open(path).unwrap();
+            let claim = observe_identity(&file, &file.metadata().unwrap())
+                .unwrap()
+                .encode()
+                .unwrap();
+            let (source, output) = if part.is_some() {
+                (None, Some(claim.as_slice()))
+            } else {
+                (Some(claim.as_slice()), None)
+            };
+            raw.execute(
+                "INSERT INTO media(id, part, spool_incident, phase, source_bytes,
+                                   source_identity, output_identity, closed_ms)
+                 VALUES (?, ?, ?, 'ready', ?, ?, ?, 10)",
+                params![id, part, incident, bytes.len(), source, output],
+            )
+            .unwrap();
+            claims.push(claim);
+        }
+        raw.execute_batch(
+            "INSERT INTO media_jobs(id, media, media_key, incident_key, part_key, route, confirmed)
+                 VALUES (32, 17, 17, 7, 11, 2001, 1),
+                        (33, 18, 18, 7, NULL, 2001, 0);",
+        )
+        .unwrap();
+        drop(raw);
+
+        let mut store = fixture.open();
+        let db = &store.storage.db;
+        let mut query = db
+            .prepare(
+                "SELECT id, media, media_key, incident_key, part_key, route, confirmed, expiry,
+                    notice_pending, kind FROM media_jobs ORDER BY id",
+            )
+            .unwrap();
+        let jobs: Vec<_> = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, bool>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, bool>(8)?,
+                    row.get::<_, String>(9)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            jobs,
+            [
+                (
+                    31,
+                    None,
+                    16,
+                    7,
+                    Some(11),
+                    2002,
+                    false,
+                    Some("retention".into()),
+                    true,
+                    "archive".into()
+                ),
+                (
+                    32,
+                    Some(17),
+                    17,
+                    7,
+                    Some(11),
+                    2001,
+                    true,
+                    None,
+                    false,
+                    "archive".into()
+                ),
+                (
+                    33,
+                    Some(18),
+                    18,
+                    7,
+                    None,
+                    2001,
+                    false,
+                    None,
+                    false,
+                    "legacy_spool".into()
+                ),
+            ]
+        );
+        drop(query);
+        assert!(store.storage.restore_orchestrator(&[]).unwrap().1.is_some());
+        assert_eq!(
+            store.storage.recent_incidents().unwrap(),
+            [super::super::Incident {
+                id: IncidentId(7),
+                triggered_at_ms: 9
+            },]
+        );
+        assert_eq!(
+            store.storage.parts_after(IncidentId(7), None).unwrap()[0].id,
+            EventPartId(11)
+        );
+        assert_eq!(
+            store.get(MediaId(17), "ready").unwrap().output.as_deref(),
+            Some(claims[0].as_slice())
+        );
+        assert_eq!(
+            store.get(MediaId(18), "ready").unwrap().source.as_deref(),
+            Some(claims[1].as_slice())
+        );
+        for (spool, expected) in [(false, 4), (true, 5)] {
+            assert_eq!(
+                db.query_row(USED_BYTES, [spool], |row| row.get::<_, u64>(0))
+                    .unwrap(),
+                expected
+            );
+        }
+        store
+            .reconcile_preview_intents(|_, _| panic!("legacy spool has no preview intent"))
+            .unwrap();
+        assert!(
+            store
+                .jobs_after_at(MediaId(18), None, 10, true)
+                .unwrap()
+                .is_empty()
+        );
+        let mut lease = store.lease_at(MediaJobId(33), 10).unwrap();
+        let mut bytes = Vec::new();
+        lease.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"spool");
+        store.confirm(&lease).unwrap();
+        assert!(!store.reclaim_preview(MediaId(18)).unwrap());
+        assert!(
+            store
+                .jobs_after_at(MediaId(18), None, 10, false)
+                .unwrap()
+                .is_empty()
+        );
+        let next = store.append_part(IncidentId(7)).unwrap();
+        let archive = publish_original(&mut store, next, &[OTHER]);
+        assert_eq!(
+            store.jobs_after_at(archive, None, 10, true).unwrap(),
+            [(job_for(&store, archive, OTHER), OTHER)]
+        );
+    }
+
+    #[test]
+    fn readiness_reconciles_registered_intents_in_pages_after_publication_replay() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let missing = store.start_incident(1).unwrap();
+        let original = publish_original(&mut store, missing, &[ROUTE, OTHER]);
+        let recoverable = store.start_incident(2).unwrap();
+        let preview = store.begin_preview(recoverable.incident).unwrap();
+        store
+            .grow(preview, 2, 0)
+            .unwrap()
+            .source
+            .write_all(b"ok")
+            .unwrap();
+        let waiting = publish_original(&mut store, recoverable, &[ROUTE]);
+        for _ in 0..BATCH {
+            store.start_incident(3).unwrap();
+        }
+        let accepted = store.start_incident(4).unwrap();
+        let already_published = store.begin_preview(accepted.incident).unwrap();
+        store
+            .grow(already_published, 2, 0)
+            .unwrap()
+            .source
+            .write_all(b"ok")
+            .unwrap();
+        store
+            .prepare_publication(already_published, 10, &[])
+            .unwrap();
+        let broken = store.start_incident(5).unwrap();
+        let broken_preview = store.begin_preview(broken.incident).unwrap();
+        store
+            .grow(broken_preview, 2, 0)
+            .unwrap()
+            .source
+            .write_all(b"ok")
+            .unwrap();
+        store.prepare_publication(broken_preview, 10, &[]).unwrap();
+        let broken_job = job_for(&store, broken_preview, ROUTE);
+        let staged = store.source_path(&store.get(broken_preview, "publishing").unwrap());
+        fs::remove_file(staged).unwrap();
+        drop(store);
+
+        let mut store = fixture.open();
+        assert!(
+            store
+                .jobs_after_at(original, None, 10, false)
+                .unwrap()
+                .is_empty()
+        );
+        let mut assessed = 0;
+        store
+            .reconcile_preview_intents(|incident, writer| {
+                assessed += 1;
+                assert_ne!(incident, accepted.incident);
+                if incident == recoverable.incident {
+                    assert_eq!(writer, Some(preview));
+                    PreviewRecovery::Recoverable
+                } else {
+                    assert_eq!(
+                        writer,
+                        (incident == broken.incident).then_some(broken_preview)
+                    );
+                    PreviewRecovery::Unrecoverable
+                }
+            })
+            .unwrap();
+        assert_eq!(assessed, BATCH + 3);
+        assert!(store.recovery_failures().is_empty());
+        assert_eq!(
+            store
+                .storage
+                .db
+                .query_row(USED_BYTES, [true], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            4,
+        );
+        assert_eq!(
+            store
+                .jobs_after_at(original, None, 10, false)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            store
+                .jobs_after_at(waiting, None, 10, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .jobs_after_at(already_published, None, 10, false)
+                .unwrap()
+                .len(),
+            2
+        );
+        store.publish(preview, 10, &[]).unwrap();
+        assert_eq!(
+            store.jobs_after_at(preview, None, 10, false).unwrap().len(),
+            2
+        );
+        drop(store);
+
+        let mut store = fixture.open();
+        store
+            .reconcile_preview_intents(|_, _| panic!("all producers are reconciled"))
+            .unwrap();
+        let reasons = store.storage.db.query_row(
+            "SELECT count(*) FROM preview_intents WHERE incident = ? AND failure = 'unrecoverable'
+             AND notice_pending = 1",
+            [missing.incident.0], |row| row.get::<_, usize>(0),
+        ).unwrap();
+        assert_eq!(reasons, 2);
+        assert_missing_preview_job(&store, broken_job, broken_preview);
+        assert_eq!(
+            store
+                .jobs_after_at(original, None, 10, false)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    fn assert_missing_preview_job(store: &MediaStorage, job: MediaJobId, media: MediaId) {
+        let state = store
+            .storage
+            .db
+            .query_row(
+                "SELECT j.media, j.media_key, j.confirmed, j.expiry, j.notice_pending,
+                    i.failure, i.notice_pending
+             FROM media_jobs j JOIN preview_intents i ON i.job = j.id WHERE j.id = ?",
+                [job.0],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, bool>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, bool>(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            state,
+            (
+                None,
+                media.0,
+                false,
+                "missing".into(),
+                true,
+                "unrecoverable".into(),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn readiness_checks_published_preview_claims_on_restart() {
+        for replaced in [false, true] {
+            let fixture = Fixture::new();
+            let mut store = fixture.open();
+            let part = store.start_incident(1).unwrap();
+            let original = publish_original(&mut store, part, &[]);
+            let preview = store.begin_preview(part.incident).unwrap();
+            store
+                .grow(preview, 2, 0)
+                .unwrap()
+                .source
+                .write_all(b"ok")
+                .unwrap();
+            store.publish(preview, 10, &[]).unwrap();
+            let job = job_for(&store, preview, ROUTE);
+            let path = fixture
+                .0
+                .join("spool")
+                .join(format!("media-{}.stage", preview.0));
+            drop(store);
+
+            let mut store = fixture.open();
+            store.observe_identity = |_, _| Err(MediaError::File);
+            store
+                .reconcile_preview_intents(|_, _| panic!("preview already published"))
+                .unwrap();
+            assert!(
+                store
+                    .jobs_after_at(original, None, 10, true)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                store.recovery_failures()[0].transition,
+                RecoveryTransition::PreviewVerification
+            );
+            store.observe_identity = observe_identity;
+            store
+                .reconcile_preview_intents(|_, _| panic!("preview already published"))
+                .unwrap();
+            assert!(store.recovery_failures().is_empty());
+            assert_eq!(
+                store.jobs_after_at(preview, None, 10, true).unwrap().len(),
+                2
+            );
+            drop(store);
+
+            if replaced {
+                fs::rename(&path, path.with_extension("saved")).unwrap();
+                fs::write(&path, b"foreign").unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            let mut store = fixture.open();
+            store
+                .reconcile_preview_intents(|_, _| panic!("preview already published"))
+                .unwrap();
+            assert_eq!(
+                store.jobs_after_at(original, None, 10, true).unwrap().len(),
+                2
+            );
+            assert_missing_preview_job(&store, job, preview);
+            if replaced {
+                assert_eq!(fs::read(path).unwrap(), b"foreign");
+            }
+        }
+    }
+
+    #[test]
+    fn readiness_bounds_diagnostics_without_losing_preview_retries() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let (part, archive) = archive(&mut store);
+        store.fail_preview(part.incident).unwrap();
+        let mut grant = store.grow(archive, 1, 4).unwrap();
+        grant.output.as_mut().unwrap().write_all(b"full").unwrap();
+        drop(grant);
+        store.prepare_publication(archive, 10, &[]).unwrap();
+        let original = fixture.0.join("recordings").join(part.archive_name());
+        fs::write(&original, b"foreign").unwrap();
+        let count = 3 * BATCH as usize + 1;
+        let mut previews = Vec::new();
+        for _ in 0..count {
+            let part = store.start_incident(1).unwrap();
+            let preview = store.begin_preview(part.incident).unwrap();
+            store
+                .grow(preview, 2, 0)
+                .unwrap()
+                .source
+                .write_all(b"ok")
+                .unwrap();
+            store.publish(preview, 10, &[]).unwrap();
+            previews.push(preview);
+        }
+        drop(store);
+
+        let mut store = fixture.open();
+        assert_eq!(store.recovery_failures()[0].media, archive);
+        store.observe_identity = |_, _| Err(MediaError::File);
+        store
+            .reconcile_preview_intents(|_, _| panic!("preview already published"))
+            .unwrap();
+        let failures = store.recovery_failures();
+        assert_eq!(failures.len(), MAX_RECOVERY_FAILURES);
+        assert!(
+            failures
+                .iter()
+                .all(|failure| failure.transition == RecoveryTransition::PreviewVerification)
+        );
+        assert_eq!(failures.last().unwrap().media, *previews.last().unwrap());
+        assert_ne!(failures.first().unwrap().media, previews[0]);
+        let pending: usize = store
+            .storage
+            .db
+            .query_row("SELECT count(*) FROM pending_preview_intents", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 2 * count);
+
+        // A later pass must see every pending preview, even the oldest ones
+        // whose diagnostics were evicted.
+        for preview in previews {
+            let media = store.get(preview, "ready").unwrap();
+            fs::remove_file(store.ready_path(&media)).unwrap();
+        }
+        store.observe_identity = observe_identity;
+        store
+            .reconcile_preview_intents(|_, _| panic!("preview already published"))
+            .unwrap();
+        assert!(store.recovery_failures().is_empty());
+
+        let pending = store.pending_recovery_after(None).unwrap();
+        assert_eq!(pending, [(archive, RecoveryTransition::Publication)]);
+        let (retry, _) = pending[0];
+        assert!(
+            store
+                .pending_recovery_after(Some(retry))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read(&original).unwrap(), b"foreign");
+        fs::remove_file(&original).unwrap();
+        store.publish(retry, 20, &[]).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"full");
+        assert!(store.pending_recovery_after(None).unwrap().is_empty());
+
+        let terminal: usize = store
+            .storage
+            .db
+            .query_row(
+                "SELECT count(*) FROM media_jobs WHERE kind = 'preview' AND media IS NULL
+             AND expiry = 'missing' AND notice_pending = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(terminal, 2 * count);
+    }
+
+    #[test]
+    fn readiness_persists_registered_archive_routes_after_revocation() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let part = store.start_incident(1).unwrap();
+        store.fail_preview(part.incident).unwrap();
+        drop(store);
+
+        let mut store = MediaStorage::open(&fixture.settings("delivery_routes = [2001]")).unwrap();
+        for routes in [&[ROUTE, OTHER][..], &[ROUTE][..]] {
+            let next_part = store.append_part(part.incident).unwrap();
+            let archive = publish_original(&mut store, next_part, routes);
+            let revoked = job_for(&store, archive, OTHER);
+            assert_eq!(
+                store.lease_at(revoked, 10).err(),
+                Some(MediaError::Unavailable)
+            );
+            assert_eq!(
+                store.jobs_after_at(archive, None, 10, true).unwrap(),
+                [(job_for(&store, archive, ROUTE), ROUTE)],
+            );
+        }
+    }
+
+    #[test]
+    fn readiness_guards_direct_leases_and_releases_each_route_independently() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let part = store.start_incident(1).unwrap();
+        let original = publish_original(&mut store, part, &[ROUTE, OTHER]);
+        let first = job_for(&store, original, ROUTE);
+        let second = job_for(&store, original, OTHER);
+        assert_eq!(
+            store.lease_at(first, 10).err(),
+            Some(MediaError::Unavailable)
+        );
+        let preview = store.begin_preview(part.incident).unwrap();
+        store
+            .grow(preview, 2, 0)
+            .unwrap()
+            .source
+            .write_all(b"ok")
+            .unwrap();
+        store.publish(preview, 10, &[]).unwrap();
+        store.fail_preview(part.incident).unwrap(); // A stale producer report has no effect.
+        let preview_first = job_for(&store, preview, ROUTE);
+        let preview_second = job_for(&store, preview, OTHER);
+        let mut lease = store.lease_at(preview_first, 10).unwrap();
+        assert_eq!(store.confirm(&lease), Err(MediaError::Unavailable));
+        assert_eq!(lease.byte_len(), 2);
+        let path = fixture
+            .0
+            .join("spool")
+            .join(format!("media-{}.stage", preview.0));
+        let saved = path.with_extension("saved");
+        fs::rename(&path, &saved).unwrap();
+        fs::write(&path, b"foreign").unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&saved)
+            .unwrap()
+            .write_all(b"extra")
+            .unwrap();
+        let mut bytes = Vec::new();
+        lease.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"ok");
+        drop(lease);
+        assert_eq!(
+            store.lease_at(preview_first, 10).err(),
+            Some(MediaError::File)
+        );
+
+        // Model the durable receipt checkpoint supplied by the next step.
+        store
+            .storage
+            .db
+            .execute(
+                "UPDATE media_jobs SET confirmed = 1 WHERE id = ?",
+                [preview_first.0],
+            )
+            .unwrap();
+        assert_eq!(
+            store.jobs_after_at(original, None, 10, false).unwrap(),
+            [(first, ROUTE)]
+        );
+        assert_eq!(
+            store.lease_at(second, 10).err(),
+            Some(MediaError::Unavailable)
+        );
+        assert!(!store.reclaim_preview(preview).unwrap());
+        let lease = store.lease_at(first, 10).unwrap();
+        assert_eq!(store.confirm(&lease), Err(MediaError::Unavailable));
+        drop(lease);
+        let deadline = 10 + store.retention_ms;
+        assert!(
+            store
+                .jobs_after_at(original, None, deadline, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.lease_at(first, deadline).err(),
+            Some(MediaError::Unavailable)
+        );
+        let legacy = store.begin_spool(Some(part.incident)).unwrap();
+        store
+            .grow(legacy, 2, 0)
+            .unwrap()
+            .source
+            .write_all(b"ok")
+            .unwrap();
+        store.publish(legacy, 10, &[OTHER]).unwrap();
+        let legacy_job = job_for(&store, legacy, OTHER);
+        assert_eq!(
+            store.lease_at(legacy_job, deadline).err(),
+            Some(MediaError::Unavailable)
+        );
+        drop(store);
+
+        let mut store = MediaStorage::open(&fixture.settings("delivery_routes = [2001]")).unwrap();
+        assert_eq!(
+            store.lease_at(preview_second, 10).err(),
+            Some(MediaError::Unavailable)
+        );
+        assert_eq!(
+            store.lease_at(legacy_job, 10).err(),
+            Some(MediaError::Unavailable)
+        );
+        assert!(
+            store
+                .jobs_after_at(legacy, None, 10, false)
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .storage
+            .db
+            .execute(
+                "UPDATE media_jobs SET expiry = 'retired', notice_pending = 1 WHERE id = ?",
+                [preview_second.0],
+            )
+            .unwrap();
+        assert!(store.reclaim_preview(preview).unwrap());
+        assert_eq!(fs::read(path).unwrap(), b"foreign");
+        drop(store);
+        let mut store = fixture.open();
+        assert_eq!(
+            store.jobs_after_at(original, None, 10, false).unwrap(),
+            [(first, ROUTE)]
+        );
+        assert_eq!(
+            store.lease_at(second, 10).err(),
+            Some(MediaError::Unavailable)
+        );
+        assert!(store.lease_at(legacy_job, 10).is_ok());
+    }
+
+    #[test]
+    fn readiness_replays_committed_preview_deletion_after_unlink() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let part = store.start_incident(1).unwrap();
+        let preview = store.begin_preview(part.incident).unwrap();
+        store
+            .grow(preview, 2, 0)
+            .unwrap()
+            .source
+            .write_all(b"ok")
+            .unwrap();
+        store.publish(preview, 10, &[]).unwrap();
+        let lease = store.lease_at(job_for(&store, preview, ROUTE), 10).unwrap();
+        store
+            .storage
+            .db
+            .execute(
+                "UPDATE media_jobs SET confirmed = 1 WHERE media = ?",
+                [preview.0],
+            )
+            .unwrap();
+        assert!(!store.reclaim_preview(preview).unwrap());
+        let path = fixture
+            .0
+            .join("spool")
+            .join(format!("media-{}.stage", preview.0));
+        assert!(path.exists());
+        drop(lease);
+        store
+            .storage
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER stop_delete BEFORE DELETE ON main.media
+             BEGIN SELECT RAISE(FAIL, 'interrupted'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            store.reclaim_preview(preview),
+            Err(MediaError::State(StorageError::Constraint))
+        );
+        assert!(!path.exists());
+        assert!(
+            store
+                .storage
+                .db
+                .query_row(
+                    "SELECT preview_deleting FROM media WHERE id = ?",
+                    [preview.0],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .storage
+                .db
+                .query_row(USED_BYTES, [true], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            2
+        );
+        drop(store);
+        fs::write(&path, b"foreign").unwrap();
+
+        for _ in 0..2 {
+            let store = fixture.open();
+            assert!(store.recovery_failures().is_empty());
+            assert_eq!(
+                store
+                    .storage
+                    .db
+                    .query_row(USED_BYTES, [true], |row| row.get::<_, u64>(0))
+                    .unwrap(),
+                0
+            );
+            let history = store
+                .storage
+                .db
+                .query_row(
+                    "SELECT count(*) FROM preview_intents i JOIN media_jobs j ON j.id = i.job
+                 WHERE i.incident = ? AND j.media IS NULL AND j.media_key = ? AND j.confirmed = 1",
+                    (part.incident.0, preview.0),
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap();
+            assert_eq!(history, 2);
+            assert_eq!(fs::read(&path).unwrap(), b"foreign");
+        }
+    }
+
+    #[test]
+    fn readiness_records_producer_failure_and_never_admits_an_unregistered_route() {
+        let fixture = Fixture::new();
+        let mut store = MediaStorage::open(&fixture.settings("delivery_routes = [2001]")).unwrap();
+        let part = store.start_incident(1).unwrap();
+        let preview = store.begin_preview(part.incident).unwrap();
+        store
+            .grow(preview, 2, 0)
+            .unwrap()
+            .source
+            .write_all(b"ok")
+            .unwrap();
+        store.fail_preview(part.incident).unwrap();
+        assert_eq!(
+            store.publish(preview, 10, &[]),
+            Err(MediaError::Unavailable)
+        );
+        drop(store);
+
+        let mut store = fixture.open();
+        assert!(store.writers_after(None).unwrap().is_empty());
+        assert_eq!(
+            store.begin_preview(part.incident),
+            Err(MediaError::Unavailable)
+        );
+        let original = publish_original(&mut store, part, &[ROUTE, OTHER]);
+        assert_eq!(
+            store.jobs_after_at(original, None, 10, false).unwrap(),
+            [(job_for(&store, original, ROUTE), ROUTE)]
+        );
+        let recorded = store.storage.db.query_row(
+            "SELECT failure, notice_pending FROM preview_intents WHERE incident = ? AND route = 2001",
+            [part.incident.0], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        ).unwrap();
+        assert_eq!(recorded, ("producer_failed".into(), true));
     }
 
     #[test]
@@ -1599,10 +3590,10 @@ mod tests {
         drop(grant);
         drop(other);
         assert_eq!(store.publish(id, 2, &[ROUTE]), Err(MediaError::Unavailable));
-        assert_eq!(store.retire(id), Err(MediaError::Unavailable));
+        assert_eq!(store.retire_at(id, 1), Err(MediaError::Unavailable));
         drop(output);
         store.publish(id, 2, &[ROUTE]).unwrap();
-        assert_eq!(store.retire(id), Err(MediaError::Unavailable));
+        assert_eq!(store.retire_at(id, 1), Err(MediaError::Unavailable));
         assert_eq!(
             fs::read(fixture.0.join("recordings").join(part.archive_name())).unwrap(),
             b"video"
@@ -1657,7 +3648,7 @@ mod tests {
         let stage = store.source_path(&writing);
         symlink(archive_dir.join(part.archive_name()), &stage).unwrap();
         assert_eq!(store.grow(other, 1, 1).err(), Some(MediaError::File));
-        store.retire(other).unwrap();
+        store.retire_at(other, 1).unwrap();
         assert!(fs::symlink_metadata(stage).unwrap().is_symlink());
         assert_eq!(
             fs::read(archive_dir.join(part.archive_name())).unwrap(),
@@ -1703,7 +3694,7 @@ mod tests {
         preview.source.read_to_end(&mut contents).unwrap();
         assert_eq!(contents, b"preview");
         drop(preview);
-        store.retire(spool).unwrap();
+        store.retire_at(spool, 1).unwrap();
         assert_eq!(store.writers_after(None).unwrap(), [original]);
     }
 
@@ -1721,12 +3712,9 @@ mod tests {
                 .write_all(b"original")
                 .unwrap();
             drop(grant);
-            assert_eq!(
-                store.publish(id, 7, &[RouteId(9999)]),
-                Err(MediaError::Unavailable)
-            );
+            store.fail_preview(part.incident).unwrap();
             store.prepare_publication(id, 42, &[OTHER, ROUTE]).unwrap();
-            assert!(store.jobs_after(id, None).unwrap().is_empty());
+            assert!(store.jobs_after_at(id, None, 1, false).unwrap().is_empty());
             let media = store.get(id, "publishing").unwrap();
             let output = fixture
                 .0
@@ -1736,7 +3724,7 @@ mod tests {
             if installed {
                 store.install(&media).unwrap();
             }
-            assert_eq!(store.retire(id), Err(MediaError::Unavailable));
+            assert_eq!(store.retire_at(id, 1), Err(MediaError::Unavailable));
             assert_eq!(store.grow(id, 0, 0).err(), Some(MediaError::Unavailable));
             assert_eq!(fs::read(&output).unwrap(), b"original");
             assert_eq!(original.exists(), installed);
@@ -1761,17 +3749,19 @@ mod tests {
                 [id.0], |row| Ok((MediaJobId(row.get(0)?), EventPartId(row.get(1)?), IncidentId(row.get(2)?))),
             ).unwrap();
             assert_eq!((revoked.1, revoked.2), (part.id, part.incident));
-            assert_eq!(store.lease(revoked.0).err(), Some(MediaError::Unavailable));
-            let jobs = store.jobs_after(id, None).unwrap();
+            assert_eq!(
+                store.lease_at(revoked.0, 42).err(),
+                Some(MediaError::Unavailable)
+            );
+            let jobs = store.jobs_after_at(id, None, 42, false).unwrap();
             let [(job, ROUTE)] = jobs.as_slice() else {
                 panic!("expected only the allowed route")
             };
-            let mut lease = store.lease(*job).unwrap();
+            let mut lease = store.lease_at(*job, 42).unwrap();
             let mut data = Vec::new();
             lease.read_to_end(&mut data).unwrap();
             assert_eq!(data, b"original");
-            store.confirm(&lease).unwrap();
-            assert!(store.jobs_after(id, None).unwrap().is_empty());
+            assert_eq!(store.confirm(&lease), Err(MediaError::Unavailable));
         }
     }
 
@@ -1816,7 +3806,7 @@ mod tests {
 
         store.spaces[0].lock().unwrap().available_override = Some(floor + 7 * unit);
         assert_eq!(store.grow(next, unit, 0).unwrap().source.limit(), unit + 1);
-        store.retire(spool).unwrap();
+        store.retire_at(spool, 1).unwrap();
         let spool = store.begin_spool(None).unwrap();
         store.grow(spool, 1, 0).unwrap();
         assert_eq!(fs::read(original).unwrap(), b"keep");
@@ -1995,9 +3985,14 @@ mod tests {
             assert_eq!(fs::read(&staged).unwrap(), b"staged");
             let ready = fixture.0.join("recordings").join(part.archive_name());
             assert!(!ready.exists());
-            assert!(store.jobs_after(media.id, None).unwrap().is_empty());
+            assert!(
+                store
+                    .jobs_after_at(media.id, None, 1, false)
+                    .unwrap()
+                    .is_empty()
+            );
             assert_eq!(store.publish(id, 3, &[ROUTE]), Err(MediaError::File));
-            store.retire(id).unwrap();
+            store.retire_at(id, 1).unwrap();
             assert!(fs::symlink_metadata(&staged).is_err());
             assert!(!ready.exists());
             let rebuilt = store.begin_archive(part).unwrap();
@@ -2050,7 +4045,7 @@ mod tests {
 
         assert_eq!(store.publish(id, 3, &[ROUTE]), Err(MediaError::File));
         assert!(!ready.exists());
-        assert!(store.jobs_after(id, None).unwrap().is_empty());
+        assert!(store.jobs_after_at(id, None, 1, false).unwrap().is_empty());
         drop(store);
 
         let mut store = fixture.open();
@@ -2067,7 +4062,7 @@ mod tests {
             .unwrap();
         assert_eq!(jobs, 0);
         assert_eq!(fs::read(&staging).unwrap(), b"staged");
-        store.retire(id).unwrap();
+        store.retire_at(id, 1).unwrap();
         assert!(!staging.exists());
         assert!(store.begin_archive(part).is_ok());
     }
@@ -2141,7 +4136,7 @@ mod tests {
         fs::rename(&stage, stage.with_extension("saved")).unwrap();
         fs::write(&stage, b"foreign").unwrap();
         assert_eq!(store.grow(id, 0, 0).err(), Some(MediaError::File));
-        store.retire(id).unwrap();
+        store.retire_at(id, 1).unwrap();
         assert_eq!(fs::read(stage).unwrap(), b"foreign");
     }
 
@@ -2207,13 +4202,14 @@ mod tests {
         let mut grant = store.grow(id, 1, 5).unwrap();
         grant.output.as_mut().unwrap().write_all(b"owned").unwrap();
         drop(grant);
+        store.fail_preview(part.incident).unwrap();
         store.prepare_publication(id, 4, &[ROUTE]).unwrap();
         let ready = fixture.0.join("recordings").join(part.archive_name());
         fs::write(&ready, b"foreign").unwrap();
         assert_eq!(store.publish(id, 5, &[]), Err(MediaError::File));
         assert_eq!(fs::read(&ready).unwrap(), b"foreign");
-        assert!(store.jobs_after(id, None).unwrap().is_empty());
-        assert_eq!(store.retire(id), Err(MediaError::Unavailable));
+        assert!(store.jobs_after_at(id, None, 1, false).unwrap().is_empty());
+        assert_eq!(store.retire_at(id, 1), Err(MediaError::Unavailable));
 
         let unrelated = store.begin_spool(None).unwrap();
         store.grow(unrelated, 2, 0).unwrap();
@@ -2227,7 +4223,7 @@ mod tests {
         let mut store = fixture.open();
         assert_eq!(
             store.recovery_failures(),
-            &[RecoveryFailure {
+            [RecoveryFailure {
                 media: id,
                 error: MediaError::File,
                 transition: RecoveryTransition::Publication,
@@ -2235,20 +4231,24 @@ mod tests {
         );
         assert_eq!(fs::read(&ready).unwrap(), b"foreign");
         assert_eq!(store.grow(unrelated, 0, 0).unwrap().source.limit(), 2);
-        let jobs = store.jobs_after(later, None).unwrap();
+        let jobs = store.jobs_after_at(later, None, 6, false).unwrap();
         let [(job, ROUTE)] = jobs.as_slice() else {
             panic!("expected the recovered preview job");
         };
         let mut bytes = Vec::new();
-        store.lease(*job).unwrap().read_to_end(&mut bytes).unwrap();
+        store
+            .lease_at(*job, 6)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
         assert_eq!(bytes, b"ok");
-        assert!(store.jobs_after(id, None).unwrap().is_empty());
-        assert_eq!(store.retire(id), Err(MediaError::Unavailable));
+        assert!(store.jobs_after_at(id, None, 1, false).unwrap().is_empty());
+        assert_eq!(store.retire_at(id, 1), Err(MediaError::Unavailable));
 
         fs::remove_file(&ready).unwrap();
         store.publish(id, 5, &[]).unwrap();
-        assert!(store.recovery_failures().is_empty());
+        assert_eq!(store.recovery_failures().len(), 0);
         assert_eq!(fs::read(ready).unwrap(), b"owned");
-        assert_eq!(store.jobs_after(id, None).unwrap()[0].1, ROUTE);
+        assert_eq!(store.jobs_after_at(id, None, 5, false).unwrap()[0].1, ROUTE);
     }
 }

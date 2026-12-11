@@ -1,7 +1,8 @@
 # NAS Discovery
 
 **Status** · Initial discovery and short isolated container probes completed.
-Qualification of the product capture path remains pending.
+The accepted media component passed physical capture and decode. The normal
+application image and full-service target acceptance remain pending.
 
 Read [NAS operations](../.agents/skills/nas-operations/SKILL.md) before
 connecting. Follow [specification section 3](product/TECHNICAL_SPECIFICATION.md#3-environment-discovery).
@@ -167,10 +168,23 @@ counters stayed flat. The operator released the camera and microphone and
 removed the exact disposable resources. All six existing services stayed
 running. [Resource observations](MEASUREMENTS.md#va-api-capture-component)
 
-After acceptance, the supervising operator owns physical Ubuntu 26.04
-qualification of the exact media assembly SHA with production FFmpeg 8
-settings, no argument wrapper and size-bounded noexec production scratch.
-Full-service acceptance remains pending.
+On 2026-12-11 the supervisor tested the exact accepted media assembly
+`dae38b5dd537f318ecb041fb0a724178cfb4d728` on the NAS with official Ubuntu
+26.04, FFmpeg `7:8.0.1-3ubuntu2` and Intel iHD `26.1.2+dfsg1-1`, built
+with Rust 1.100.1. The source passed the modern FFmpeg decoder option value
+directly. The probe selected `VaapiDecodeEncode` generation 1, and its
+12.024-second run captured 150 H.264 frames and 183 AAC units and decoded
+three separate H.264 units. The 340.057-second run captured 5,070 H.264
+frames in 338 units, 5,308 AAC units and 1,601 analysis frames with no
+reported restart. Both runs released the camera and microphone, retained
+and transmitted zero footage, and left all six existing cloud services
+healthy after cleanup. The supervisor removed both scoped containers and
+their dedicated image tag.
+
+The normal binary, production image and full-service target acceptance
+remain pending.
+[Resource observations](MEASUREMENTS.md#ubuntu-2604-media-assembly) ·
+[Synthetic fixtures](TESTING.md#acceptance-evidence)
 
 ## Isolated pilot
 

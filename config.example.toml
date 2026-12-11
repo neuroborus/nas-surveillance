@@ -49,12 +49,14 @@ archive_path = "/data/recordings" # user HDD volume
 state_path = "/data/state" # user application volume
 spool_path = "/data/spool" # user application volume
 scratch_path = "/run/surveillance/scratch" # private bounded tmpfs
+# Originals expire this many days after closure. Space pressure preserves them until expiry.
 retention_days = 30
 # The optional cap counts committed archive bytes and in-flight source/output grants.
 # max_archive_bytes = 50000000000
 # Keep this floor on the archive filesystem, including when it also hosts the spool.
 # Pressure refuses additional reservations and preserves existing originals.
 min_archive_free_bytes = 10000000000
+# Ready spool files are reclaimed after all destinations are terminal and leases close.
 spool_bytes = 536870912 # separate cap for spool files and grants
 # Manual media uses separate kernel memory budgets capped by this value. Hard caps
 # are 32 MiB for outstanding loans, 64 MiB for staging, and 32 MiB for output.

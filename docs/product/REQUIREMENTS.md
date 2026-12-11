@@ -69,10 +69,46 @@ expiry and disarm when the desired state is already disarmed.
   a configured ceiling of at least 256,000 bytes. This leaves headroom over
   the nominal 200,000 bytes for a five-second MP4 at a combined 320 kb/s.
   Transfer preparation must still verify playability and actual size below
-  both ceilings. Keep 30-day archive retention by default and the archive
-  size cap optional.
-  Configuration validation does not establish runtime enforcement.
+  both ceilings.
   [Bot API sendVideo](https://core.telegram.org/bots/api#sendvideo)
+
+## Approved retention and pressure policy
+
+For §4.3, §4.6, §4.7, §6, §9 and §10, original recordings become eligible
+for expiry after the configured period from closure, 30 days by default.
+The optional archive cap and writable headroom govern admission and growth.
+Refusal reports typed pressure and preserves existing grants and unexpired
+originals. The approved policy leaves §4.7's permission for early deletion
+unused. When space returns, the future service can re-evaluate still-active
+detection and continue through the existing incident and part boundaries.
+
+Expiry closes new upload attempts. A live lease protects its file through
+unwind and receipt settlement, including an on-time receipt held by contention.
+Jobs still pending at original expiry record an expiry outcome and queue a
+notice for each still-authorized destination. Confirmations and existing
+terminal outcomes and acknowledgements survive expiry and file cleanup.
+Terminal legacy spool copies are reclaimable once their leases close. Automatic
+preview reclamation follows its durable deletion intent. Cleanup verifies file
+ownership and records outcomes before unlinking.
+[Storage behavior](../ARCHITECTURE.md#media-retention-and-cleanup)
+
+## Automatic delivery after uncertain acceptance
+
+For §4.6, the owner approved retrying automatic incident delivery when the
+transport may have accepted a part and the application has no durable receipt.
+Record an ambiguous attempt and possible duplication, then retry the same
+unconfirmed part under the configured attempt and expiry limits. Revalidate
+the route and media age before each send, and reuse the stable job and part
+identity in captions or status. Skip parts with durable receipts. Coalesce
+ambiguity warnings per job. Exhaustion, expiry or revocation is terminal and
+releases that destination's preview hold so a still-eligible original can
+proceed. Ambiguous on-demand sends are excluded from automatic replay.
+
+Exactly-once Telegram delivery is unavailable. A lost receipt can lead to
+one or more duplicate deliveries of the same unconfirmed part, bounded by the
+attempt limit and expiry. Acceptance tests must observe the durable warning
+and stable part identity when a receipt is lost.
+[Delivery reliability](TECHNICAL_SPECIFICATION.md#46-delivery-reliability)
 
 ## Questions to resolve in planning
 
@@ -81,8 +117,8 @@ expiry and disarm when the desired state is already disarmed.
 | Preview timing and interrupted capture | Define the latency budget at preview generation and, separately, Telegram delivery. Set the earliest valid interruption output and its handling when it is unavailable. |
 | Event end and hard rollover | Clarify the relationship between inactivity and post-event footage. Demonstrate playable parts within the 60-minute media cap, including pre/post-roll and A/V continuity, under actual keyframe constraints. |
 | Native device mode and audio | Establish which formats the camera and microphone produce, the viable defaults and whether selected output meets compatibility, synchronization and resource goals. |
-| Authorization and media delivery | Define sender/chat authorization, delivery destinations and API behavior. Resolve retention versus pending automatic uploads. |
-| Queue/storage exhaustion | Specify observable behavior and limits during long outages and storage pressure while preserving local originals and protecting active files. |
+| Authorization and media delivery | Define sender/chat authorization, delivery destinations and API behavior. |
+| Queue exhaustion | Confirm full-service delivery behavior during long outages. |
 | Runtime budgets | Confirm test protocol and observed performance before interpreting aspirational resource values as achieved or relaxing them. |
 
 Use the [development workflow](../DEVELOPMENT.md#runner-workflow) to freeze

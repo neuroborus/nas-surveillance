@@ -91,3 +91,24 @@ the sustained probe under
 `20261211T215401-01`, `20261211T215942-01` and `20261211T215943-01`,
 and the wrapper-assisted run under
 `20261211T220040-01`, `20261211T220053-01` and `20261211T220054-01`.
+
+
+### Ubuntu 26.04 media assembly
+
+On 2026-12-11 the supervisor tested exact source
+`dae38b5dd537f318ecb041fb0a724178cfb4d728` with Ubuntu 26.04 and FFmpeg
+`7:8.0.1-3ubuntu2`. The probe image OCI manifest SHA-256 was
+`22ee2fe2a2a1ff6b67f570e49bfa4f4023d6d3588c6a79bcf4baf7a46dea6746`.
+CPU percentages are normalized to 12 logical CPUs. These readings cover the
+capture component and its subprocesses.
+
+| Probe | Capture and resource sample | Normalized CPU | Lifetime peak |
+| --- | --- | --- | --- |
+| Physical capture and decode | 12.024 seconds of capture, 5.22-second cgroup sample and three independently decoded H.264 units | 2.308% | 167.227 MiB, including the proof decoder |
+| Steady physical capture | 340.057 seconds of capture, 310 samples over 322.98 seconds | 1.723% | 135.109 MiB |
+
+The steady run peaked at 134.926 MiB in sampled memory. Monitored block-device
+write counters stayed at zero during sampling. Scratch peaked at 372,736 bytes
+and was empty after stop. The supervisor retained the sampled series as
+`capture-component-dae38b5-resolute-hwcheck-steady-20261211T225753-cgroup.json`.
+[Device and cleanup evidence](NAS_DISCOVERY.md#va-api-decode-qualification)

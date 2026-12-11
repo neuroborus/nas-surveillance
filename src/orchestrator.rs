@@ -612,19 +612,7 @@ impl<'a> Orchestrator<'a> {
     }
 
     pub(crate) fn authorize(&self, origin: ControlOrigin) -> Result<(), Denial> {
-        let actor = origin.actor.ok_or(Denial::MissingActor)?;
-        if actor.0 == 0 {
-            return Err(Denial::InvalidActor);
-        }
-        let route = origin.route.ok_or(Denial::MissingRoute)?;
-        if route.0 == 0 {
-            return Err(Denial::InvalidRoute);
-        }
-        if self.allowed_origins.contains(&(actor, route)) {
-            Ok(())
-        } else {
-            Err(Denial::Unauthorized)
-        }
+        authorize_origin(self.allowed_origins, origin)
     }
 
     fn next_operation(&mut self) -> u64 {
@@ -740,5 +728,24 @@ impl<'a> Orchestrator<'a> {
             | MediaState::Starting { .. }
             | MediaState::Releasing(_) => None,
         }
+    }
+}
+
+pub(crate) fn authorize_origin(
+    allowed_origins: &[(ActorId, RouteId)],
+    origin: ControlOrigin,
+) -> Result<(), Denial> {
+    let actor = origin.actor.ok_or(Denial::MissingActor)?;
+    if actor.0 == 0 {
+        return Err(Denial::InvalidActor);
+    }
+    let route = origin.route.ok_or(Denial::MissingRoute)?;
+    if route.0 == 0 {
+        return Err(Denial::InvalidRoute);
+    }
+    if allowed_origins.contains(&(actor, route)) {
+        Ok(())
+    } else {
+        Err(Denial::Unauthorized)
     }
 }

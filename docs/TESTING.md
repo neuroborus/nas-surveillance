@@ -278,7 +278,7 @@ Decoded flash and tone onsets matched within 140 ms in clips with audio in
 both surveillance states. Clips without audio reported degradation in both
 states. The recorder continued receiving readable media during armed
 snapshots and clips and while a snapshot send awaited its receipt. Hardware
-capture, live transfer and target resource acceptance remain pending.
+manual capture, live transfer and target resource acceptance remain pending.
 
 The supervisor ran all eight cases in the synthetic capture suite for
 reviewed component `f8690d9` with Rust 1.100.1 in the pinned Ubuntu 26.04
@@ -286,8 +286,11 @@ image with FFmpeg 8.0.1. All passed in 70.00 seconds. The suite includes
 armed capture alongside recording, disarmed video-only snapshots and a
 snapshot requested just after a 1 fps frame boundary. The run used synthetic
 inputs with no devices, network or credentials. This is component evidence.
-The ignored manual cases run in the current `check-media` capture suite at
-Runner FINALIZE.
+The supervisor also ran all eight synthetic cases at the released assembly
+revision `4e90e0c7257c052142e438867d5f2e92c328d285` under the same runtime
+and isolation in 70.06 seconds. The focused archive assembly rerun passed
+all eight with FFmpeg and FFprobe 6.1.1. The ignored manual cases run in the
+current `check-media` capture suite at Runner FINALIZE.
 
 The coordinator regressions also cover a capacity rejection without a start
 failure, retry at the original detector timestamp when capacity returns, and
@@ -338,11 +341,130 @@ a persisted Btrfs claim after a mount device-number change. A replacement
 still fails the ownership check. A missing birth time rejects the volume
 during open, before storage creates a staging file.
 An interrupted spool retirement fixture verifies that replay releases the
-reservation and preserves a foreign replacement. All fifteen fixtures passed
-in the focused offline development run
-`CARGO_NET_OFFLINE=true cargo test --locked --lib storage::media::tests::`.
+reservation and preserves a foreign replacement.
+
+### Archive and durable delivery
+
+Automatic delivery readiness fixtures migrate a populated v3 database and
+verify intent, history, file claims, accounting, job identities and terminal
+notices. They cover publication replay before producer reconciliation across
+multiple pages, preserved recoverable preview work, failure when a preview
+cannot be recovered, and separate original holds for two routes. They
+exercise direct lease denial for held, expired and unauthorized work,
+legacy spool exclusion from automatic offers, and bounded reads from the
+verified descriptor after the source name changes. The deletion fixture
+interrupts after unlink, reopens twice, and verifies that spool bytes are
+released once and terminal history and a foreign replacement survive.
+Restart regressions also cover missing and replaced published previews,
+retryable claim verification, terminal job history for broken publications,
+and archive publication after a registered destination is revoked. A backlog
+fixture injects verification errors across four pages and verifies that the
+diagnostic cap leaves every pending intent available to the next pass. It
+also verifies that the running store can rediscover and retry an interrupted
+archive publication after preview failures evict its diagnostic.
+
+The retention fixtures check the inclusive default and configured expiry
+boundaries, active upload leases, current route authorization, and restart on
+either side of unlink. They verify that unrelated names, symlinks and foreign
+replacements survive, terminal spool copies wait for lease release, and part
+pruning preserves surviving references, receipts and notices. A fixture
+injects a filesystem unlink error at the owned unlink boundary. It reports
+the failed page and reaches the next expired original. Startup reports
+blocked retries individually, and a successful retry clears only its own
+report. The lease fixture adds a full page of new arrivals mid-sweep and
+verifies that maintenance wraps and revisits entries after lease release.
+With ample synthetic headroom held constant, the archive cap fixture refuses
+the same growth request until configured expiry releases the original's bytes.
+
+The automatic checkpoint fixtures use SQLite, synthetic media and an in-process
+transport. They exercise partial confirmation across restart, changed source
+boundaries and same-length payload changes, rejection of an oversized reader
+before dispatch, and preparation timeout and exhaustion with independent
+destination holds. They also interrupt an upload after a partial read,
+simulate remote acceptance with a lost receipt, and verify that replay
+uses the same unconfirmed part ID, preserves the earlier receipt and
+coalesces ambiguity warnings. Further cases cover interrupted manifest
+creation, legacy spool exclusion from replay, age checks at dispatch and
+late acceptance.
+
+Payload swap cases cover stores with matching numeric IDs and jobs in the
+same store. Other cases cover a reduced attempt limit after restart and
+retrying an on-time receipt after SQLite contention and deadline expiry.
+
+The scheduler fixtures verify preview admission and dispatch while an
+archive worker is blocked, durable overflow beyond the archive admission
+window, backlog drainage, original holds and continued local publication.
+They use a controlled clock for capped exponential backoff, a longer
+rate-limit delay and retention of held and retry-delayed jobs while both
+send slots are occupied. No-read stalls exercise preparation and send
+deadlines. The send fixture rejects a late receipt and holds the lease
+and worker slot until cancellation completes. The expiry fixture verifies
+that an in-use preview stays on disk until the lease drops.
+
+The multi-route fixtures exercise revocation before preview publication and
+during dispatch, independent original holds, authorized status and durable
+notices. An immediate reauthorization and restart preserve revocation for
+held and delayed archive jobs and unbound preview intents. Newly registered
+work stays eligible. An original published during revocation still delivers
+to the allowed route, and the restored route receives its revocation notice.
+A populated v6 database exercises the same guarantee
+when the first v7 open already excludes the route. The fixtures verify that
+expiry remains terminal across restart and that a pending early-deletion
+notice becomes eligible at its saved retry time.
+Synthetic deletion facts exercise delivery accounting. The retention and
+cross-component fixtures also exercise physical archive reclamation.
+
+Gated regressions exercise revocation after the marker and before notice
+start, age changes while entering dispatch, and a skipped transport with
+no duplicate warning. An adapter gate crosses the media cutoff before its
+first external request with reconciliation idle and with reconciliation
+actively cancelling the worker. Both paths record an unstarted dispatch
+without a duplicate warning. Revocation interrupts source reads and seeks
+during preparation and keeps a notice pending when its
+cancelled send returns a late success. SQLite contention at manifest and
+dispatch writes preserves the original attempt. A stalled archive claim
+verification keeps its lease through timeout and releases it after the
+filesystem returns. Preview dispatch and local publication continue during
+the stall.
+Cursor fixtures cover a valid reconciliation prefix and a held archive
+backlog of 1,024 jobs, including empty admission pages and preview progress.
+They also verify that a released hold behind the cursor becomes eligible
+while newer archives arrive.
+A cancellable payload read stalls fingerprinting and keeps the preview lease
+until the read unwinds.
+
+Fixtures in `src/storage/media/scheduler_tests.rs` stall archive unlink while
+preview dispatch and a live receipt commit complete. They delay on-time
+archive and preview receipts across expiry and hold a preview receipt through
+SQLite contention during shutdown. A gated publication fixture checks that
+database-only turns leave preview cleanup next in the file rotation while a
+second publication page is still pending. The retention notice regression
+checks that expiry suppresses new notices for revoked routes and preserves
+existing notices after reauthorization and reopen.
+
+The migration fixtures in `tests/storage.rs` open fresh, populated v3 and
+retention-v4 databases and reject delivery-only, mixed and future schemas.
+They exercise rollback at a blocked migration commit and verify restored
+intent, history, file claims, active grants, pending publications, stable
+jobs and notices across reopens. The cross-component fixtures in
+`tests/storage_delivery.rs` use a controlled clock, synthetic files and a
+fake transport. They exercise destination-specific holds and notice
+acknowledgements, expiry and capacity release, preview deletion replay with
+a foreign replacement, and dispatch interruption across reopens. A live
+archive worker remains active while maintenance advances past a failed page
+and a preview reaches the transport. Its receipt commits on the original
+attempt without an additional dispatch or an ambiguity warning. Additional
+cases cover aged legacy spool reclamation and the retry boundary of both
+public offer paths.
+
+Focused offline development runs for the archive assembly passed 64 media
+storage, checkpoint and scheduler tests, 11 storage integration tests and
+six storage/delivery integration tests.
+
 Live Btrfs remount behavior, NAS volume placement and playable media recovery
-require target evidence.
+require target evidence. [Storage behavior](ARCHITECTURE.md#media-retention-and-cleanup)
+
+### Detector, recorder and transport fixtures
 
 The offline detector tests exercise the public API with generated grayscale
 frames and controlled timestamps. They cover static scenes, small noise and
@@ -439,12 +561,19 @@ rejected the legacy decoder flag. A wrapper-assisted hardware probe succeeded
 with the explicit argument value, and the exact reviewed FFmpeg correction
 later passed component capture on Ubuntu 26.04 and 24.04 without the wrapper.
 The reviewed VA-API decode component passed a short and a sustained
-Bookworm probe. Its wrapper-assisted Ubuntu 26.04 hardware result remains
-provisional. After acceptance, the supervising operator qualifies the exact
-assembled SHA on physical Ubuntu 26.04 using production FFmpeg 8 settings
-with no argument wrapper. Record the SHA, runtime, selected path, recovery,
-resource observations and cleanup.
-[VA-API decode qualification](NAS_DISCOVERY.md#va-api-decode-qualification)
+Bookworm probe. On 2026-12-11 the supervisor also qualified physical capture
+and independent H.264 decode from exact assembly revision
+`dae38b5dd537f318ecb041fb0a724178cfb4d728` on Ubuntu 26.04 with FFmpeg
+8.0.1-3ubuntu2 and the explicit input option supplied directly by the source.
+On the same revision and runtime, 11/11 recording fixtures passed in 52.27
+seconds and 12/12 transfer fixtures passed in 31.44 seconds. The recording
+cases covered crash recovery, synchronization, coverage and sample-accurate
+caps. The transfer cases covered hard byte ceilings, playable splits, AAC
+sample gaps, exact retry boundaries and cancellation. The synthetic test
+containers were non-root, read-only and network-disabled. The supervisor
+removed the temporary images after the tests.
+[VA-API decode qualification](NAS_DISCOVERY.md#va-api-decode-qualification) ·
+[Component measurements](MEASUREMENTS.md#ubuntu-2604-media-assembly)
 
 In a separate, owner-authorized live probe on 2026-12-11, the supervising
 operator verified `BotClient::send_video`. Hosted Telegram accepted a
@@ -452,8 +581,8 @@ operator verified `BotClient::send_video`. Hosted Telegram accepted a
 The probe established standalone outbound transport acceptance.
 
 The production entry point, recorder and archive worker composition,
-Telegram command and reply bridge, storage lease and spool wiring, durable
-delivery, and the hardware retest remain pending. Full-service acceptance still includes target
+Telegram command and reply bridge and live storage and delivery adapter
+wiring remain pending. Full-service acceptance still includes target
 calibration, capture and A/V behavior, playable recording and delivery,
 deployment, and resource use. The supervising operator owns target validation
 and readiness reporting through the existing Telegram relay, including

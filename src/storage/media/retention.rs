@@ -1,0 +1,411 @@
+//! Age-based archive expiry and terminal spool cleanup.
+
+use super::{
+    BATCH, MediaError, MediaId, MediaJobId, MediaStorage, RecoveryFailure, RecoveryTransition,
+};
+use crate::{
+    delivery::{DeliveryFailure, DeliveryNotice, NoticeKind},
+    orchestrator::RouteId,
+    storage::{EventPartId, IncidentId},
+};
+use rusqlite::{Connection, OptionalExtension, Row};
+
+#[derive(Default)]
+pub(super) struct CleanupCursors {
+    archive: Sweep,
+    spool: Sweep,
+    deleting: Sweep,
+    delivery: Sweep,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Sweep {
+    pub(super) after: i64,
+    through: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RetirementPage {
+    Deleting,
+    Archive,
+    LegacySpool,
+    LegacyJobs,
+}
+
+pub(super) const LAST_MEDIA: &str = "SELECT coalesce(max(id), 0) FROM media";
+
+impl Sweep {
+    pub(super) fn more(&self) -> bool {
+        self.after != 0
+    }
+
+    pub(super) fn page<T>(
+        &mut self,
+        db: &Connection,
+        last_id: &str,
+        sql: &str,
+        mut read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<(i64, T)>, MediaError> {
+        // Capture the upper ID once per sweep. New arrivals belong to the
+        // next sweep, even when their closure times precede existing entries.
+        if self.after == 0 {
+            self.through = db.query_row(last_id, [], |row| row.get(0))?;
+        }
+        let mut query = db.prepare(sql)?;
+        let page = query
+            .query_map((self.after, self.through, BATCH), |row| {
+                Ok((row.get::<_, i64>(0)?, read(row)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        self.after = match page.last() {
+            Some(&(id, _)) if page.len() == BATCH as usize && id < self.through => id,
+            _ => 0,
+        };
+        Ok(page)
+    }
+}
+
+/// A pending notice that an original expired before delivery.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExpiryNotice {
+    pub job: MediaJobId,
+    pub media: MediaId,
+    pub incident: Option<IncidentId>,
+    pub part: Option<EventPartId>,
+    pub route: RouteId,
+}
+
+impl MediaStorage {
+    pub(super) fn is_leased(&self, id: MediaId) -> bool {
+        self.leases
+            .values()
+            .any(|(media, lease)| *media == id && lease.strong_count() > 0)
+    }
+
+    /// Retire using the current UTC time.
+    pub fn retire(&mut self, id: MediaId) -> Result<(), MediaError> {
+        self.retire_at(id, super::wall_time_ms()?)
+    }
+
+    /// Retire stopped ordinary staging, an expired original or terminal legacy spool.
+    /// Use the same Unix millisecond clock as publication.
+    pub fn retire_at(&mut self, id: MediaId, now_ms: i64) -> Result<(), MediaError> {
+        self.require_idle_writer(id)?;
+        if self.is_leased(id) {
+            return Err(MediaError::Unavailable);
+        }
+        if !self.select_retirement(id, now_ms)? {
+            let media = self.get(id, "deleting")?;
+            if media.automatic_preview {
+                return Err(MediaError::Unavailable);
+            }
+        }
+        self.finish_retirement(id)
+    }
+
+    pub(super) fn select_retirement(
+        &mut self,
+        id: MediaId,
+        now_ms: i64,
+    ) -> Result<bool, MediaError> {
+        let cutoff = self.delivery_age_cutoff(now_ms);
+        let tx = self.storage.db.transaction()?;
+        let selected = tx
+            .query_row(
+                "UPDATE media SET phase = 'deleting' WHERE id = ?1 AND automatic_preview = 0 AND (
+                 phase = 'writing' OR (phase = 'ready' AND (
+                     (part IS NOT NULL AND closed_ms <= ?2) OR
+                     (part IS NULL AND NOT EXISTS (
+                         SELECT 1 FROM media_jobs WHERE media = ?1
+                           AND confirmed = 0 AND expiry IS NULL AND delivery_failure IS NULL
+                     ))
+                 ))
+             ) RETURNING part IS NOT NULL AND closed_ms IS NOT NULL",
+                (id.0, cutoff),
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?;
+        if selected == Some(true) {
+            for route in &self.storage.delivery_routes {
+                tx.execute(
+                    "UPDATE media_jobs SET expiry = 'retention', retry_at_ms = 0, notice_pending = 1
+                     WHERE media = ? AND route = ?
+                       AND EXISTS (SELECT 1 FROM pending_media_jobs p WHERE p.id = media_jobs.id)
+                       AND NOT EXISTS (SELECT 1 FROM delivery_route_policy p
+                           WHERE p.route = media_jobs.route AND media_jobs.id <= p.revoked_job)",
+                    (id.0, route.0 as i64),
+                )?;
+            }
+            // Record expiry for revoked destinations without offering a notification.
+            tx.execute(
+                "UPDATE media_jobs SET expiry = 'retention', retry_at_ms = 0
+                 WHERE media = ? AND EXISTS (SELECT 1 FROM pending_media_jobs p WHERE p.id = media_jobs.id)",
+                [id.0],
+            )?;
+        }
+        tx.commit()?;
+        if selected.is_some() {
+            self.writers.remove(&id);
+        }
+        Ok(selected.is_some())
+    }
+
+    pub(super) fn finish_retirement(&mut self, id: MediaId) -> Result<(), MediaError> {
+        let media = self.get(id, "deleting")?;
+        let io = self.file_io(&media);
+        io.run(&media, RecoveryTransition::Retirement)?;
+        self.commit_file_transition(&media, RecoveryTransition::Retirement, 0)?;
+        if media.closed_ms.is_none() {
+            self.grant_release(&media).run()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_retirement(&mut self, media: &super::Media) -> Result<(), MediaError> {
+        let tx = self.storage.db.transaction()?;
+        tx.execute("DELETE FROM media WHERE id = ?", [media.id.0])?;
+        let mut incident = media.spool_incident;
+        if let Some(part) = media.part.filter(|_| media.closed_ms.is_some()) {
+            incident = Some(tx.query_row(
+                "DELETE FROM event_parts WHERE id = ? RETURNING incident_id",
+                [part],
+                |row| row.get::<_, i64>(0),
+            )?);
+        }
+        if let Some(incident) = incident {
+            tx.execute(
+                "DELETE FROM incidents WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM event_parts WHERE incident_id = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM media WHERE spool_incident = ?1)
+                 AND NOT EXISTS (SELECT 1 FROM preview_intents WHERE incident = ?1)",
+                [incident],
+            )?;
+        }
+        tx.commit()?;
+        self.recovery_failures
+            .retain(|failure| failure.media != media.id);
+        self.wake_delivery();
+        Ok(())
+    }
+
+    /// Inspect up to one page per cleanup category. Per-file failures are
+    /// reported after the page is processed and remain eligible for retry.
+    pub fn maintain(&mut self, now_ms: i64) -> Result<Vec<RecoveryFailure>, MediaError> {
+        let mut failures = Vec::new();
+        for category in [
+            RetirementPage::LegacyJobs,
+            RetirementPage::Deleting,
+            RetirementPage::Archive,
+            RetirementPage::LegacySpool,
+        ] {
+            self.maintain_page(category, now_ms, &mut failures)?;
+        }
+        Ok(failures)
+    }
+
+    pub(super) fn retirement_page(
+        &mut self,
+        category: RetirementPage,
+        now_ms: i64,
+    ) -> Result<bool, MediaError> {
+        let mut failures = Vec::new();
+        let more = self.maintain_page(category, now_ms, &mut failures)?;
+        for failure in failures {
+            self.record_recovery_failure(failure.media, failure.transition, failure.error);
+        }
+        Ok(more)
+    }
+
+    fn maintain_page(
+        &mut self,
+        category: RetirementPage,
+        now_ms: i64,
+        failures: &mut Vec<RecoveryFailure>,
+    ) -> Result<bool, MediaError> {
+        let (page, more) = self.retirement_candidates(category, now_ms)?;
+        for id in page {
+            if self.is_leased(id) || self.maintenance_file == Some(id) {
+                continue;
+            }
+            let result = if matches!(category, RetirementPage::Deleting) {
+                self.finish_retirement(id)
+            } else {
+                self.select_retirement(id, now_ms).and_then(|selected| {
+                    if selected {
+                        self.finish_retirement(id)
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            record_failure(failures, id, result);
+        }
+        Ok(more)
+    }
+
+    pub(super) fn retirement_candidates(
+        &mut self,
+        category: RetirementPage,
+        now_ms: i64,
+    ) -> Result<(Vec<MediaId>, bool), MediaError> {
+        Ok(match category {
+            RetirementPage::LegacyJobs => {
+                self.settle_legacy_spool_jobs(now_ms)?;
+                (Vec::new(), self.cleanup.delivery.more())
+            }
+            RetirementPage::Deleting => (self.deletion_page()?, self.cleanup.deleting.more()),
+            RetirementPage::Archive => (self.expiry_page(now_ms)?, self.cleanup.archive.more()),
+            RetirementPage::LegacySpool => (self.spool_page()?, self.cleanup.spool.more()),
+        })
+    }
+
+    fn expiry_page(&mut self, now_ms: i64) -> Result<Vec<MediaId>, MediaError> {
+        let cutoff = self.delivery_age_cutoff(now_ms);
+        let page = self.cleanup.archive.page(
+            &self.storage.db,
+            LAST_MEDIA,
+            "SELECT id, closed_ms FROM media INDEXED BY media_archive_ready
+             WHERE phase = 'ready' AND part IS NOT NULL AND id > ? AND id <= ?
+             ORDER BY id LIMIT ?",
+            |row| row.get::<_, Option<i64>>(1),
+        )?;
+        Ok(page
+            .into_iter()
+            .filter_map(|(id, closed)| closed.filter(|&time| time <= cutoff).map(|_| MediaId(id)))
+            .collect())
+    }
+
+    fn spool_page(&mut self) -> Result<Vec<MediaId>, MediaError> {
+        let page = self.cleanup.spool.page(
+            &self.storage.db,
+            LAST_MEDIA,
+            "SELECT id FROM media INDEXED BY media_legacy_spool_by_id
+             WHERE phase = 'ready' AND part IS NULL AND automatic_preview = 0 AND id > ? AND id <= ?
+             ORDER BY id LIMIT ?",
+            |_| Ok(()),
+        )?;
+        Ok(page.into_iter().map(|(id, ())| MediaId(id)).collect())
+    }
+
+    fn deletion_page(&mut self) -> Result<Vec<MediaId>, MediaError> {
+        let page = self.cleanup.deleting.page(
+            &self.storage.db,
+            LAST_MEDIA,
+            "SELECT id FROM media INDEXED BY media_ordinary_deletions_by_id
+             WHERE phase = 'deleting' AND automatic_preview = 0 AND id > ? AND id <= ? ORDER BY id LIMIT ?",
+            |_| Ok(()),
+        )?;
+        Ok(page.into_iter().map(|(id, ())| MediaId(id)).collect())
+    }
+
+    fn settle_legacy_spool_jobs(&mut self, now_ms: i64) -> Result<(), MediaError> {
+        let cutoff = self.delivery_age_cutoff(now_ms);
+        let tx = self.storage.db.transaction()?;
+        let mut sweep = self.cleanup.delivery;
+        let jobs = sweep.page(
+            &tx,
+            "SELECT coalesce(max(id), 0) FROM media_jobs",
+            "SELECT j.id, j.route, j.media, m.closed_ms
+             FROM media_jobs j INDEXED BY media_legacy_pending_by_id JOIN media m ON m.id = j.media
+             WHERE j.media IS NOT NULL AND j.confirmed = 0 AND j.expiry IS NULL AND j.delivery_failure IS NULL
+               AND j.kind = 'legacy_spool' AND j.id > ? AND j.id <= ? AND m.phase = 'ready'
+             ORDER BY j.id LIMIT ?",
+            |row| Ok((row.get::<_, i64>(1)?, MediaId(row.get(2)?), row.get::<_, Option<i64>>(3)?)),
+        )?;
+        for (id, (route, media, closed)) in jobs {
+            let revoked = !self
+                .storage
+                .delivery_routes
+                .contains(&RouteId(route as u64));
+            let aged = closed.is_some_and(|time| time <= cutoff)
+                && !self
+                    .leases
+                    .values()
+                    .any(|(held, lease)| *held == media && lease.strong_count() > 0);
+            if revoked || aged {
+                tx.execute(
+                    "UPDATE media_jobs SET expiry = ?
+                     WHERE id = ? AND kind = 'legacy_spool'
+                       AND EXISTS (SELECT 1 FROM pending_media_jobs p WHERE p.id = media_jobs.id)",
+                    (if revoked { "retired" } else { "retention" }, id),
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.cleanup.delivery = sweep;
+        Ok(())
+    }
+
+    /// Read one page for a currently authorized destination.
+    pub fn notices_after(
+        &self,
+        route: RouteId,
+        after: Option<MediaJobId>,
+    ) -> Result<Vec<ExpiryNotice>, MediaError> {
+        if !self.storage.delivery_routes.contains(&route) {
+            return Err(MediaError::Unavailable);
+        }
+        let mut query = self.storage.db.prepare(
+            "SELECT id, media_key, incident_key, part_key FROM media_jobs
+             WHERE route = ? AND notice_pending = 1 AND expiry = 'retention' AND id > ? ORDER BY id LIMIT ?",
+        )?;
+        Ok(query
+            .query_map((route.0 as i64, after.map_or(0, |id| id.0), BATCH), |row| {
+                Ok(ExpiryNotice {
+                    job: MediaJobId(row.get(0)?),
+                    media: MediaId(row.get(1)?),
+                    incident: row.get::<_, Option<i64>>(2)?.map(IncidentId),
+                    part: row.get::<_, Option<i64>>(3)?.map(EventPartId),
+                    route,
+                })
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Acknowledge a delivered notice while keeping the expiry outcome.
+    pub fn acknowledge_notice(
+        &mut self,
+        route: RouteId,
+        job: MediaJobId,
+    ) -> Result<(), MediaError> {
+        if !self.storage.delivery_routes.contains(&route) {
+            return Err(MediaError::Unavailable);
+        }
+        let notice = DeliveryNotice {
+            route,
+            kind: NoticeKind::Job {
+                job,
+                failure: Some(DeliveryFailure::Retention),
+                possible_duplicate: false,
+            },
+        };
+        if self.finish_notice(notice, None)? {
+            return Ok(());
+        }
+        let acknowledged = self.storage.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media_jobs
+                           WHERE id = ? AND route = ? AND expiry = 'retention' AND notice_pending = 0)",
+            (job.0, route.0 as i64),
+            |row| row.get::<_, bool>(0),
+        )?;
+        if acknowledged {
+            Ok(())
+        } else {
+            Err(MediaError::Unavailable)
+        }
+    }
+}
+
+fn record_failure(
+    failures: &mut Vec<RecoveryFailure>,
+    media: MediaId,
+    result: Result<(), MediaError>,
+) {
+    if let Err(error) = result {
+        failures.push(RecoveryFailure {
+            media,
+            transition: RecoveryTransition::Retirement,
+            error,
+        });
+    }
+}

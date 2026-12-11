@@ -6,10 +6,12 @@ The Rust library coordinates typed control, SQLite intent, supervised capture
 and grayscale detection. It provides authorized event lookup and media
 handoff, manual photos and clips, bounded A/V history, incident staging,
 recoverable MP4 publication, the hosted Telegram transport and video
-preparation. Offline service tests exercise the coordinator with fake sources
-and ports and real SQLite. The production entry point, recorder and archive
-worker composition, Telegram command and reply bridge, storage delivery
-integration, deployment and target acceptance remain pending.
+preparation. One SQLite store coordinates archive retention and durable
+automatic delivery through a transport-neutral scheduler. Offline service
+and storage tests use real SQLite with fake sources and adapters. The
+production entry point, recorder and archive worker composition, Telegram
+command and reply bridge, live delivery wiring, deployment and target
+acceptance remain pending.
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
@@ -241,10 +243,14 @@ The adapter links the system SQLite library through rusqlite. The distro
 supplies the library and the service runs without a database server.
 SQLite 3.37 or later is required for strict tables. Foreign
 keys enforce part ownership and full synchronous commits protect acknowledged
-intent. An application identifier and `user_version` guard transactional
-migrations. A fresh database starts disarmed. An incompatible schema or an
-unreadable intent fails startup. Short operations have a 100 ms SQLite lock
-wait, with contention reported for the caller to handle.
+intent. Storage checks the SQLite application ID, version and canonical schema
+before applying migrations to an existing database. The sequence extends
+accounting v3 with retention v4, readiness v5, checkpoints v6 and scheduler v7
+in one transaction.
+Delivery-only and mixed branch schemas fail with a typed incompatibility.
+A fresh database starts disarmed, and an unreadable intent fails startup.
+Short operations have a 100 ms SQLite lock wait, with contention reported for
+the caller to handle.
 
 The adapter restores committed intent into the existing orchestrator before
 acquisition. A rejected write leaves the previous intent in effect and clears
@@ -257,8 +263,9 @@ polling retain their reserved slots. Shutdown settles the pending event
 ticket with a stopped result and discards late worker results, including
 any open file.
 
-One transaction assigns a durable incident ID and its initial part ID.
-Later parts join the same incident. IDs are monotonic within the database and
+One transaction assigns a durable incident ID and its initial part ID and
+registers a preview intent for each configured destination. Later parts join
+the same incident. IDs are monotonic within the database and
 history reads return up to 100 rows per call. Each part ID allocates a stable
 `part-<id>.mp4` name relative to the configured archive. Keep the archive and
 its database paired across moves or restores. Media bytes stay on the filesystem.
@@ -283,8 +290,7 @@ space for appends to a partial tail. Finalization output can use its transient
 block for a seek-back patch.
 The source and finalization output both count. Btrfs subvolumes in the same
 filesystem share outstanding grants and the archive free-space floor.
-Typed pressure preserves existing grants and originals. Periodic retention
-and terminal spool cleanup are pending.
+Typed pressure preserves existing grants and unexpired originals.
 
 Writers use bounded handles that stay live until individually closed. Writes
 cannot create holes. Partial-tail appends and finalization patches check
@@ -314,11 +320,207 @@ set before linking the final archive name with exclusive creation. It syncs the
 directory, removes staging, then makes the file and jobs ready together.
 Recovery installs the staged file or verifies the already installed file, then
 uses the recorded time and destinations. An entry that fails replay stays
-pending and appears in `MediaStorage::recovery_failures` with its transition
-and error. Other entries still recover and the store remains available.
-Successful publication or retirement retries clear the corresponding failure.
-Offers and leases check current route authorization. Live handles keep the
-media owner lock held.
+pending in SQLite. Other entries still recover and the store remains available.
+`MediaStorage::recovery_failures` retains up to 32 recent failures with their
+transitions and errors. `MediaStorage::pending_recovery_after` pages through
+durable publication and staging retirement IDs for live retry, including
+entries whose diagnostics have been evicted. Successful retries clear
+corresponding diagnostics.
+Live handles keep the media owner lock held.
+
+### Automatic delivery readiness
+
+Schema v5 preserves existing queue identities, whole-job confirmations,
+expiry reasons and pending notices. A durable part key identifies a
+legacy archive obligation. Old spool jobs remain on the legacy API, including
+those associated with an incident.
+
+Incident creation stores a preview intent for each configured destination in
+the same transaction as the initial event part. An automatic preview uses an
+explicit reservation and binds its registered destinations to the owned file
+when publication is accepted. Archive publication for a new incident uses
+all registered destinations, including routes revoked since registration.
+Current authorization governs dispatch. A destination's originals
+remain held until its preview is confirmed or has a durable terminal
+disposition. A producer failure records a reason and a pending notice for
+each affected destination.
+
+At startup storage replays accepted publications first, then settles interrupted
+attempts and any reduced attempt budget before workers can start. The recorder
+can reconcile unfinished preview producers in bounded pages after opening
+storage. Recoverable producers keep their intents. An unrecoverable producer
+releases the affected holds with a durable reason, and storage retires
+abandoned staging. Reconciliation
+also verifies committed previews against their stored file claims. A missing
+or replaced source releases the hold, while a verification error leaves the
+preview pending for retry. If an unrecoverable preview already has linked
+jobs, the same transaction marks those jobs missing and queues their notices.
+Offers, legacy spool leases and automatic preparation share the readiness
+checks. They require current route authorization and a source younger than
+the configured retention interval, measured from media closure. A lease can
+read and seek within the committed byte length on the verified open descriptor.
+Direct leases and whole-job confirmation are reserved for legacy spool sends.
+
+Storage can reclaim a committed automatic preview after every destination
+is terminal and all its leases have stopped. It saves a deletion intent,
+unlinks the claimed file, syncs the spool directory, and removes the media
+row. Replay protects foreign entries and preserves terminal job history.
+The media accounting trigger releases committed spool bytes when the row
+is deleted. Runtime callers can retry reclamation after the last lease drops.
+
+### Automatic attempt checkpoints
+
+Schema v6 extends the existing media queue. A job keeps its stable media
+key, and each preparation opens the committed source by its stored file
+claim and byte length. Storage charges one attempt before opening that
+lease. The adapter receives the configured `video_max_bytes` ceiling and
+records an ordered manifest one description at a time. Each description
+includes a reproducible source span, payload length and SHA-256 fingerprint.
+The manifest is sealed before the first send. Recovery discards unsealed
+descriptions and keeps a sealed manifest for subsequent attempts.
+
+The coordinator prepares one immutable payload reader at a time outside
+storage transactions. The delivery boundary reads it through a fixed-size
+buffer to verify its size and fingerprint and rewinds it for streaming.
+Regenerated parts must match the sealed manifest. Preparation exposes bounded
+reads and seeks through a borrowing reader while retaining ownership of the
+source lease. Each verified payload is bound to that exact lease. The same
+charge, source lease and deadline carry into dispatch. Storage rechecks
+readiness, route authorization and age, then saves the part identity and
+dispatch marker before handing out the bounded send reader. Part IDs combine
+the stable job ID and manifest ordinal.
+
+The transport result is classified when the operation stops and retained
+with the lease through any database write retry. The matching active attempt
+commits each receipt with progress to the next part. Confirmed parts are
+skipped, and the final receipt closes the job.
+During shutdown, workers keep classified on-time receipts eligible for SQLite
+busy retries for one second from the first stop signal. If contention outlasts
+that window, shutdown reports the storage error and restart reconciles the
+unresolved dispatch.
+Preparation failures, deadline overruns and interrupted preparation spend the
+current part's retry budget. Retry times combine capped exponential backoff
+with any longer transport delay. Interrupted dispatches and missing or late
+receipts record uncertain acceptance. The job reports possible duplication
+and queues one ambiguity warning. Exhaustion and other terminal outcomes
+persist a reason and a pending notice and release the affected preview hold.
+If the configured attempt limit falls, startup closes jobs that already used
+the revised budget. Legacy spool sends remain outside automatic recovery.
+
+The checkpoint API exposes the deadline and retains the lease until its
+handle is released. Runtime cancellation, worker admission, queue and notice
+drainage, and periodic expiry and revocation reconciliation belong to the
+scheduler. Playable segmentation and network I/O belong to the adapters.
+[Reviewed delivery policy](product/REQUIREMENTS.md#automatic-delivery-after-uncertain-acceptance)
+
+### Bounded automatic delivery
+
+`DeliveryLoop` uses the archive's `MediaStorage` owner. The library loop can
+run independently of recording and control. SQLite orders eligible work by
+retry time and job ID.
+The runnable admission window reserves one of `pending_jobs` for preview
+work and the remainder for archives. Active jobs count against their own
+lane's admission. Each lane examines an indexed page before checking
+readiness and resumes from its own cursor. Each pass fixes its highest job ID
+and retry cutoff so newly arriving work cannot delay a return to earlier
+jobs. Overflow, held originals and delayed retries stay in SQLite. A preview
+worker runs alongside up to `archive_workers` archive and notice workers.
+One notice can run at a time and shares archive capacity with media jobs.
+
+Storage reserves the attempt and lease before a worker opens and verifies the
+claimed file outside the storage mutex. Each worker uses one deadline across
+source verification, preparation and send. The adapter receives the same
+cancellation signal for preparation, source and payload reads and seeks, and
+transport waits. It must stop its I/O and join its work before returning.
+The worker keeps its slot and source lease through that unwind. A busy
+manifest or dispatch write is retried against the same attempt within its
+deadline.
+Local source verification and reads check cancellation around synchronous
+filesystem operations. If a kernel call stalls, the worker and lease stay
+accounted for until it returns, and the worker discards the late result.
+
+The send-start decision rechecks policy and source age after the marker.
+The operation also checks the media expiry at the adapter's last
+cancellation check before external I/O, independently of reconciliation.
+Policy changes cancel affected operations immediately. Adapter I/O runs
+outside storage locks and transactions. A worker that skips the transport
+or receives confirmation that no request started records an unstarted
+dispatch. Crash recovery treats a marker with no recorded outcome as
+uncertain. Storage rejects a result for a terminal or superseded attempt and
+discards receipts from late transport completions.
+
+Schema v7 records job and incident ID cutoffs when a delivery route is
+revoked. Reauthorization extends the job cutoff to include archives
+published while the route was disabled. Bounded reconciliation uses those
+cutoffs to close affected jobs and unbound preview intents even after
+reauthorization or restart. The migration carries forward routes with
+pending obligations so the first authorization save can record cutoffs
+for routes absent from the allowlist.
+The schema also adds durable notice retry timing. Each scheduler turn handles
+one bounded maintenance page before admitting or advancing sends. It rotates
+through job and producer policy, interrupted attempts, publication replay,
+preview cleanup and archive and legacy spool retirement. Each category captures
+an upper ID and advances its cursor past examined entries, including failures
+and live leases. Subsequent passes revisit pending work. A live attempt retains
+its lease and checkpoint through these passes. Archive expiry waits for live
+leases. Preview expiry also waits while an on-time receipt is being settled,
+so SQLite contention cannot turn a known acceptance into an ambiguous retry.
+The expiry boundary still blocks fresh leases and external requests and
+cancels expired sends. Both automatic and combined job offers honor the retry
+deadline for automatic work. Interrupted attempts stay out of admission until
+replay settles them.
+
+One maintenance worker runs file replay and cleanup outside the storage mutex.
+Storage selects work and records or claims its durable transition before the
+worker performs filesystem I/O. It commits metadata after the worker finishes.
+A stalled filesystem operation leaves preview admission and receipt settlement
+available. Database-only turns preserve the next file category, so a long
+publication replay yields to preview and archive cleanup between pages.
+Shutdown joins the maintenance worker.
+Revocation and expiry release the affected preview hold. Terminal previews
+become reclaimable after their last lease releases. The archive retention
+component owns physical archive deletion. Pending producer, failure and
+deletion notices wait for authorization and available transport capacity.
+A cancelled notice send leaves the notice pending for retry.
+A job notice can carry both a terminal reason and the coalesced duplication
+warning. Verified control origins can page through job status and look up
+producer outcomes even for revoked delivery destinations.
+
+Publication, preview disposition, authorization changes and worker or lease
+release wake the loop. It also waits for the next retry, expiry or operation
+deadline. It uses indexed retry lookups and learns expiry times during
+reconciliation. The periodic storage poll also picks up separately applied
+deletion facts.
+
+### Media retention and cleanup
+
+Storage uses the recorded UTC closure time and a configurable retention
+period of 30 days by default. An original stops accepting fresh leases at
+the expiry boundary. A live lease protects its file until the handle closes.
+Retention retires expired originals and terminal legacy spool copies. A stopped
+ordinary writer uses reservation retirement. Automatic previews use their
+own reclamation route and record `preview_deleting` before unlinking a
+committed preview. Legacy spool maintenance terminalizes revoked destinations
+and aged pending jobs so an expired copy can release its spool capacity. A live
+lease protects the file and lets an already leased, authorized job settle.
+
+Archive retirement saves the delete intent and records expiry for jobs that
+are still pending. The scheduler, attempt settlement and archive retirement
+queue new retention notices only for routes still authorized for the job.
+Confirmations, prior terminal failures and existing notice state survive
+cleanup. Each unlink verifies the stored ownership claim,
+preserves foreign replacements, and syncs the directory before pruning
+metadata. An unlink failure leaves a retryable intent. Replay also handles
+files already absent. Deletion frees the file's accounted bytes and prunes
+the expired archive part. An incident survives while any part, spool entry
+or preview intent references it, including a terminal preview intent.
+Terminal outcomes and notices retain their identifiers independently of
+the media row. Producer failure notices are acknowledged by incident and
+destination, and job notices are acknowledged by job and route.
+
+Cleanup makes expired capacity available for future grants. Production
+composition will re-evaluate active detection when headroom returns. Live
+storage verification remains part of target acceptance.
 
 ## Offline detection
 
@@ -610,8 +812,8 @@ hosted limit. Outbound calls use `delivery.attempt_timeout_seconds`.
 A confirmed send returns the chat ID and a positive message ID. A zero
 message ID or a lost or unusable send response is ambiguous. A valid 429
 response provides a typed retry delay. The runtime still needs command
-handling, destination verification, backoff and durable receipt
-reconciliation. Exactly-once Telegram delivery cannot be guaranteed.
+handling and live destination verification and must connect the transport
+to the durable scheduler. Exactly-once Telegram delivery cannot be guaranteed.
 [Bot API response parameters](https://core.telegram.org/bots/api#responseparameters)
 
 ## Hosted video preparation
@@ -691,10 +893,14 @@ implementation. Short isolated probes established feasible VA-API encoding and
 ALSA capture. Official minimal Ubuntu 26.04 is preferred where verified.
 The reviewed FFmpeg correction passed isolated capture on Ubuntu 26.04 and
 24.04. The VA-API decode component passed short and sustained Bookworm
-probes. Physical qualification of the accepted assembly on Ubuntu 26.04
-with production FFmpeg 8 settings and no argument wrapper is pending, as
-are stable device-mode, long-run synchronization and full-service acceptance.
-[VA-API decode qualification](NAS_DISCOVERY.md#va-api-decode-qualification)
+probes. The accepted media assembly passed physical capture and decode on
+Ubuntu 26.04 with FFmpeg 8 and used the explicit input option directly.
+The supervisor also qualified the synthetic recording and transfer fixtures
+at that revision. Stable device selection, long-run synchronization and
+full-service acceptance remain pending.
+[Physical qualification](NAS_DISCOVERY.md#va-api-decode-qualification) ·
+[Component measurements](MEASUREMENTS.md#ubuntu-2604-media-assembly) ·
+[Synthetic fixtures](TESTING.md#acceptance-evidence)
 
 | Decision | Evidence needed |
 | --- | --- |

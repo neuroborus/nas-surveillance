@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod config;
+pub mod delivery;
 pub mod detection;
 mod encoding;
 pub mod orchestrator;

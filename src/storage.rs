@@ -19,9 +19,10 @@ use crate::{
 };
 
 mod media;
+pub(crate) use media::{AdmissionPass, FileCandidate, Maintenance, PendingSource};
 pub use media::{
-    MediaError, MediaId, MediaJobId, MediaStorage, MediaWriter, RecoveryFailure,
-    RecoveryTransition, UploadLease, WriteGrant,
+    ExpiryNotice, MediaError, MediaId, MediaJobId, MediaStorage, MediaWriter, PreviewRecovery,
+    RecoveryFailure, RecoveryTransition, UploadLease, WriteGrant,
 };
 
 const LOCK_WAIT: Duration = Duration::from_millis(100);
@@ -47,6 +48,10 @@ const MIGRATIONS: &[&str] = &[
 ",
     include_str!("storage/media.sql"),
     include_str!("storage/media_accounting.sql"),
+    include_str!("storage/media_retention.sql"),
+    include_str!("storage/delivery_readiness.sql"),
+    include_str!("storage/delivery_checkpoints.sql"),
+    include_str!("storage/delivery_scheduler.sql"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +126,7 @@ impl EventPart {
 /// One synchronous database connection, owned by the service's storage adapter.
 pub struct Storage {
     db: Connection,
+    delivery_routes: Vec<RouteId>,
 }
 
 impl Storage {
@@ -136,10 +142,13 @@ impl Storage {
         if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
             return Err(StorageError::StatePath);
         }
-        Self::open_database(&directory.join("surveillance.db"))
+        Ok(Self {
+            db: Self::open_database(&directory.join("surveillance.db"))?,
+            delivery_routes: settings.delivery_routes().to_vec(),
+        })
     }
 
-    fn open_database(path: &Path) -> Result<Self, StorageError> {
+    fn open_database(path: &Path) -> Result<Connection, StorageError> {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -153,7 +162,7 @@ impl Storage {
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "synchronous", "FULL")?;
         migrate(&mut db)?;
-        Ok(Self { db })
+        Ok(db)
     }
 
     pub fn restore_orchestrator<'a>(
@@ -209,14 +218,21 @@ impl Storage {
         Ok(tx.commit()?)
     }
 
-    /// Allocate the incident and its first part together before opening media.
+    /// Allocate the incident, its first part and its preview intents together.
     pub fn start_incident(&mut self, triggered_at_ms: i64) -> Result<EventPart, StorageError> {
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO incidents (triggered_at_ms) VALUES (?)",
             [triggered_at_ms],
         )?;
-        let part = insert_part(&tx, IncidentId(tx.last_insert_rowid()))?;
+        let incident = IncidentId(tx.last_insert_rowid());
+        let part = insert_part(&tx, incident)?;
+        for route in &self.delivery_routes {
+            tx.execute(
+                "INSERT INTO preview_intents(incident, route) VALUES (?, ?)",
+                (incident.0, route.0 as i64),
+            )?;
+        }
         tx.commit()?;
         Ok(part)
     }
@@ -303,9 +319,35 @@ fn migrate(db: &mut Connection) -> Result<(), StorageError> {
     } else if from == 0 || application != APPLICATION_ID {
         return Err(StorageError::IncompatibleDatabase);
     }
+    if from != 0 {
+        let expected = Connection::open_in_memory()?;
+        for sql in &MIGRATIONS[..from] {
+            expected.execute_batch(sql)?;
+        }
+        if schema(&tx)? != schema(&expected)? {
+            return Err(StorageError::IncompatibleDatabase);
+        }
+    }
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(from) {
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", index + 1)?;
     }
     Ok(tx.commit()?)
+}
+
+type SchemaObject = (String, String, String, Option<String>);
+
+// Compare the canonical tables, constraints, views, indexes and triggers before
+// running any migration. Version numbers alone cannot identify branch schemas.
+fn schema(db: &Connection) -> Result<Vec<SchemaObject>, StorageError> {
+    let mut query = db.prepare(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+         WHERE name NOT IN ('sqlite_sequence', 'sqlite_stat1', 'sqlite_stat4')
+         ORDER BY type, name",
+    )?;
+    Ok(query
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?)
 }
