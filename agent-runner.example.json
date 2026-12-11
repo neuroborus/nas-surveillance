@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "artifactRoot": "LOCAL_ARTIFACTS",
+  "defaultBackend": "codex",
+  "defaultModel": "gpt-6.2-sol",
+  "pipelines": {
+    "plan-authoring": {
+      "mode": "independent"
+    },
+    "plan-execution": {
+      "mode": "independent",
+      "finalization": "auto",
+      "trustedChecks": []
+    },
+    "polishing": {
+      "mode": "independent",
+      "finalization": "auto",
+      "trustedChecks": []
+    }
+  }
+}

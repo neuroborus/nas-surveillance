@@ -1,0 +1,48 @@
+# Reviewed Requirements
+
+The [supplied specification](TECHNICAL_SPECIFICATION.md) is a preserved input.
+Use it to identify intended outcomes, proposals and acceptance criteria.
+Review feasibility and internal consistency before freezing implementation
+criteria. No deviations from the supplied media or delivery outcomes have been approved.
+
+## Requirements review
+
+- Trace candidate scope and tests to the supplied sections. Carry forward
+  concrete user-facing outcomes and hard bounds. Treat explicitly proposed
+  defaults and technology suggestions as provisional until validated.
+- Identify contradictions, ambiguous success criteria and missing failure
+  behavior in the plan. Use actual hardware capabilities and official
+  API/format documentation to resolve feasibility questions where possible.
+- Record each reviewed interpretation in the owning page or plan, with the
+  source clause, evidence, chosen behavior, rationale and impact on the
+  acceptance checks. Use [Architecture](../ARCHITECTURE.md) for accepted
+  technical choices and [Testing](../TESTING.md) for executable criteria.
+- Obtain the owner's decision before changing a requirement or selecting among
+  materially different user-visible outcomes. Record the approved decision and
+  how it affects acceptance here or link to its maintained owner. Affected
+  implementation remains blocked until resolved; independent work may proceed.
+
+## Owner-approved interface requirement
+
+The application must allow its external interface to be substituted. Telegram
+remains the required first concrete adapter. Define typed control and result
+values, media access and event delivery independently of Telegram. Keep
+one fail-closed core authorization policy regardless of adapter. Exercise
+core lifecycle, recording and storage independently of Telegram in local
+tests, including denied control and media delivery through a fake adapter. See
+[component boundaries](../ARCHITECTURE.md#replaceable-interfaces).
+
+## Questions to resolve in planning
+
+| Question | Required disposition |
+| --- | --- |
+| Preview timing and interrupted capture | Define the latency budget at preview generation and, separately, Telegram delivery. Set the earliest valid interruption output and its handling when it is unavailable. |
+| Event end and hard rollover | Clarify the relationship between inactivity and post-event footage. Demonstrate playable parts within the 60-minute media cap, including pre/post-roll and A/V continuity, under actual keyframe constraints. |
+| Native device mode and audio | Establish which formats the camera and microphone produce, the viable defaults and whether selected output meets compatibility, synchronization and resource goals. |
+| Authorization and media delivery | Define sender/chat authorization, delivery destinations and API behavior. Resolve retention versus pending automatic uploads and the bounded expiration policy for manual captures. |
+| Queue/storage exhaustion | Specify observable behavior and limits during long outages and storage pressure while preserving local originals and protecting active files. |
+| Runtime budgets | Confirm test protocol and observed performance before interpreting aspirational resource values as achieved or relaxing them. |
+
+Use the [development workflow](../DEVELOPMENT.md#runner-workflow) to freeze
+reviewed criteria. Preserve the supplied source unchanged when recording a
+clarification.

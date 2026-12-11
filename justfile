@@ -1,0 +1,16 @@
+set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
+
+default:
+    @just --list
+
+check-repo:
+    python3 tools/check_repository.py
+
+check-rust:
+    cargo fmt --all -- --check
+    cargo clippy --locked --workspace --all-targets -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+    cargo test --locked --workspace
+
+check: check-repo
+    if test -f Cargo.toml; then just check-rust; else printf '%s\n' 'Rust gate is inapplicable until the application crate exists.'; fi
