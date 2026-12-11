@@ -153,17 +153,20 @@ impl Storage {
         &self,
         allowed_origins: &'a [(ActorId, RouteId)],
     ) -> Result<(Orchestrator<'a>, Option<MediaEffect>), StorageError> {
+        Ok(Orchestrator::new(self.restore_intent()?, allowed_origins))
+    }
+
+    pub(crate) fn restore_intent(&self) -> Result<DesiredState, StorageError> {
         let armed = self
             .db
             .query_row("SELECT armed FROM intent WHERE id = 1", [], |row| {
                 row.get::<_, i64>(0)
             })?;
-        let desired = match armed {
-            0 => DesiredState::Disarmed,
-            1 => DesiredState::Armed,
-            _ => return Err(StorageError::Database),
-        };
-        Ok(Orchestrator::new(desired, allowed_origins))
+        match armed {
+            0 => Ok(DesiredState::Disarmed),
+            1 => Ok(DesiredState::Armed),
+            _ => Err(StorageError::Database),
+        }
     }
 
     /// Dispatch an intent effect on its originating orchestrator. Publish the
@@ -187,7 +190,7 @@ impl Storage {
         result.map(|()| completion)
     }
 
-    fn commit_intent(&mut self, desired: DesiredState) -> Result<(), StorageError> {
+    pub(crate) fn commit_intent(&mut self, desired: DesiredState) -> Result<(), StorageError> {
         let tx = self.db.transaction()?;
         let updated = tx.execute(
             "UPDATE intent SET armed = ? WHERE id = 1",
@@ -220,10 +223,18 @@ impl Storage {
 
     /// Return up to 100 incidents, most recently allocated first.
     pub fn recent_incidents(&self) -> Result<Vec<Incident>, StorageError> {
+        self.incidents(PAGE_SIZE)
+    }
+
+    pub(crate) fn latest_incident(&self) -> Result<Option<Incident>, StorageError> {
+        Ok(self.incidents(1)?.pop())
+    }
+
+    fn incidents(&self, limit: i64) -> Result<Vec<Incident>, StorageError> {
         let mut query = self
             .db
             .prepare("SELECT id, triggered_at_ms FROM incidents ORDER BY id DESC LIMIT ?")?;
-        let rows = query.query_map([PAGE_SIZE], |row| {
+        let rows = query.query_map([limit], |row| {
             Ok(Incident {
                 id: IncidentId(row.get(0)?),
                 triggered_at_ms: row.get(1)?,

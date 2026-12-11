@@ -270,12 +270,42 @@ pub struct MediaLease {
 }
 
 impl MediaLease {
+    #[cfg(test)]
+    pub(crate) fn empty_fixture() -> Self {
+        Self {
+            info: UnitInfo {
+                timing: Timing {
+                    generation: 1,
+                    presentation_ns: 0,
+                    decode_ns: 0,
+                    playable_duration: Duration::ZERO,
+                },
+                codec: Codec::AacLc {
+                    format: AudioFormat {
+                        sample_rate_hz: 16_000,
+                    },
+                    samples: 0,
+                    priming: 0,
+                    padding: 0,
+                },
+                bytes: 0,
+            },
+            id: 0,
+            scratch_bytes: 0,
+            shared: Weak::new(),
+        }
+    }
+
     pub fn info(&self) -> UnitInfo {
         self.info
     }
 
     pub(crate) fn scratch_bytes(&self) -> u64 {
         self.scratch_bytes
+    }
+
+    pub(crate) fn session_ordinal(&self) -> u64 {
+        self.id
     }
 
     /// Reads at most 64 KiB per call. Returns BrokenPipe after revocation.
@@ -285,30 +315,38 @@ impl MediaLease {
         if shared.revoked.load(Ordering::Acquire) {
             return Err(revoked());
         }
-        let state = shared.lock();
-        if shared.revoked.load(Ordering::Acquire) {
-            return Err(revoked());
-        }
-        let file = &state
-            .units
-            .get(&self.id)
-            .ok_or_else(revoked)?
-            .1
-            .file
-            .as_ref()
-            .ok_or_else(revoked)?;
+        let draft = {
+            let state = shared.lock();
+            if shared.revoked.load(Ordering::Acquire) {
+                return Err(revoked());
+            }
+            Arc::clone(&state.units.get(&self.id).ok_or_else(revoked)?.1)
+        };
         if offset >= self.info.bytes {
             return Ok(0);
         }
         let length = buffer.len().min(MAX_READ);
-        file.read_at(&mut buffer[..length], offset)
+        #[cfg(test)]
+        if let Some(before_read) = &shared.before_read {
+            before_read();
+        }
+        let result = draft
+            .file
+            .as_ref()
+            .expect("published draft has a file")
+            .read_at(&mut buffer[..length], offset);
+        if shared.revoked.load(Ordering::Acquire) {
+            return Err(revoked());
+        }
+        result
     }
 }
 
 impl Drop for MediaLease {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.upgrade() {
-            shared.lock().units.remove(&self.id);
+            let removed = shared.lock().units.remove(&self.id);
+            drop(removed);
         }
     }
 }
@@ -353,6 +391,8 @@ pub struct SyntheticInput {
     pub audio: SyntheticTrack,
     pub vaapi: SyntheticVaapi,
     pub audio_clock_ppm: i32,
+    /// Use one sustained flash followed by a static scene for stop tests.
+    pub single_video_flash: bool,
     /// Perturb cut detection during the initial video generation.
     pub video_cuts: SyntheticVideoCuts,
 }
@@ -368,6 +408,10 @@ impl<'a> Capture<'a> {
             settings,
             active: Weak::new(),
         }
+    }
+
+    pub(crate) fn has_active_session(&self) -> bool {
+        self.active.upgrade().is_some()
     }
 
     /// Start supervised V4L2 and optional ALSA acquisition. Device startup is
@@ -399,7 +443,7 @@ impl<'a> Capture<'a> {
         &mut self,
         synthetic: Option<SyntheticInput>,
     ) -> Result<CaptureSession, CaptureError> {
-        if self.active.upgrade().is_some() {
+        if self.has_active_session() {
             return Err(CaptureError::AlreadyActive);
         }
 
@@ -420,15 +464,14 @@ impl<'a> Capture<'a> {
             Encoder::Auto => VideoEncoder::Software,
         };
 
-        let audio_queue = (u64::from(audio.sample_rate_hz) * u64::from(recording.segment_seconds))
-            .div_ceil(AAC_SAMPLES as u64) as usize;
-        let queue = recording.capture_queue_segments as usize;
         let shared = Arc::new(Shared {
             epoch: Instant::now(),
             cancelled: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
-            queue_limits: [queue, audio_queue * queue],
+            queue_limits: queue_limits(settings),
             inner: Mutex::new(State::new(audio.enabled, encoder, Arc::clone(&scratch))),
+            #[cfg(test)]
+            before_read: None,
         });
         let timeout = Duration::from_secs(u64::from(camera.startup_timeout_seconds));
         let (input_period, output_grace) = video_cadence(camera);
@@ -485,6 +528,41 @@ pub struct CaptureSession {
 }
 
 impl CaptureSession {
+    #[cfg(test)]
+    pub(crate) fn stalled_read_fixture(
+        settings: &Settings,
+        before_read: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let scratch = Arc::new(Scratch::new(None, 1_048_576).unwrap());
+        let mut state = State::new(false, VideoEncoder::Software, Arc::clone(&scratch));
+        state.tracks[0].state = TrackState::Running;
+        state.first_video_ready_at = Some(Duration::ZERO);
+        state.gray = Some(GraySample {
+            generation: 0,
+            timestamp: Duration::ZERO,
+            width: settings.detection().width,
+            height: settings.detection().height,
+            pixels: vec![0; settings.detection().width * settings.detection().height],
+        });
+        let shared = Arc::new(Shared {
+            epoch: Instant::now(),
+            cancelled: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+            queue_limits: queue_limits(settings),
+            inner: Mutex::new(state),
+            before_read: Some(Box::new(before_read)),
+        });
+        let info = MediaLease::empty_fixture().info();
+        let mut draft = scratch.draft(1024).unwrap();
+        draft.append(&[42]).unwrap();
+        shared.publish(Source::Microphone, info.timing, info.codec, draft);
+        Self {
+            shared,
+            workers: Vec::new(),
+            video_publication_wait: Duration::ZERO,
+        }
+    }
+
     fn spawn(&mut self, worker: Worker) -> Result<(), CaptureError> {
         let completion = WorkerCompletion {
             shared: Arc::clone(&worker.shared),
@@ -511,6 +589,10 @@ impl CaptureSession {
     /// Current host monotonic time on this session's media timeline.
     pub fn elapsed(&self) -> Duration {
         self.shared.epoch.elapsed()
+    }
+
+    pub(crate) fn first_video_ready_at(&self) -> Option<Duration> {
+        self.shared.lock().first_video_ready_at
     }
 
     pub fn status(&self) -> CaptureStatus {
@@ -632,12 +714,30 @@ impl Drop for WorkerCompletion {
     }
 }
 
+pub(crate) fn queue_limits(settings: &Settings) -> [usize; 2] {
+    let recording = settings.recording();
+    let audio = settings.audio();
+    let video = recording.capture_queue_segments as usize;
+    let audio_per_segment = (u64::from(audio.sample_rate_hz) * u64::from(recording.segment_seconds))
+        .div_ceil(AAC_SAMPLES as u64) as usize;
+    [
+        video,
+        if audio.enabled {
+            audio_per_segment * video
+        } else {
+            0
+        },
+    ]
+}
+
 struct Shared {
     epoch: Instant,
     cancelled: AtomicBool,
     revoked: AtomicBool,
     queue_limits: [usize; 2],
     inner: Mutex<State>,
+    #[cfg(test)]
+    before_read: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 struct State {
@@ -645,13 +745,14 @@ struct State {
     workers: usize,
     startup_failed: bool,
     tracks: [TrackStatus; 2],
+    first_video_ready_at: Option<Duration>,
     encoder: VideoEncoder,
     events: VecDeque<CaptureEvent>,
     gray: Option<GraySample>,
     last_gray: Option<Duration>,
     queue: VecDeque<(Source, u64)>,
     queued: [usize; 2],
-    units: BTreeMap<u64, (UnitInfo, Draft)>,
+    units: BTreeMap<u64, (UnitInfo, Arc<Draft>)>,
     next_id: u64,
     playable_end: [Option<i64>; 2],
 }
@@ -676,6 +777,7 @@ impl State {
             workers: 0,
             startup_failed: false,
             tracks: [starting, microphone],
+            first_video_ready_at: None,
             encoder,
             events: VecDeque::new(),
             gray: None,
@@ -731,11 +833,22 @@ impl Shared {
                 state.gray = None;
                 state.queue.clear();
                 state.queued = [0; 2];
-                while !state.units.is_empty() && Instant::now() < deadline {
-                    state.units.pop_first();
-                }
-                if state.units.is_empty() && state.workers == 0 {
-                    state.scratch = None;
+                if let Some(unit) = state.units.pop_first() {
+                    drop(state);
+                    drop(unit);
+                    if Instant::now() < deadline {
+                        continue;
+                    }
+                } else if state.workers == 0
+                    && state
+                        .scratch
+                        .as_ref()
+                        .is_none_or(|scratch| Arc::strong_count(scratch) == 1)
+                {
+                    // In-flight reads own their draft and charge until they exit.
+                    let scratch = state.scratch.take();
+                    drop(state);
+                    drop(scratch);
                     return Ok(());
                 }
             }
@@ -781,7 +894,7 @@ impl Shared {
             codec,
             bytes: draft.length,
         };
-        state.units.insert(id, (info, draft));
+        state.units.insert(id, (info, Arc::new(draft)));
     }
 
     fn gap(&self, source: Source, gap: Gap) {
@@ -1295,13 +1408,17 @@ impl<'a> Attempt<'a> {
         }
         self.ready = true;
         let mut state = self.worker.shared.lock();
+        let at = self.elapsed();
         state.tracks[self.source.index()].state = TrackState::Running;
+        if self.source == Source::Camera {
+            state.first_video_ready_at.get_or_insert(at);
+        }
         let kind = if self.reopen > 0 {
             EventKind::Recovered
         } else {
             EventKind::Started
         };
-        state.event(self.source, self.elapsed(), kind);
+        state.event(self.source, at, kind);
     }
 
     fn elapsed(&self) -> Duration {
@@ -1405,12 +1522,14 @@ impl<'a> Attempt<'a> {
             }
             actual_encoder = VideoEncoder::Software;
             let start = self.elapsed();
+            let flash = if input.single_video_flash {
+                "between(t,1,1.55)".to_owned()
+            } else {
+                format!("lt(mod(t+{:.9},1),0.24)", start.as_secs_f64())
+            };
             let mut graph = format!(
-                "color=c=black:s={}x{}:r={},drawbox=color=white:t=fill:enable='lt(mod(t+{:.9},1),0.24)'",
-                camera.width,
-                camera.height,
-                camera.input_fps,
-                start.as_secs_f64(),
+                "color=c=black:s={}x{}:r={},drawbox=color=white:t=fill:enable='{flash}'",
+                camera.width, camera.height, camera.input_fps,
             );
             if let Some(length) = length {
                 graph.push_str(&format!(",trim=duration={:.9}", length.as_secs_f64()));
@@ -2334,7 +2453,46 @@ impl AudioOutput {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
+
+    #[test]
+    fn revoked_read_keeps_its_scratch_charge_until_it_exits() {
+        let settings = Settings::parse(
+            &include_str!("../config.example.toml")
+                .replace("control = []", "control = [{ actor = 1001, route = 2001 }]")
+                .replace("delivery_routes = []", "delivery_routes = [2001]"),
+        )
+        .unwrap();
+        let (entered, reading) = mpsc::sync_channel(1);
+        let (resume, wait) = mpsc::sync_channel(1);
+        let wait = std::sync::Mutex::new(wait);
+        let timeout = Duration::from_secs(2);
+        let mut session = CaptureSession::stalled_read_fixture(&settings, move || {
+            entered.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(timeout).unwrap();
+        });
+        let lease = session.take_unit().unwrap();
+        let read = thread::spawn(move || lease.read_at(0, &mut [0]));
+        reading.recv_timeout(timeout).unwrap();
+        let charged = session.status().scratch_used;
+        session.shared.revoked.store(true, Ordering::Release);
+        let reclaim = session
+            .shared
+            .reclaim(Instant::now() + Duration::from_millis(20));
+        let still_charged = session.status().scratch_used;
+        resume.send(()).unwrap();
+        assert!(reclaim.is_err());
+        assert!(charged > 0);
+        assert_eq!(charged, still_charged);
+        assert_eq!(
+            read.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        session.stop().unwrap();
+        assert_eq!(session.status().scratch_used, 0);
+    }
 
     pub(super) enum TimingFixture {
         Video,
@@ -2687,6 +2845,7 @@ mod tests {
                 revoked: AtomicBool::new(false),
                 queue_limits: [8, 256],
                 inner: Mutex::new(State::new(true, config.encoder, Arc::clone(&scratch))),
+                before_read: None,
             }),
             scratch,
             config: TrackConfig::Video(config),

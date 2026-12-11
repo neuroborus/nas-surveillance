@@ -8,6 +8,7 @@ width = 1920
 height = 1080
 input_fps = 30
 output_fps = 15
+# Also bounds the detector's initial seed wait once video reports ready.
 startup_timeout_seconds = 15
 
 [audio]
@@ -36,8 +37,8 @@ max_recording_seconds = 3600 # includes pre-roll and both playable stream tails
 segment_seconds = 1
 max_segment_bytes = 1048576
 pre_roll_bytes = 4194304 # set to zero with pre_roll_seconds = 0
-capture_queue_segments = 8
-pending_parts = 16
+capture_queue_segments = 8 # also sizes the recorder handoff in equivalent video and AAC slots
+pending_parts = 16 # pending-part limit for the future production recorder adapter
 finalize_workers = 1
 
 [storage]

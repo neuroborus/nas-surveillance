@@ -2,8 +2,9 @@ use std::{
     fs,
     ops::Range,
     path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use nas_surveillance::{
@@ -12,8 +13,11 @@ use nas_surveillance::{
     },
     config::Settings,
     detection::Transition,
-    orchestrator::{DesiredState, MediaEffect, Orchestrator},
-    recording::{LossReason, MonitorUpdate, RecordingMonitor},
+    orchestrator::{DesiredState, EffectOutcome, MediaCompletion, MediaEffect, Orchestrator},
+    recording::{
+        LossReason, MonitorUpdate, PartReservation, PartStager, RecordingMonitor, StageError,
+        StageLossReason,
+    },
 };
 
 #[path = "fixtures/media.rs"]
@@ -247,9 +251,17 @@ struct Archive(PathBuf);
 
 impl Archive {
     fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let archive = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
-            .join(format!("recording-monitor-{}", std::process::id()));
+            .join(format!(
+                "recording-monitor-{}-{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
         fs::create_dir_all(archive.parent().unwrap()).unwrap();
         fs::create_dir(&archive).unwrap();
         Self(archive)
@@ -338,4 +350,406 @@ fn idle_monitor_bounds_bytes_and_releases_revoked_history() {
     assert_eq!(monitor.retained_bytes(), 0);
     assert_eq!(monitor.units().count(), 0);
     assert!(fs::read_dir(&archive.0).unwrap().next().is_none());
+}
+
+impl Archive {
+    fn reserve_part(&self) -> PartReservation {
+        PartReservation {
+            incident_id: 17,
+            part_id: 23,
+            event_directory: self.0.clone(),
+            staging_name: "part-23.stage".into(),
+            publication_name: "part-23.mp4".into(),
+            staged_bytes: 2 * 1024 * 1024,
+            publication_bytes: 2 * 1024 * 1024,
+            fragment_limit: 512,
+            queue_slots: 256,
+        }
+    }
+}
+
+struct StagedFragment<'a> {
+    codec: String,
+    presentation_ns: i64,
+    duration_ns: i64,
+    coverage: Range<i64>,
+    bytes: &'a [u8],
+}
+
+fn committed_fragments<'a>(journal: &str, media: &'a [u8]) -> Vec<StagedFragment<'a>> {
+    let mut records = journal.lines();
+    assert!(records.next().unwrap().starts_with("part 1 17 23 "));
+    let mut fragments = Vec::new();
+    let mut next_offset = 0;
+    while let Some(intent) = records.next() {
+        let Some(commit) = records.next() else {
+            break;
+        };
+        let fields: Vec<_> = intent.split_ascii_whitespace().collect();
+        assert_eq!(fields[0], "intent");
+        let offset: usize = fields[1].parse().unwrap();
+        assert_eq!(offset, next_offset);
+        assert_eq!(commit, format!("commit {offset}"));
+        let len: usize = fields[2].parse().unwrap();
+        let coverage = fields[7].parse().unwrap()..fields[8].parse().unwrap();
+        next_offset += len;
+        fragments.push(StagedFragment {
+            codec: fields[9].to_owned(),
+            presentation_ns: fields[4].parse().unwrap(),
+            duration_ns: fields[6].parse().unwrap(),
+            coverage,
+            bytes: &media[offset..next_offset],
+        });
+    }
+    fragments
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn stages_pre_roll_and_live_av_until_camera_loss() {
+    let archive = Archive::new();
+    let settings = settings(&[
+        ("fps = 5", "fps = 10"),
+        ("confirmation_ms = 200", "confirmation_ms = 100"),
+    ]);
+    let mut capture = Capture::new(&settings);
+    let (mut core, Some(MediaEffect::Acquire(session))) =
+        Orchestrator::new(DesiredState::Armed, &[])
+    else {
+        panic!("armed startup must acquire");
+    };
+    let input = SyntheticInput {
+        video: SyntheticTrack {
+            first_run: Some(seconds(5.36)),
+            fail_reopens: true,
+            ..SyntheticTrack::default()
+        },
+        ..SyntheticInput::default()
+    };
+    let mut monitor =
+        RecordingMonitor::new(session, capture.start_synthetic(input).unwrap(), &settings);
+    let mut ready = false;
+    let mut trigger = None;
+    let mut retry = None;
+    poll_until(&mut monitor, |_, update| {
+        if let Some(sample) = update.observation {
+            if !ready {
+                core.complete_media(MediaCompletion::Acquisition(
+                    session,
+                    EffectOutcome::Succeeded,
+                ));
+                ready = true;
+            }
+            let detection = sample.detection.unwrap();
+            let start = core.detector_activity(update.session, update.active);
+            if let Some(MediaEffect::StartRecording(recording)) = start {
+                assert_eq!(detection.transition, Some(Transition::Activated));
+                assert!(trigger.replace(sample.at).is_none());
+                assert_eq!(
+                    core.complete_media(MediaCompletion::RecordingCapacityRejected(recording)),
+                    None
+                );
+            } else if trigger.is_some_and(|trigger| sample.at > trigger + seconds(1.0)) {
+                assert!(update.active);
+                assert_eq!(detection.transition, None);
+                retry = core.recording_capacity_available(session);
+                return true;
+            }
+        }
+        false
+    });
+    let trigger = trigger.unwrap();
+    let Some(MediaEffect::StartRecording(recording)) = retry else {
+        panic!("admission must retry without a detector transition");
+    };
+    assert_eq!(fs::read_dir(&archive.0).unwrap().count(), 0);
+    let mut invalid = archive.reserve_part();
+    invalid.staging_name = "../outside".into();
+    assert!(matches!(
+        PartStager::start(recording, &monitor, trigger, invalid),
+        Err(StageError::InvalidReservation)
+    ));
+    let mut stage =
+        PartStager::start(recording, &monitor, trigger, archive.reserve_part()).unwrap();
+    core.complete_media(MediaCompletion::RecordingStart(
+        recording,
+        EffectOutcome::Succeeded,
+    ));
+
+    let mut through = trigger;
+    poll_until(&mut monitor, |monitor, update| {
+        let camera_loss = update.events.iter().find(|notice| {
+            notice.source == Source::Camera && notice.kind == EventKind::RetryExhausted
+        });
+        if let Some(notice) = camera_loss {
+            through = notice.at;
+        } else if let Some(sample) = update.observation {
+            through = sample.at;
+        }
+        assert_eq!(stage.collect(monitor, through).unwrap(), None);
+        camera_loss.is_some()
+    });
+    assert_eq!(
+        core.complete_media(MediaCompletion::SourceLost(session)),
+        Some(MediaEffect::Finalize(recording))
+    );
+    let sealed = stage.seal_interrupted(through).unwrap();
+    assert_eq!(sealed.loss, None);
+    assert_eq!(sealed.selected_ns, 0..through.as_nanos() as i64);
+    assert_eq!(
+        core.complete_media(MediaCompletion::Finalization(
+            recording,
+            EffectOutcome::Succeeded
+        )),
+        Some(MediaEffect::Release(session))
+    );
+    monitor.stop_capture().unwrap();
+    let Some(MediaEffect::ScheduleRetry { retry, .. }) =
+        core.complete_media(MediaCompletion::Release(session, EffectOutcome::Succeeded))
+    else {
+        panic!("release must precede backoff");
+    };
+    let Some(MediaEffect::Acquire(replacement)) =
+        core.complete_media(MediaCompletion::RetryElapsed(retry))
+    else {
+        panic!("backoff must precede replacement acquisition");
+    };
+    assert_ne!(replacement, session);
+    assert_eq!(
+        core.complete_media(MediaCompletion::SourceLost(session)),
+        None
+    );
+
+    let stage_path = archive.0.join(sealed.reservation.staging_name);
+    let journal = fs::read_to_string(stage_path.join("journal")).unwrap();
+    let bytes = fs::read(stage_path.join("media")).unwrap();
+    let fragments = committed_fragments(&journal, &bytes);
+    assert_eq!(
+        fragments
+            .iter()
+            .map(|fragment| fragment.bytes.len())
+            .sum::<usize>(),
+        bytes.len()
+    );
+    let mut video = fragments
+        .iter()
+        .filter(|fragment| fragment.codec == "h264-idr");
+    let pre_roll = video.next().unwrap();
+    assert!(pre_roll.presentation_ns < trigger.as_nanos() as i64);
+    let final_video = video.next_back().unwrap();
+    assert!(final_video.presentation_ns > trigger.as_nanos() as i64);
+    // Loss is explicit in the difference between the selected window and
+    // the final committed video coverage.
+    assert!(final_video.coverage.end < sealed.selected_ns.end);
+    assert_eq!(
+        fs::read_to_string(stage_path.join("seal")).unwrap(),
+        format!("end {}\n", sealed.selected_ns.end)
+    );
+    assert!(!archive.0.join(sealed.reservation.publication_name).exists());
+
+    let keyframe = tool(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-f",
+            "mpegts",
+            "-show_entries",
+            "packet=flags",
+            "-of",
+            "csv=p=0",
+            "pipe:0",
+        ],
+        pre_roll.bytes,
+    );
+    assert!(keyframe.starts_with(b"K"));
+    tool(
+        "ffmpeg",
+        &[
+            "-v", "error", "-xerror", "-f", "mpegts", "-i", "pipe:0", "-f", "null", "-",
+        ],
+        final_video.bytes,
+    );
+    let audio = fragments
+        .iter()
+        .find(|fragment| fragment.codec == "aac-lc" && fragment.duration_ns > 0)
+        .unwrap();
+    let pcm = tool(
+        "ffmpeg",
+        &[
+            "-v", "error", "-xerror", "-f", "aac", "-i", "pipe:0", "-f", "s16le", "pipe:1",
+        ],
+        audio.bytes,
+    );
+    assert_eq!(pcm.len(), 2048);
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn exhausted_staging_reservation_keeps_only_the_committed_prefix() {
+    let archive = Archive::new();
+    let settings = settings(&[("enabled = true", "enabled = false")]);
+    let (mut core, Some(MediaEffect::Acquire(session))) =
+        Orchestrator::new(DesiredState::Armed, &[])
+    else {
+        panic!("armed startup must acquire");
+    };
+    let capture = Capture::new(&settings)
+        .start_synthetic(SyntheticInput::default())
+        .unwrap();
+    let mut monitor = RecordingMonitor::new(session, capture, &settings);
+    let mut through = Duration::ZERO;
+    poll_until(&mut monitor, |monitor, update| {
+        if let Some(sample) = update.observation {
+            through = sample.at;
+        }
+        monitor.units().count() >= 2 && through.as_nanos() as i64 >= update.settled_through_ns
+    });
+    core.complete_media(MediaCompletion::Acquisition(
+        session,
+        EffectOutcome::Succeeded,
+    ));
+    let Some(MediaEffect::StartRecording(recording)) = core.start_recording() else {
+        panic!("expected start");
+    };
+    let mut reservation = archive.reserve_part();
+    reservation.staged_bytes = monitor.units().next().unwrap().info().bytes + 512;
+    let bytes_reserved = reservation.staged_bytes;
+    let mut stage = PartStager::start(recording, &monitor, through, reservation).unwrap();
+    core.complete_media(MediaCompletion::RecordingStart(
+        recording,
+        EffectOutcome::Succeeded,
+    ));
+    let loss = stage.collect(&monitor, through).unwrap().unwrap();
+    assert_eq!(loss.reason, StageLossReason::ReservationFull);
+
+    poll_until(&mut monitor, |monitor, update| {
+        if let Some(sample) = update.observation
+            && sample.at > through
+        {
+            through = sample.at;
+            assert_eq!(stage.collect(monitor, through).unwrap(), Some(loss));
+            return true;
+        }
+        false
+    });
+    assert_eq!(
+        core.stop_recording(),
+        Some(MediaEffect::Finalize(recording))
+    );
+    let part = stage.seal().unwrap();
+    assert_eq!(part.loss, Some(loss));
+    assert_eq!(
+        core.complete_media(MediaCompletion::Finalization(
+            recording,
+            EffectOutcome::Succeeded
+        )),
+        None
+    );
+    let stage_path = archive.0.join(part.reservation.staging_name);
+    let journal = fs::read_to_string(stage_path.join("journal")).unwrap();
+    let bytes = fs::read(stage_path.join("media")).unwrap();
+    let fragments = committed_fragments(&journal, &bytes);
+    assert_eq!(fragments.len(), 1);
+    assert_eq!(fragments[0].bytes.len(), bytes.len());
+    assert_eq!(fragments[0].coverage.end, loss.unit.timing.presentation_ns);
+    let seal = fs::read_to_string(stage_path.join("seal")).unwrap();
+    let lost = span(loss.unit);
+    assert_eq!(
+        seal,
+        format!(
+            "end {}\nloss reservation-full video {} {}\n",
+            part.selected_ns.end, lost.start, lost.end
+        )
+    );
+    assert!((journal.len() + bytes.len() + seal.len()) as u64 <= bytes_reserved);
+    monitor.stop_capture().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn normal_stop_waits_for_the_gop_containing_stabilization() {
+    let archive = Archive::new();
+    let settings = settings(&[
+        ("enabled = true", "enabled = false"),
+        ("quiet_seconds = 10", "quiet_seconds = 1"),
+        ("fps = 5", "fps = 10"),
+    ]);
+    let (mut core, Some(MediaEffect::Acquire(session))) =
+        Orchestrator::new(DesiredState::Armed, &[])
+    else {
+        panic!("armed startup must acquire");
+    };
+    let capture = Capture::new(&settings)
+        .start_synthetic(SyntheticInput {
+            single_video_flash: true,
+            ..SyntheticInput::default()
+        })
+        .unwrap();
+    let mut monitor = RecordingMonitor::new(session, capture, &settings);
+    core.complete_media(MediaCompletion::Acquisition(
+        session,
+        EffectOutcome::Succeeded,
+    ));
+
+    let mut staging = None;
+    let mut endpoint = None;
+    poll_until(&mut monitor, |monitor, update| {
+        if let Some(end) = endpoint {
+            let (_, stage): &mut (_, PartStager) = staging.as_mut().unwrap();
+            assert_eq!(stage.collect(monitor, end).unwrap(), None);
+            return stage.ready_to_seal();
+        }
+        let Some(sample) = update.observation else {
+            return false;
+        };
+        let effect = core.detector_activity(session, update.active);
+        if let Some(MediaEffect::StartRecording(recording)) = effect {
+            let stage =
+                PartStager::start(recording, monitor, sample.at, archive.reserve_part()).unwrap();
+            assert!(staging.replace((recording, stage)).is_none());
+            core.complete_media(MediaCompletion::RecordingStart(
+                recording,
+                EffectOutcome::Succeeded,
+            ));
+        }
+        if let Some((recording, stage)) = &mut staging {
+            assert_eq!(stage.collect(monitor, sample.at).unwrap(), None);
+            if sample.detection.unwrap().transition == Some(Transition::Stabilized) {
+                assert_eq!(effect, Some(MediaEffect::Finalize(*recording)));
+                assert!(
+                    !stage.ready_to_seal(),
+                    "the closing GOP must still be pending"
+                );
+                endpoint = Some(sample.at);
+            }
+        }
+        false
+    });
+
+    let (recording, stage) = staging.unwrap();
+    let part = stage.seal().unwrap();
+    assert_eq!(part.selected_ns.end, endpoint.unwrap().as_nanos() as i64);
+    assert_eq!(
+        core.complete_media(MediaCompletion::Finalization(
+            recording,
+            EffectOutcome::Succeeded
+        )),
+        None
+    );
+    let path = archive.0.join(part.reservation.staging_name);
+    let journal = fs::read_to_string(path.join("journal")).unwrap();
+    let media = fs::read(path.join("media")).unwrap();
+    let fragments = committed_fragments(&journal, &media);
+    let final_gop = fragments.last().unwrap();
+    assert!(final_gop.coverage.start < part.selected_ns.end);
+    assert!(final_gop.coverage.end >= part.selected_ns.end);
+    tool(
+        "ffmpeg",
+        &[
+            "-v", "error", "-xerror", "-f", "mpegts", "-i", "pipe:0", "-f", "null", "-",
+        ],
+        final_gop.bytes,
+    );
+    monitor.stop_capture().unwrap();
 }

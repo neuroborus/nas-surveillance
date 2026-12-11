@@ -66,6 +66,7 @@ pub struct Status {
     pub actual: ActualState,
     pub adapter: AdapterAvailability,
     pub last_media_failure: Option<MediaFailure>,
+    pub recording_write_failure: Option<RecordingWriteError>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +138,8 @@ pub enum MediaEffect {
 pub enum EffectOutcome {
     Succeeded,
     Failed,
+    /// Acquisition or recording start honoured cancellation and cleaned up.
+    Cancelled,
 }
 
 /// A report from the adapter that owns the corresponding operation or session.
@@ -156,8 +159,19 @@ pub enum MediaCompletion {
     SourceLost(SessionId),
     RetryElapsed(RetryId),
     RecordingStart(RecordingId, EffectOutcome),
+    /// The recorder could not reserve space or a pending part slot.
+    RecordingCapacityRejected(RecordingId),
+    RecordingWriteConfirmed(RecordingId),
+    RecordingWriteFailed(RecordingId, RecordingWriteError),
     Finalization(RecordingId, EffectOutcome),
     Release(SessionId, EffectOutcome),
+}
+
+/// A failure writing media for an active recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingWriteError {
+    StorageFull,
+    WriteFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,7 +261,12 @@ pub struct Orchestrator<'a> {
     adapter: AdapterAvailability,
     media: MediaState,
     last_media_failure: Option<MediaFailure>,
+    recording_write_failure: Option<(RecordingId, RecordingWriteError)>,
     pending_intent: Option<IntentWrite>,
+    detector_active: bool,
+    deferred_admission: bool,
+    stop_after_start: bool,
+    restart_after_finalize: bool,
     shutting_down: bool,
     lost_session: Option<SessionId>,
     retries: usize,
@@ -267,7 +286,12 @@ impl<'a> Orchestrator<'a> {
             adapter: AdapterAvailability::Unavailable,
             media: MediaState::Idle,
             last_media_failure: None,
+            recording_write_failure: None,
             pending_intent: None,
+            detector_active: false,
+            deferred_admission: false,
+            stop_after_start: false,
+            restart_after_finalize: false,
             shutting_down: false,
             lost_session: None,
             retries: 0,
@@ -281,6 +305,20 @@ impl<'a> Orchestrator<'a> {
         self.adapter = availability;
     }
 
+    pub(crate) fn status(&self) -> Status {
+        Status {
+            desired: self.desired,
+            actual: self.media.actual(),
+            adapter: self.adapter,
+            last_media_failure: self.last_media_failure,
+            recording_write_failure: self.recording_write_failure.map(|(_, error)| error),
+        }
+    }
+
+    pub(crate) fn recording_write_failure(&self) -> Option<(RecordingId, RecordingWriteError)> {
+        self.recording_write_failure
+    }
+
     pub fn request(&mut self, origin: ControlOrigin, command: Command) -> ControlResult {
         if let Err(denial) = self.authorize(origin) {
             return ControlResult::Denied(denial);
@@ -288,14 +326,7 @@ impl<'a> Orchestrator<'a> {
         let desired = match command {
             Command::Arm => DesiredState::Armed,
             Command::Disarm => DesiredState::Disarmed,
-            Command::Status => {
-                return ControlResult::Status(Status {
-                    desired: self.desired,
-                    actual: self.media.actual(),
-                    adapter: self.adapter,
-                    last_media_failure: self.last_media_failure,
-                });
-            }
+            Command::Status => return ControlResult::Status(self.status()),
         };
         if self.shutting_down || self.pending_intent.is_some() {
             return ControlResult::Busy;
@@ -321,7 +352,7 @@ impl<'a> Orchestrator<'a> {
             return None;
         }
         self.pending_intent = None;
-        if outcome == EffectOutcome::Failed {
+        if outcome != EffectOutcome::Succeeded {
             return Some(IntentCompletion::WriteFailed);
         }
         self.desired = write.desired;
@@ -368,6 +399,9 @@ impl<'a> Orchestrator<'a> {
             session,
             operation: self.next_operation(),
         };
+        self.deferred_admission = false;
+        self.stop_after_start = false;
+        self.restart_after_finalize = false;
         self.media = MediaState::Starting {
             recording,
             cancelled: false,
@@ -375,12 +409,61 @@ impl<'a> Orchestrator<'a> {
         Some(MediaEffect::StartRecording(recording))
     }
 
-    /// Finish an active recording. The media session can remain armed.
+    /// Finish a recording, including a start that succeeds after this request.
     pub fn stop_recording(&mut self) -> Option<MediaEffect> {
-        let MediaState::Recording(recording) = self.media else {
+        match self.media {
+            MediaState::Recording(recording) => Some(self.finalize(recording, false)),
+            MediaState::Starting {
+                cancelled: false, ..
+            } => {
+                self.stop_after_start = true;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Apply detector activity for the current monitoring session.
+    pub fn detector_activity(&mut self, session: SessionId, active: bool) -> Option<MediaEffect> {
+        if !self.wants_media()
+            || self.media.active_session() != Some(session)
+            || matches!(self.media, MediaState::Acquiring { .. })
+        {
             return None;
-        };
-        Some(self.finalize(recording, false))
+        }
+        let activated = active && !self.detector_active;
+        let stabilized = !active && self.detector_active;
+        self.detector_active = active;
+        self.deferred_admission &= active;
+        self.restart_after_finalize &= active;
+        match self.media {
+            MediaState::Starting { .. } | MediaState::Recording(_) if stabilized => {
+                self.stop_recording()
+            }
+            MediaState::Starting { .. } if activated && self.stop_after_start => {
+                self.restart_after_finalize = true;
+                None
+            }
+            MediaState::Finalizing { .. } if activated => {
+                self.restart_after_finalize = true;
+                None
+            }
+            MediaState::Ready(_) if activated => self.start_recording(),
+            _ => None,
+        }
+    }
+
+    /// Reevaluate rejected admission in the same armed, ready and active session.
+    pub fn recording_capacity_available(&mut self, session: SessionId) -> Option<MediaEffect> {
+        if self.wants_media()
+            && matches!(self.media, MediaState::Ready(current) if current == session)
+            && self.detector_active
+            && self.deferred_admission
+        {
+            self.start_recording()
+        } else {
+            None
+        }
     }
 
     /// Apply a report only to its matching session or in-flight operation.
@@ -399,6 +482,22 @@ impl<'a> Orchestrator<'a> {
                 self.resume_if_armed()
             }
             (
+                MediaState::Starting {
+                    recording,
+                    cancelled,
+                },
+                MediaCompletion::RecordingCapacityRejected(completed),
+            ) if completed == recording => {
+                if cancelled {
+                    return Some(self.release(recording.session()));
+                }
+                self.media = MediaState::Ready(recording.session());
+                self.deferred_admission = self.detector_active;
+                self.stop_after_start = false;
+                self.restart_after_finalize = false;
+                None
+            }
+            (
                 MediaState::Acquiring { session, cancelled },
                 MediaCompletion::Acquisition(completed, outcome),
             ) if completed == session => match outcome {
@@ -409,7 +508,8 @@ impl<'a> Orchestrator<'a> {
                     self.retries = 0;
                     None
                 }
-                EffectOutcome::Failed => {
+                EffectOutcome::Cancelled if cancelled => self.after_stop(session),
+                EffectOutcome::Failed | EffectOutcome::Cancelled => {
                     if self.lost_session != Some(session) {
                         self.last_media_failure = Some(MediaFailure::Acquisition);
                     }
@@ -428,32 +528,72 @@ impl<'a> Orchestrator<'a> {
                 MediaCompletion::RecordingStart(completed, outcome),
             ) if completed == recording => match outcome {
                 EffectOutcome::Succeeded if cancelled => Some(self.finalize(recording, true)),
+                EffectOutcome::Succeeded if self.stop_after_start => {
+                    self.stop_after_start = false;
+                    Some(self.finalize(recording, false))
+                }
                 EffectOutcome::Succeeded => {
                     self.media = MediaState::Recording(recording);
                     None
                 }
-                EffectOutcome::Failed => {
+                EffectOutcome::Cancelled if cancelled => Some(self.release(recording.session())),
+                EffectOutcome::Failed | EffectOutcome::Cancelled => {
                     self.last_media_failure = Some(MediaFailure::RecordingStart);
                     if cancelled {
                         Some(self.release(recording.session()))
                     } else {
                         self.media = MediaState::Ready(recording.session());
-                        None
+                        self.stop_after_start = false;
+                        if self.restart_after_finalize {
+                            self.start_recording()
+                        } else {
+                            None
+                        }
                     }
                 }
             },
             (
+                MediaState::Recording(recording) | MediaState::Finalizing { recording, .. },
+                MediaCompletion::RecordingWriteConfirmed(id),
+            ) if recording == id => {
+                if self
+                    .recording_write_failure
+                    .is_some_and(|(failed, _)| failed != id)
+                {
+                    self.recording_write_failure = None;
+                }
+                None
+            }
+            (
+                MediaState::Recording(recording),
+                MediaCompletion::RecordingWriteFailed(id, error),
+            ) if recording == id => {
+                self.recording_write_failure = Some((id, error));
+                Some(self.finalize(recording, false))
+            }
+            (
+                MediaState::Finalizing { recording, .. },
+                MediaCompletion::RecordingWriteFailed(id, error),
+            ) if recording == id => {
+                self.recording_write_failure = Some((id, error));
+                None
+            }
+            (
                 MediaState::Finalizing { recording, release },
                 MediaCompletion::Finalization(completed, outcome),
             ) if completed == recording => {
-                if outcome == EffectOutcome::Failed {
+                if outcome != EffectOutcome::Succeeded {
                     self.last_media_failure = Some(MediaFailure::Finalization);
                 }
                 if release {
                     Some(self.release(recording.session()))
                 } else {
                     self.media = MediaState::Ready(recording.session());
-                    None
+                    if self.restart_after_finalize {
+                        self.start_recording()
+                    } else {
+                        None
+                    }
                 }
             }
             (MediaState::Releasing(session), MediaCompletion::Release(completed, outcome))
@@ -461,7 +601,7 @@ impl<'a> Orchestrator<'a> {
             {
                 match outcome {
                     EffectOutcome::Succeeded => self.after_stop(session),
-                    EffectOutcome::Failed => {
+                    EffectOutcome::Failed | EffectOutcome::Cancelled => {
                         self.last_media_failure = Some(MediaFailure::Release);
                         None
                     }
@@ -471,7 +611,7 @@ impl<'a> Orchestrator<'a> {
         }
     }
 
-    fn authorize(&self, origin: ControlOrigin) -> Result<(), Denial> {
+    pub(crate) fn authorize(&self, origin: ControlOrigin) -> Result<(), Denial> {
         let actor = origin.actor.ok_or(Denial::MissingActor)?;
         if actor.0 == 0 {
             return Err(Denial::InvalidActor);
@@ -554,6 +694,10 @@ impl<'a> Orchestrator<'a> {
     }
 
     fn stop_session(&mut self) -> Option<MediaEffect> {
+        self.detector_active = false;
+        self.deferred_admission = false;
+        self.stop_after_start = false;
+        self.restart_after_finalize = false;
         match self.media {
             MediaState::Idle | MediaState::AcquisitionFailed => {
                 self.media = MediaState::Idle;

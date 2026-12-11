@@ -121,6 +121,20 @@ queries reflected lease revocation immediately on stop, before polling
 for loss reports. The media cases are included in `check-media`.
 [Recording monitor](ARCHITECTURE.md#recording-monitor)
 
+Focused staging cases drove the start and stop effects with generated
+capture. The caller rejected the first reservation, then admitted another
+start during uninterrupted detector activity. After camera exhaustion and
+confirmed release, FFmpeg and FFprobe 6.1.1 decoded and probed files from the
+staged pre-roll and live video, and decoded an AAC unit to 1,024 samples.
+The selected window retained the missing video tail. A limited reservation
+kept its first committed GOP, reported the dropped interval, and continued
+receiving detector samples. These cases use the existing recorder media
+recipe. [Incident staging](ARCHITECTURE.md#incident-staging)
+
+A normal stop used a single synthetic flash followed by a static scene.
+The fixture observed pending coverage at stabilization, held the endpoint
+fixed and decoded the closing GOP after it arrived.
+
 ## Behavioral coverage
 
 Use [test-authoring](../.agents/skills/test-authoring/SKILL.md),
@@ -143,6 +157,44 @@ waits for confirmed release, the retry schedule stops after three attempts,
 and disarm and shutdown invalidate pending timers. Replacement sessions ignore
 stale reports. Rearm waits for release during source-loss teardown, and
 shutdown waits for recording finalization and confirmed release.
+
+Offline service tests use a fake transport, synthetic grayscale frames from
+a fake source, fake recorder and publication ports,
+and real SQLite in workspace fixtures. The cases exercise exact-pair
+denials and requester-bound replies, a running camera waiting for a valid
+current-generation detector seed, the calibration deadline across a reopen
+and before the coordinator observes readiness, degraded microphone health,
+and camera loss during monitoring and recording. They also exercise
+recording input, sealing, disarm/rearm, retrying failed
+source release and retrying an unchanged publication handoff after disarm.
+
+The tests filled ingress, reply and recorder input capacity and observed
+busy admission, coalesced pressure notices, and progress on cancellation
+and terminal reports. A stalled arm write left status and shutdown
+responsive. Its successful commit during shutdown restored armed intent on
+restart with zero acquisitions in the shutting-down instance. A queued open
+received after the shutdown signal skipped source startup. A rejected
+SQLite transaction left the desired state disarmed and allowed a later
+authorized arm to succeed. Additional cases exercised status and shutdown
+signaling during a stalled scratch read, lossless startup audio handoff,
+failure-recovery-failure notice order and immediate sealing after an active
+recorder write failure. Write health stayed failed through camera reacquisition,
+recorder restart, a repeated write failure and buffered input. The repeated
+failure produced a fresh notice after the first was drained. Recovery arrived
+after a confirmed write. A second recording started and sealed during a stalled
+publication handoff, stayed in the fake backlog, and reached publication after
+disarm. A focused capture unit test exercised revocation and
+scratch accounting during an in-flight read. Playable recording, production
+composition and live delivery require later validation.
+
+The coordinator regressions also cover a capacity rejection without a start
+failure, retry at the original detector timestamp when capacity returns, and
+sealing a late successful start after stabilization. They verify that
+admission waits for a valid current-generation sample after reopen, short
+reopens restart motion confirmation, and terminal camera loss takes
+precedence over a recording restart after sealing or a failed start. Core lifecycle
+regressions cover deferred-admission cleanup on stabilization and camera loss,
+release failure, backoff and stale session reports.
 
 The SQLite integration tests use isolated workspace directories. They cover
 schema initialization, refusal of unrelated or future databases, rejection
@@ -207,6 +259,11 @@ reset quiet timing evidence. Media-time cases covered per-track alignment
 deadlines and missing ranges at AAC priming and padding boundaries. The
 late-GOP regression queried the settled gap before and after arrival and
 verified that only the portion beyond the boundary adds coverage.
+An interrupted-write regression revoked a fragment during copying and
+observed an unmatched intent and partial bytes after the last complete
+commit. An injected journal sync failure left the full commit line
+readable and the part unsealed. MP4 recovery and playback after a process
+interruption require the publication step.
 
 | Area | Evidence to collect as features land |
 | --- | --- |
@@ -243,8 +300,7 @@ reproduction procedure, and sanitized evidence. Keep workstation tests distinct
 from live target receipts and distinguish measured results from spec targets.
 The [measurements plan](MEASUREMENTS.md) covers the target resource scenarios.
 
-The synthetic results above are from the accepted source components. The
-original Bookworm NAS probe produced valid AAC but no camera frames cleared
+The original Bookworm NAS probe produced valid AAC but no camera frames cleared
 timestamp validation. The timing correction passed capture on Bookworm and
 Ubuntu 24.04. Its initial Ubuntu 26.04 run failed V4L2 startup because FFmpeg 8
 rejected the legacy decoder flag. A wrapper-assisted hardware probe succeeded
@@ -259,8 +315,9 @@ operator verified `BotClient::send_video`. Hosted Telegram accepted a
 544,839-byte synthetic MP4 with five seconds of H.264 video and mono AAC.
 The probe established standalone outbound transport acceptance.
 
-Runtime composition, command handling, storage lease and spool wiring,
-durable delivery, and the hardware retest remain pending. Full-service
+Production recorder and archive publication, Telegram command handling,
+storage lease and spool wiring, durable delivery, and the hardware retest
+remain pending. Full-service
 acceptance still includes target calibration, capture and A/V behavior,
 playable recording and delivery, deployment, and resource use. The supervising
 operator owns target validation and readiness reporting through the existing

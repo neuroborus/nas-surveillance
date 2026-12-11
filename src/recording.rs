@@ -1,6 +1,6 @@
 //! Session-scoped detection and compressed media history for event recording.
 
-use std::{collections::VecDeque, ops::Range, time::Duration};
+use std::{collections::VecDeque, ops::Range, sync::Arc, time::Duration};
 
 use crate::{
     camera::{
@@ -10,6 +10,11 @@ use crate::{
     config::Settings,
     detection::{Detection, Detector, DetectorConfig, FrameError},
     orchestrator::SessionId,
+};
+
+mod staging;
+pub use staging::{
+    PartReservation, PartStager, SealedPart, StageError, StageLoss, StageLossReason,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,18 +147,20 @@ impl RecordingMonitor {
     /// select pre-roll and closed IDRs. AAC units keep their original priming
     /// and padding metadata, including units with no playable samples.
     pub fn units(&self) -> impl Iterator<Item = &MediaLease> {
-        let mut video = self.history.tracks[0]
-            .iter()
-            .map(|unit| &unit.lease)
-            .peekable();
-        let mut audio = self.history.tracks[1]
-            .iter()
-            .map(|unit| &unit.lease)
-            .peekable();
+        self.retained().map(|unit| unit.lease.as_ref())
+    }
+
+    fn retained(&self) -> impl Iterator<Item = &RetainedUnit> {
+        let [video, audio] = &self.history.tracks;
+        let mut video = video.iter().peekable();
+        let mut audio = audio.iter().peekable();
         std::iter::from_fn(move || {
             if self.capture.leases_revoked() {
                 None
-            } else if video_first(video.peek().copied(), audio.peek().copied()) {
+            } else if video_first(
+                video.peek().map(|unit| unit.lease.as_ref()),
+                audio.peek().map(|unit| unit.lease.as_ref()),
+            ) {
                 video.next()
             } else {
                 audio.next()
@@ -245,7 +252,7 @@ impl VisualMonitor {
 }
 
 struct RetainedUnit {
-    lease: MediaLease,
+    lease: Arc<MediaLease>,
     coverage: Option<Range<i64>>,
 }
 
@@ -328,14 +335,20 @@ impl History {
         let track = &mut self.tracks[index];
         // Priming on reopen may precede the previous generation's tail.
         let index = track.partition_point(|old| old.lease.info().timing.presentation_ns <= pts);
-        track.insert(index, RetainedUnit { lease, coverage });
+        track.insert(
+            index,
+            RetainedUnit {
+                lease: Arc::new(lease),
+                coverage,
+            },
+        );
         while self.bytes > self.limit {
             // Keep at least one usable video fragment under audio pressure.
             let video = self.tracks[1].is_empty()
                 || (self.tracks[0].len() > 1
                     && video_first(
-                        self.tracks[0].front().map(|unit| &unit.lease),
-                        self.tracks[1].front().map(|unit| &unit.lease),
+                        self.tracks[0].front().map(|unit| unit.lease.as_ref()),
+                        self.tracks[1].front().map(|unit| unit.lease.as_ref()),
                     ));
             self.remove(usize::from(!video), LossReason::HistoryBytes, losses);
         }

@@ -15,10 +15,11 @@ point thin and put lifecycle decisions in the library.
 | --- | --- |
 | `Cargo.toml`, `Cargo.lock` | Application package, declared features and locked dependencies |
 | `src/lib.rs`, `src/orchestrator.rs` | Library entry point, typed control policy and lifecycle decisions |
+| `src/service.rs`, `src/service/` | Service coordinator, transport-neutral control and bounded effect dispatch |
 | `src/main.rs` | Future executable for service composition, startup and shutdown |
 | `src/config.rs`, `src/diagnostics.rs` | Validated configuration, safe secrets boundary and health reporting |
 | `src/camera.rs`, `src/encoding.rs` | Device acquisition and codec/muxer boundaries |
-| `src/detection.rs`, `src/buffer.rs`, `src/recording.rs` | Deterministic visual rules, bounded history and local recording lifecycle |
+| `src/detection.rs`, `src/buffer.rs`, `src/recording.rs`, `src/recording/` | Deterministic visual rules, bounded history, local recording and incident staging |
 | `src/storage.rs` | App-owned paths, durable state, metadata, retention and storage safeguards |
 | `src/telegram.rs`, `src/delivery.rs` | Telegram adapter and independent durable outbound jobs. Keep typed interface contracts at their core owner. |
 | `tests/`, `tests/fixtures/` | Cross-module tests and synthetic or generated fixtures |

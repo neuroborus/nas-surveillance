@@ -2,13 +2,12 @@
 
 ## Status
 
-The Rust library implements offline control and lifecycle transitions,
-supervises Linux media capture, and monitors reduced grayscale frames for
-significant changes while retaining bounded compressed A/V history. SQLite
-persists desired intent, event metadata and media publication. The hosted
-Telegram transport and video preparation are available for integration.
-Service composition, command handling, recorder and delivery wiring,
-deployment and target acceptance remain pending.
+The Rust library coordinates typed control, SQLite intent, supervised capture
+and grayscale detection. It provides bounded A/V history, incident staging,
+the hosted Telegram transport and video preparation. Offline service tests
+exercise the coordinator with fake sources and ports and real SQLite.
+Production recorder, archive publication, Telegram command and delivery
+wiring, deployment and target acceptance remain pending.
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
@@ -29,8 +28,8 @@ deployment and target acceptance remain pending.
 Copy [config.example.toml](../config.example.toml) to the ignored
 `config.local.toml`. Complete the actor/route pairs and delivery routes with
 verified private-chat identifiers. The shipped example fails startup until
-both lists are populated. Control compares exact pairs. A delivery route
-grants eligibility for automatic delivery only. The runtime adapter
+both lists are populated. Control compares exact pairs. Delivery routes are
+eligible for automatic delivery and service notifications. The runtime adapter
 must verify identities and chat privacy before forwarding requests or sending
 media. See the [reviewed requirements](product/REQUIREMENTS.md#configuration-interpretations).
 
@@ -93,10 +92,80 @@ Disarm and shutdown cancel pending timers. Each timer belongs to the failed
 session and has one effective expiry. Stale timer, source and recording
 reports cannot affect a replacement session.
 
-Runtime dispatch of lifecycle effects and timers, manual capture, media lookup
-and event delivery remain pending. Recording operation identifiers are local
-to an orchestrator instance. The recorder will use storage-assigned identities
-for durable events.
+### Service coordinator
+
+`Service` owns the orchestrator and runs one coordinator thread with separate
+SQLite, capture start/stop, recorder and publication workers. Startup restores
+committed intent and confirms all workers have started before returning a
+control handle. Partial thread startup closes the worker mailboxes and joins
+the workers that started before returning a typed error. A trusted transport
+submits typed arm, disarm and status requests with verified identities. The
+coordinator applies the core's exact-pair policy and rechecks the requester
+when the matching SQLite transaction completes. The reply ticket belongs to that
+requester. The adapter can poll it while continuing to process commands.
+
+Ingress holds 16 commands and there are 32 reply reservations across adapter
+handles. Either limit returns busy before a command enters the queue. An
+intent write reserves its private reply and uses a dedicated storage request
+and completion slot. Other intent changes return busy while it settles.
+Shutdown has its own signal. Retry dispatch and source admission both check
+it, including for queued opens. Starts have operation-scoped cancellation,
+and worker terminal reports have dedicated mailboxes. Status reads the
+coordinator's lifecycle, camera and microphone health, recording phase,
+transport readiness and uptime. It also reports cached SQLite last-event
+metadata and archive free bytes and pending delivery counts supplied by the
+publication port. Unknown publication values remain optional.
+
+Surveillance remains initializing until video reports running and the
+detector accepts a grayscale sample from the current camera generation.
+Calibration measures from the first video-ready transition recorded by capture
+to acceptance of the seed sample. The configured camera startup timeout also
+bounds that interval, including time before the coordinator sees readiness and
+any track reopen before seeding. Calibration timeout releases the session
+before the orchestrator retries. After calibration the capture
+supervisor handles track reopens, and terminal camera loss reaches the
+orchestrator. Microphone exhaustion leaves video operational.
+
+The recorder handoff holds one full capture backlog of video fragments and
+AAC units. The coordinator holds one pending unit when the handoff fills,
+signals pressure and pauses dequeueing. Capture applies its existing queue
+and scratch limits while the handoff is stalled. Intake also pauses during
+sealing and teardown. Detector activation supplies the trigger time on the
+capture session's monotonic timeline. An active recorder write failure
+reports its recording identifier, stops input to that recording and starts
+sealing without waiting for stabilization. Each recording's first write
+failure contributes to the pending notice for each destination. Write health
+is separate from source health. Only a confirmed media write to a
+subsequent recording clears a write failure. The camera can continue
+monitoring. Recorder release discards session buffers before source release
+is confirmed.
+
+Recording admission uses the recorder's bounded local capacity. Capacity
+rejection defers admission through the orchestrator. When the recorder reports
+available capacity, only the same armed and active session can retry, using
+the original trigger time. Video must be running with an accepted detector
+sample from the current generation. Stabilization and teardown clear the
+deferred admission. If stabilization happens during an in-flight start, a
+late success is sealed before another recording starts. The coordinator
+processes camera updates before applying a failed start or seal completion,
+so terminal loss takes precedence over a queued restart.
+
+The future production recorder adapter will enforce `pending_parts` as the
+limit on work awaiting local finalization. Finished output remains at its
+durable owner while publication is stalled. The publication worker polls that
+backlog one part at a time, including on restart and after
+disarm. Its port retries an unsuccessful handoff and retires a part only
+after taking durable responsibility for it by identity. The offline fixtures
+exercise this contract through a shared fake backlog. The durable recorder
+and publication adapters remain integration work. Actual transfers run
+downstream of this boundary.
+
+Startup, shutdown, failure, recovery and pressure notices coalesce by kind
+and configured destination until the transport takes them. The latest
+occurrence determines the pending notice's position.
+
+Manual capture, event lookup, media delivery and production adapters remain
+pending. Recording operation identifiers are local to the orchestrator.
 
 ## Durable state and event metadata
 
@@ -119,8 +188,9 @@ wait, with contention reported for the caller to handle.
 
 The adapter restores committed intent into the existing orchestrator before
 acquisition. A rejected write leaves the previous intent in effect and clears
-the pending operation so an authorized request can retry. The service will
-own the synchronous connection at its storage effect boundary.
+the pending operation so an authorized request can retry. The service's
+storage worker owns the synchronous connection and reports the transaction
+result with the original intent write identifier.
 
 One transaction assigns a durable incident ID and its initial part ID.
 Later parts join the same incident. IDs are monotonic within the database and
@@ -210,10 +280,11 @@ longer than the configured maximum, the arriving frame starts fresh timing
 evidence. Activity carries across the gap, and the detector gives the gap no
 credit toward confirmation, stabilization or background adaptation.
 
-Capture supplies resized grayscale frames to the recorder monitor. The first
-accepted sample calibrates the background, and a camera generation change
-resets timing evidence in the same way as a long sample gap. Target
-calibration remains pending.
+Capture supplies resized grayscale frames. The first accepted sample
+calibrates the background. The recording monitor and coordinator reset timing
+evidence on a camera generation change as they do after a long sample gap.
+The coordinator requires a current-generation seed before arming and routes
+detector activity through the session lifecycle. Target calibration remains pending.
 [Detection requirements](product/TECHNICAL_SPECIFICATION.md#42-significant-visual-change-detection)
 
 ## Capture handoff
@@ -279,9 +350,11 @@ Capture charges page-rounded use while units are open, queued or leased.
 The video queue uses the configured segment count. The audio queue uses that many segments'
 worth of AAC access units, rounded up per segment. Capture drops new units
 at the size, queue or scratch limit and continues draining its pipes.
-Leases mediate bounded reads and expose no file descriptors. Stop revokes
-leases, reaps source workers and releases scratch before the capture owner
-allows another session. Exhausted startup applies the same cleanup after
+Leases mediate bounded reads and expose no file descriptors. Scratch reads run
+outside the capture state lock and keep their charge until they exit. A read
+that finishes after revocation returns a revoked error. Stop revokes leases,
+reaps source workers and releases scratch before the capture owner allows
+another session. Exhausted startup applies the same cleanup after
 both source workers release their resources. The synthetic entry point uses
 anonymous kernel tmpfs files under the same budgets.
 [Workstation gate](TESTING.md#synthetic-media-gate)
@@ -292,7 +365,8 @@ anonymous kernel tmpfs files under the same budgets.
 sample and reports activation or stabilization at that sample's media
 timestamp alongside session-scoped capture notices. Stabilization is the
 sole quiet window. Camera loss and retry exhaustion come from capture.
-The caller will route these signals to the lifecycle effects.
+The staging fixtures route these signals through the same lifecycle
+transitions used by the coordinator.
 
 The monitor orders closed-IDR TS and AAC ADTS leases by presentation time on
 the capture clock, retaining decode time and codec metadata. Each track
@@ -319,6 +393,45 @@ revocation report the affected unit metadata. A revoked lease disappears
 from coverage and byte queries immediately. Idle monitoring writes no
 archive files. The caller must consume selected leases before eviction or
 capture release.
+
+## Incident staging
+
+The caller assigns durable incident and part IDs and hands the recorder one
+exclusive pending-part reservation. It supplies an existing operator-owned
+event directory on the archive volume, single-component staging and
+publication names, and separate staging and publication byte allowances.
+The writer creates a private staging directory exclusively and refuses
+existing destinations, traversal names and symlinked event directories.
+The caller owns volume placement, concurrent reservations and filesystem
+overhead.
+
+The caller starts staging with the original detector trigger, including
+after a deferred admission, and collects through a nondecreasing selected
+media timestamp. The monitor offers retained closed units in presentation
+order through the settled portion of that window. The writer copies each
+lease in chunks of at most 64 KiB. One worker per reservation holds a
+bounded number of waiting leases in the existing capture scratch budget.
+The separate fragment count and staging byte limits include the active part
+and bound duplicate tracking and journal growth. A full handoff or
+reservation stops new submissions for that part and leaves capture polling
+free to continue.
+
+The staging directory contains a versioned journal and an append-only media
+file. Each intent records its byte range, source generation, decode and
+presentation timing, codec parameters and credited coverage. The writer
+syncs the intent before copying bytes and syncs the complete bytes before
+committing the journal record. Initial directory entries are synced before
+writing fragments. Unmatched intents and partial records grant no coverage.
+For normal finalization the caller keeps the stabilization endpoint fixed
+and polls and collects until the endpoint settles or staging stops accepting
+units. Interruption can seal the available prefix without waiting for more
+capture. Sealing drains accepted work, releases the writer's leases and
+durably records the endpoint and any staging failure. If a journal commit
+write or sync has an uncertain outcome, the part stays unsealed for recovery.
+Per-track committed coverage against the selected window exposes missing media,
+including footage evicted or revoked in capture. Whole fragments can
+straddle selection boundaries. MP4 muxing, interrupted-part replay,
+publication and archive reclamation are subsequent steps.
 
 ## Hosted Telegram transport
 

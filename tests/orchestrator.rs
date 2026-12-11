@@ -84,13 +84,13 @@ impl FakeMedia {
         let effect = self.pending.take().expect("pending media operation");
         match effect {
             MediaEffect::Acquire(session) => {
-                if outcome == EffectOutcome::Failed {
+                if outcome != EffectOutcome::Succeeded {
                     self.session = None;
                 }
                 MediaCompletion::Acquisition(session, outcome)
             }
             MediaEffect::StartRecording(recording) => {
-                if outcome == EffectOutcome::Failed {
+                if outcome != EffectOutcome::Succeeded {
                     self.recorder = None;
                 }
                 MediaCompletion::RecordingStart(recording, outcome)
@@ -747,5 +747,220 @@ fn disarm_finalizes_once_and_releases_even_on_finalization_failure() {
         );
         assert_eq!(f.media.session, None);
         assert_eq!(f.media.recorder, None);
+    }
+}
+
+#[test]
+fn deferred_admission_requires_the_same_ready_and_active_session() {
+    for stabilize in [false, true] {
+        let (mut core, Some(MediaEffect::Acquire(session))) =
+            Orchestrator::new(DesiredState::Armed, ALLOWED)
+        else {
+            panic!("expected acquisition");
+        };
+        core.complete_media(MediaCompletion::Acquisition(
+            session,
+            EffectOutcome::Succeeded,
+        ));
+        let Some(MediaEffect::StartRecording(rejected)) = core.detector_activity(session, true)
+        else {
+            panic!("expected recording start");
+        };
+        assert_eq!(
+            core.complete_media(MediaCompletion::RecordingCapacityRejected(rejected)),
+            None
+        );
+        assert_eq!(core.detector_activity(session, !stabilize), None);
+        let retry = core.recording_capacity_available(session);
+        if stabilize {
+            assert_eq!(retry, None);
+            assert!(matches!(
+                core.detector_activity(session, true),
+                Some(MediaEffect::StartRecording(_))
+            ));
+        } else {
+            let Some(MediaEffect::StartRecording(recording)) = retry else {
+                panic!("uninterrupted activity must retry");
+            };
+            assert_ne!(recording, rejected);
+            core.complete_media(MediaCompletion::RecordingStart(
+                recording,
+                EffectOutcome::Succeeded,
+            ));
+            assert_eq!(
+                core.stop_recording(),
+                Some(MediaEffect::Finalize(recording))
+            );
+            assert_eq!(
+                core.complete_media(MediaCompletion::Finalization(
+                    recording,
+                    EffectOutcome::Succeeded
+                )),
+                None
+            );
+            assert_eq!(core.recording_capacity_available(session), None);
+        }
+    }
+}
+
+#[test]
+fn camera_loss_reuses_teardown_and_fences_old_session_reports() {
+    enum LossAt {
+        Idle,
+        Active,
+        Starting(EffectOutcome),
+    }
+    for case in [
+        LossAt::Idle,
+        LossAt::Active,
+        LossAt::Starting(EffectOutcome::Succeeded),
+        LossAt::Starting(EffectOutcome::Failed),
+        LossAt::Starting(EffectOutcome::Cancelled),
+    ] {
+        let mut f = Fixture::restore(DesiredState::Armed);
+        let session = f.media.session.unwrap();
+        f.finish_media(EffectOutcome::Succeeded);
+
+        match case {
+            LossAt::Idle => {
+                let effect = f.report_media(MediaCompletion::SourceLost(session));
+                assert_eq!(effect, Some(MediaEffect::Release(session)));
+            }
+            LossAt::Active => {
+                let recording = f.start_recording();
+                f.finish_media(EffectOutcome::Succeeded);
+                let effect = f.report_media(MediaCompletion::SourceLost(session));
+                assert_eq!(effect, Some(MediaEffect::Finalize(recording)));
+            }
+            LossAt::Starting(outcome) => {
+                let recording = f.start_recording();
+                let effect = f.report_media(MediaCompletion::SourceLost(session));
+                assert_eq!(effect, Some(MediaEffect::CancelRecordingStart(recording)));
+                assert_eq!(
+                    f.finish_media(outcome),
+                    match outcome {
+                        EffectOutcome::Succeeded => Some(MediaEffect::Finalize(recording)),
+                        EffectOutcome::Failed | EffectOutcome::Cancelled => {
+                            Some(MediaEffect::Release(session))
+                        }
+                    }
+                );
+            }
+        }
+        if let Some(MediaEffect::Finalize(_)) = f.media.pending {
+            assert_eq!(f.report_media(MediaCompletion::SourceLost(session)), None);
+            assert_eq!(
+                f.finish_media(EffectOutcome::Succeeded),
+                Some(MediaEffect::Release(session))
+            );
+        }
+        if !matches!(case, LossAt::Starting(EffectOutcome::Failed)) {
+            assert_eq!(
+                f.status().last_media_failure,
+                Some(MediaFailure::SourceLost)
+            );
+        }
+        assert_eq!(f.status().desired, DesiredState::Armed);
+        assert_eq!(f.finish_media(EffectOutcome::Failed), None);
+        assert_eq!(f.status().actual, ActualState::Stopping);
+        assert!(matches!(
+            f.finish_media(EffectOutcome::Succeeded),
+            Some(MediaEffect::ScheduleRetry { delay, .. }) if delay == Duration::from_millis(100)
+        ));
+        let replacement = f.expire_retry();
+        assert_ne!(session, replacement);
+        f.finish_media(EffectOutcome::Succeeded);
+        assert_eq!(f.report_media(MediaCompletion::SourceLost(session)), None);
+        assert_eq!(f.core.detector_activity(session, true), None);
+        assert_eq!(f.status().actual, ActualState::Armed);
+    }
+}
+
+#[test]
+fn camera_loss_discards_deferred_admission() {
+    let (mut core, Some(MediaEffect::Acquire(old))) =
+        Orchestrator::new(DesiredState::Armed, ALLOWED)
+    else {
+        panic!("expected acquisition");
+    };
+    core.complete_media(MediaCompletion::Acquisition(old, EffectOutcome::Succeeded));
+    let Some(MediaEffect::StartRecording(recording)) = core.detector_activity(old, true) else {
+        panic!("expected recording start");
+    };
+    core.complete_media(MediaCompletion::RecordingCapacityRejected(recording));
+    assert_eq!(
+        core.complete_media(MediaCompletion::SourceLost(old)),
+        Some(MediaEffect::Release(old))
+    );
+    assert_eq!(core.recording_capacity_available(old), None);
+    let Some(MediaEffect::ScheduleRetry { retry, .. }) =
+        core.complete_media(MediaCompletion::Release(old, EffectOutcome::Succeeded))
+    else {
+        panic!("expected backoff after release");
+    };
+    let Some(MediaEffect::Acquire(new)) = core.complete_media(MediaCompletion::RetryElapsed(retry))
+    else {
+        panic!("expected replacement session");
+    };
+    core.complete_media(MediaCompletion::Acquisition(new, EffectOutcome::Succeeded));
+    assert_eq!(core.recording_capacity_available(old), None);
+    assert_eq!(core.recording_capacity_available(new), None);
+    assert!(matches!(
+        core.detector_activity(new, true),
+        Some(MediaEffect::StartRecording(_))
+    ));
+}
+
+#[test]
+fn stabilization_during_start_finalizes_the_late_success() {
+    let mut f = Fixture::restore(DesiredState::Armed);
+    let session = f.media.session.unwrap();
+    f.finish_media(EffectOutcome::Succeeded);
+    let effect = f.core.detector_activity(session, true);
+    let Some(MediaEffect::StartRecording(recording)) = effect else {
+        panic!("expected start");
+    };
+    f.dispatch(effect);
+    assert_eq!(f.core.detector_activity(session, false), None);
+    assert_eq!(
+        f.finish_media(EffectOutcome::Succeeded),
+        Some(MediaEffect::Finalize(recording))
+    );
+    assert_eq!(f.finish_media(EffectOutcome::Succeeded), None);
+    assert_eq!(f.status().actual, ActualState::Armed);
+}
+
+#[test]
+fn activation_during_finalization_restarts_only_if_still_active_and_armed() {
+    for (stabilize, disarm) in [(false, false), (true, false), (false, true)] {
+        let mut f = Fixture::restore(DesiredState::Armed);
+        let session = f.media.session.unwrap();
+        f.finish_media(EffectOutcome::Succeeded);
+        let start = f.core.detector_activity(session, true);
+        f.dispatch(start);
+        f.finish_media(EffectOutcome::Succeeded);
+        let stop = f.core.detector_activity(session, false);
+        assert!(matches!(stop, Some(MediaEffect::Finalize(_))));
+        f.dispatch(stop);
+
+        assert_eq!(f.core.detector_activity(session, true), None);
+        if stabilize {
+            assert_eq!(f.core.detector_activity(session, false), None);
+        }
+        if disarm {
+            assert_eq!(f.commit(Command::Disarm), None);
+        }
+        let next = f.finish_media(EffectOutcome::Succeeded);
+        if disarm {
+            assert_eq!(next, Some(MediaEffect::Release(session)));
+        } else if stabilize {
+            assert_eq!(next, None);
+            assert_eq!(f.status().actual, ActualState::Armed);
+        } else {
+            assert!(
+                matches!(next, Some(MediaEffect::StartRecording(id)) if id.session() == session)
+            );
+            assert_ne!(next, start);
+        }
     }
 }
