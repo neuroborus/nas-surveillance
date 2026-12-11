@@ -28,14 +28,23 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 cargo test --locked --workspace
 ```
 
-`just check` runs the repository check and the applicable Rust gate. Today
-the Cargo manifest is absent and the Rust gate is inapplicable.
+`just check` runs both the repository check and the Rust gate for the root
+crate. The current crate has no dependencies and supports offline validation
+with `CARGO_NET_OFFLINE=true just check`.
 
 ## Behavioral coverage
 
 Use [test-authoring](../.agents/skills/test-authoring/SKILL.md),
 [reviewed requirements](product/REQUIREMENTS.md) and the
 [supplied testing requirements](product/TECHNICAL_SPECIFICATION.md#10-testing).
+
+The offline lifecycle tests drive the library through typed commands and fake
+storage and media adapters. They exercise fail-closed authorization, adapter
+availability, restored intent, delayed and failed intent writes, busy and
+duplicate requests, and partial acquisition cleanup. They also cover recording
+transitions, late completions scoped to their original operations, and teardown
+after finalization or release failure. Durable persistence, retry scheduling,
+actual media capture and playable output, and delivery require later tests.
 
 | Area | Evidence to collect as features land |
 | --- | --- |

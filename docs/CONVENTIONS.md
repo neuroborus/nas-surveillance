@@ -6,16 +6,16 @@ redacted. Use synthetic values in examples and fixtures.
 
 ## Ownership
 
-The scaffold currently contains repository guidance and validation tooling.
-As implementation begins, add files when they have an owner and purpose.
-Use one root application crate named `nas-surveillance` with an executable of
-the same name. Keep the binary entry point thin. Expose a library surface
-(`nas_surveillance`) when it enables realistic integration tests.
+Use one root application crate named `nas-surveillance`. The current library
+(`nas_surveillance`) exposes the offline lifecycle for integration tests and
+future adapters. When adding the executable of the same name, keep its entry
+point thin and put lifecycle decisions in the library.
 
 | Intended path | Responsibility |
 | --- | --- |
 | `Cargo.toml`, `Cargo.lock` | Application package, declared features and locked dependencies |
-| `src/main.rs`, `src/orchestrator.rs` | Startup, shutdown, supervision and state transitions |
+| `src/lib.rs`, `src/orchestrator.rs` | Library entry point, typed control policy and lifecycle decisions |
+| `src/main.rs` | Future executable for service composition, startup and shutdown |
 | `src/config.rs`, `src/diagnostics.rs` | Validated configuration, safe secrets boundary and health reporting |
 | `src/camera.rs`, `src/encoding.rs` | Device acquisition and codec/muxer boundaries |
 | `src/detection.rs`, `src/buffer.rs`, `src/recording.rs` | Deterministic visual rules, bounded history and local recording lifecycle |

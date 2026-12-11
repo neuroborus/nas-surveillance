@@ -2,10 +2,10 @@
 
 ## Status
 
-Repository bootstrap with [initial target discovery](NAS_DISCOVERY.md#initial-findings).
-Application behavior, deployment and performance are unverified. The
-[reviewed requirements](product/REQUIREMENTS.md) routes interpretation of
-  the product target.
+The dependency-free Rust library models offline control and lifecycle
+transitions. The executable, storage, media and Telegram adapters are pending.
+Target discovery has begun. Deployment and application performance remain
+unverified. [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
 
@@ -18,6 +18,37 @@ Application behavior, deployment and performance are unverified. The
 | Interface boundary | The core owns typed control commands/results, media handles and event/notification delivery contracts independent of the interface. Authorized delivery jobs run independently of capture and recording. |
 | Telegram adapter | First required interface. Long polling translates commands and callbacks to typed control operations. Adapter-specific transfer segmentation preserves the local original. |
 | Deployment | No published ports or privileged container. Limit device and filesystem grants to the validated requirements, and run as a non-root identity where supported. |
+
+## Offline lifecycle
+
+`Orchestrator` accepts restored desired intent at startup and requests
+acquisition when it starts armed. It tracks desired intent, actual lifecycle
+state and reported adapter availability independently. `ARM`, `DISARM` and
+status share the same authorization policy for verified actor and route pairs.
+
+The core returns a typed intent write for a state change. It allows one write
+at a time and returns busy for another authorized `ARM` or `DISARM` while the
+write is pending. Status remains available. A matching storage success applies
+the new intent, produces an acknowledgement and returns any media effect due.
+The storage adapter must preserve the previous stored value on failure.
+Durable storage and the runtime that dispatches these effects are pending.
+
+Media effects carry session and recording operation identifiers. The media
+adapter must clean up partial acquisition or recording-start resources before
+reporting failure. Disarm requests cancellation of pending acquisition or
+recording start and waits for the operation's result. It releases a late
+acquisition and finalizes a late recording start under their original
+identifiers. The media adapter closes the recorder even when finalization fails,
+and the core still requests session release. Once release is requested, the
+core waits for successful release before starting another session. Release
+failure keeps the session in teardown until the adapter reports quiescence.
+Completions for other operations have no effect. The core retains the latest
+media failure until a new acquisition.
+
+Device I/O, retry scheduling, output and event metadata, manual capture, media
+lookup and event delivery contracts are pending. Recording operation identifiers
+are local to an orchestrator instance. Durable event identity and playable media
+remain recorder and storage work.
 
 ## Replaceable interfaces
 
