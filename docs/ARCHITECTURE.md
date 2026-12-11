@@ -5,13 +5,13 @@
 The Rust library coordinates typed control, SQLite intent, supervised capture
 and grayscale detection. It provides authorized event lookup and media
 handoff, manual photos and clips, bounded A/V history, incident staging,
-recoverable MP4 publication, the hosted Telegram transport and video
-preparation. One SQLite store coordinates archive retention and durable
-automatic delivery through a transport-neutral scheduler. Offline service
-and storage tests use real SQLite with fake sources and adapters. The
-production entry point, recorder and archive worker composition, Telegram
-command and reply bridge, live delivery wiring, deployment and target
-acceptance remain pending.
+recoverable MP4 publication, the hosted Telegram transport, private command
+and callback polling, and video preparation. One SQLite store coordinates
+archive retention and durable automatic delivery through a transport-neutral
+scheduler. Offline service and storage tests use real SQLite with fake sources
+and adapters. The production entry point, recorder and archive worker
+composition, Telegram command and reply bridge, polling startup, live delivery
+wiring, deployment and target acceptance remain pending.
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
@@ -792,11 +792,11 @@ settings. Its blocking reqwest client uses rustls and sends to the fixed
 HTTPS Telegram origin with redirects, proxies and automatic retries disabled.
 Errors are typed and redact URLs, identifiers and message and media contents.
 
-Long polling requests messages and callback queries. The caller supplies
-the offset, poll wait and batch limit, and advances the offset after
-processing or skipping an update. A batch that exceeds the 1 MiB response
-cap can be retried at the same offset with a smaller limit. The transport
-preserves sender and chat context for runtime verification.
+Long polling requests messages and callback queries. The caller supplies a
+nonnegative offset, a wait of up to 50 seconds and a limit of 1–100 updates.
+The HTTP deadline adds five seconds to the wait. A batch that exceeds the
+1 MiB response cap can be retried at the same offset with a smaller limit.
+The transport preserves sender and chat context for runtime verification.
 [Bot API getUpdates](https://core.telegram.org/bots/api#getupdates)
 
 The client answers callbacks, sends text and inline buttons, and streams
@@ -815,6 +815,35 @@ response provides a typed retry delay. The runtime still needs command
 handling and live destination verification and must connect the transport
 to the durable scheduler. Exactly-once Telegram delivery cannot be guaranteed.
 [Bot API response parameters](https://core.telegram.org/bots/api#responseparameters)
+
+### Telegram control input
+
+`telegram::control` maps slash commands and fixed inline button payloads to
+eight typed actions. Slash commands require a full leading command entity
+and any bot username suffix must match the configured trusted username.
+The decoder uses the sender and actual private chat as the core actor and
+route, taking callback chat context from the accessible message. The caller
+supplies nonblocking ingress. Binding that ingress to the service's exact-pair
+policy and starting live polling remain pending.
+
+The caller schedules `PollSession`, which processes at most one batch per
+step. Each hosted poll waits up to five seconds with a ten-second HTTP
+deadline. The session orders updates by ID and advances its cursor after
+skipping an update or receiving a permanent refusal or acceptance.
+Backpressure retains the current item and the rest of the batch.
+Ordinary polling retries use capped backoff. Rate limits use the full delay
+from poll return. An oversized response lowers the batch limit at the same
+offset. An oversized response at limit one, an invalid response or a terminal
+error stops the session with a typed fault. Shutdown stops further polls and
+dispatches once observed.
+
+Accepted callback IDs go to a bounded downstream queue. A full or disconnected
+queue drops the acknowledgement and increments the session's drop counter.
+The downstream consumer owns outbound calls. Telegram confirms earlier IDs
+when it receives a higher polling offset. The in-memory cursor suppresses
+older IDs during the session. A restarted session may see unconfirmed updates
+again.
+[Offline coverage](TESTING.md#telegram-polling)
 
 ## Hosted video preparation
 

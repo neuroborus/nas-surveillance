@@ -512,11 +512,25 @@ and verifies that the probe cannot extend the overall job deadline.
 | Delivery | Command and callback authorization, destination revalidation, playable oversize segmentation with audio, retry and rate-limit handling, interruption and restart |
 | Storage | Retention and space safeguards under controlled pressure, app-owned paths, active recordings and interaction with pending delivery |
 
-The accepted Telegram component passed ten focused tests with a fake HTTP
-transport. They cover polling offsets and response bounds, update context,
+### Telegram polling
+
+The focused development run `CARGO_NET_OFFLINE=true cargo test --locked --lib telegram::`
+passed all 23 Telegram tests on Rust 1.100.1.
+
+The hosted transport fixtures use synthetic requests and an in-process fake
+HTTP client. They cover polling offsets and response bounds, update context,
 JSON and multipart encoding, file size limits and premature EOF, typed
 receipts, rate limits, and ambiguous sends without automatic resend.
 [Transport contract](ARCHITECTURE.md#hosted-telegram-transport)
+
+The control fixtures use synthetic updates, fake polling and typed ingress,
+a bounded acknowledgement queue and controlled time. They cover command
+and callback mapping, malformed entities and origins, core refusal, cursor
+advancement, duplicate suppression, backpressure, retries, oversized batches,
+acknowledgement queue saturation and shutdown. Two cases run the session
+through fake HTTP and verify whole-batch rejection for a malformed wire update
+and the full rate-limit delay from poll return.
+[Control input contract](ARCHITECTURE.md#telegram-control-input)
 
 ## Hosted video preparation
 
@@ -581,9 +595,9 @@ operator verified `BotClient::send_video`. Hosted Telegram accepted a
 The probe established standalone outbound transport acceptance.
 
 The production entry point, recorder and archive worker composition,
-Telegram command and reply bridge and live storage and delivery adapter
-wiring remain pending. Full-service acceptance still includes target
-calibration, capture and A/V behavior, playable recording and delivery,
+Telegram command and reply bridge, polling startup and live storage and
+delivery adapter wiring remain pending. Full-service acceptance still includes
+target calibration, capture and A/V behavior, playable recording and delivery,
 deployment, and resource use. The supervising operator owns target validation
 and readiness reporting through the existing Telegram relay, including
 full-duration rollover, long-run A/V sync and five-second automatic preview

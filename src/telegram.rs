@@ -1,7 +1,8 @@
-//! Hosted Telegram Bot API protocol and blocking transport.
+//! Hosted Telegram Bot API transport and control input adapter.
 //!
-//! The service supplies verified destinations and owns authorization, offset
-//! advancement, delivery policy, and receipt reconciliation.
+//! Core policy owns authorization, delivery policy, and receipt reconciliation.
+
+pub mod control;
 
 use std::{
     fmt,
@@ -686,6 +687,7 @@ mod tests {
         },
     };
 
+    use super::control::{PollSession, Step};
     use super::*;
 
     const CHAT: ChatId = ChatId(2001);
@@ -739,6 +741,87 @@ mod tests {
             status,
             body: Box::new(Cursor::new(body.as_bytes())),
         }
+    }
+
+    #[test]
+    fn control_poll_rejects_the_whole_batch_when_one_wire_update_is_malformed() {
+        let (mut client, calls) = mock(|method, body, timeout| {
+            assert!(method == Method::GetUpdates);
+            assert_eq!(timeout, Duration::from_secs(10));
+            let RequestBody::Json(body) = body else {
+                panic!("expected JSON");
+            };
+            assert_eq!(body["offset"], 40);
+            Ok(response(
+                200,
+                r#"{"ok":true,"result":[
+                    {"update_id":40,"message":{"message_id":1,"date":100,"from":{"id":"11"}}},
+                    {"update_id":41,"message":{"message_id":2,"date":100,"from":{"id":11},
+                        "chat":{"id":22,"type":"private"},"text":"/arm",
+                        "entities":[{"type":"bot_command","offset":0,"length":4}]}}
+                ]}"#,
+            ))
+        });
+        let mut session = PollSession::new(40, None).unwrap();
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        for _ in 0..2 {
+            assert_eq!(
+                session.step(
+                    &mut client,
+                    std::time::Instant::now,
+                    || false,
+                    |_, _| panic!("malformed batch dispatched"),
+                    &tx,
+                ),
+                Step::Fault(Error::Retryable(Failure::InvalidResponse))
+            );
+            assert_eq!(session.offset(), 40);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn control_poll_honors_full_retry_after_from_http_return() {
+        let elapsed = Arc::new(AtomicUsize::new(0));
+        let request_time = elapsed.clone();
+        let (mut client, calls) = mock(move |method, body, _| {
+            assert!(method == Method::GetUpdates);
+            let RequestBody::Json(body) = body else {
+                panic!("expected JSON");
+            };
+            assert_eq!(body["offset"], 40);
+            match request_time.load(Ordering::Relaxed) {
+                0 => {
+                    request_time.store(4, Ordering::Relaxed);
+                    Ok(response(
+                        429,
+                        r#"{"ok":false,"error_code":429,"parameters":{"retry_after":90}}"#,
+                    ))
+                }
+                94 => Ok(response(200, r#"{"ok":true,"result":[]}"#)),
+                _ => panic!("polled before the rate limit elapsed"),
+            }
+        });
+        let mut session = PollSession::new(40, None).unwrap();
+        let (tx, _) = std::sync::mpsc::sync_channel(1);
+        let start = std::time::Instant::now();
+        let mut step = || {
+            session.step(
+                &mut client,
+                || start + Duration::from_secs(elapsed.load(Ordering::Relaxed) as u64),
+                || false,
+                |_, _| panic!("unexpected dispatch"),
+                &tx,
+            )
+        };
+        assert_eq!(step(), Step::Waiting(Duration::from_secs(90)));
+        elapsed.store(93, Ordering::Relaxed);
+        assert_eq!(step(), Step::Waiting(Duration::from_secs(1)));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        elapsed.store(94, Ordering::Relaxed);
+        assert_eq!(step(), Step::Ready);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(session.offset(), 40);
     }
 
     struct Fixture(PathBuf);
