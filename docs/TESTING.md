@@ -46,9 +46,19 @@ transitions, late completions scoped to their original operations, and teardown
 after finalization or release failure. Durable persistence, retry scheduling,
 actual media capture and playable output, and delivery require later tests.
 
+The offline detector tests exercise the public API with generated grayscale
+frames and controlled timestamps. They cover static scenes, small noise and
+isolated spikes, gradual drift, rapid global illumination, moving patches,
+composition changes, displacement and lens obstruction. They verify recovery
+to a changed background, retriggering, activity across brief quiet intervals
+and during alternating brightness, and timing resets across long gaps. They
+also cover invalid configuration and samples, state preservation after sample
+rejection, and inclusive size, area, magnitude and timing limits.
+[Detector contract](ARCHITECTURE.md#offline-detection)
+
 | Area | Evidence to collect as features land |
 | --- | --- |
-| Detection | Synthetic noise, static and gradual change, rapid global illumination, movement, scene changes, obstruction, displacement and short gaps |
+| Detection | Target calibration and detection latency with sampled camera input |
 | Capture and lifecycle | Bounded buffers, state persistence, disarm release, camera reconnect and microphone failure/recovery, authorized manual photo/clip in both states and during recording |
 | Recording | Timestamp and A/V continuity, keyframes, interrupted recovery, preview readiness and a sustained incident through the full duration cap |
 | Interface substitution | Run typed commands and core lifecycle, recording and storage with fake adapters, and verify fail-closed control, media access and delivery for absent, invalid or unauthorized actors or routes |
@@ -63,3 +73,9 @@ PASS, FAIL, BLOCKED or NOT RUN result, tested version and configuration,
 reproduction procedure, and sanitized evidence. Keep workstation tests distinct
 from live target receipts and distinguish measured results from spec targets.
 The [measurements plan](MEASUREMENTS.md) covers the target resource scenarios.
+
+Target calibration, capture and A/V behavior, playable recording and rollover,
+Telegram delivery, deployment and resource acceptance remain pending. The
+supervising operator owns target validation and readiness reporting through
+the existing Telegram relay.
+[Initial host observations](NAS_DISCOVERY.md#initial-findings)

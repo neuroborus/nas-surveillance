@@ -3,9 +3,10 @@
 ## Status
 
 The dependency-free Rust library models offline control and lifecycle
-transitions. The executable, storage, media and Telegram adapters are pending.
-Target discovery has begun. Deployment and application performance remain
-unverified. [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
+transitions and detects significant changes in reduced grayscale frames. The
+executable, storage, media and Telegram adapters are pending. Deployment and
+application performance remain unverified.
+[Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
 
@@ -49,6 +50,38 @@ Device I/O, retry scheduling, output and event metadata, manual capture, media
 lookup and event delivery contracts are pending. Recording operation identifiers
 are local to an orchestrator instance. Durable event identity and playable media
 remain recorder and storage work.
+
+## Offline detection
+
+`Detector` accepts tightly packed 8-bit grayscale frames of a fixed shape and
+elapsed timestamps from a caller-owned monotonic clock. The frame limit is
+307,200 pixels. The background, stability reference and previous active frame
+are allocated once and use six bytes per pixel together. Configuration and
+sample errors are typed. Rejected samples leave detector state intact.
+
+The first frame seeds the background. The detector counts pixels whose
+absolute difference meets the magnitude threshold and that have at least one
+orthogonally adjacent pixel meeting that threshold. Activity starts when
+consecutive samples meet the changed-pixel area threshold for the configured
+confirmation duration. While idle below the area threshold, the background
+adapts using elapsed time and a configurable time constant. It stays fixed
+during confirmation and activity so a rapid whole-frame change can qualify.
+
+During activity, a significant change against either the current stability
+reference or the preceding accepted frame restarts the stabilization timer.
+Sustained stability adopts the latest frame as the new background and emits
+a stabilization signal. Each result includes the current activity state,
+any activation or stabilization transition, and the filtered pixel count
+against the background before the sample updates it.
+
+The minimum sample period bounds the accepted cadence. After an interval
+longer than the configured maximum, the arriving frame starts fresh timing
+evidence. Activity carries across the gap, and the detector gives the gap no
+credit toward confirmation, stabilization or background adaptation.
+
+Camera sampling, resizing, target calibration and wiring these signals to
+recording remain future work.
+[Detection requirements](product/TECHNICAL_SPECIFICATION.md#42-significant-visual-change-detection)
 
 ## Replaceable interfaces
 

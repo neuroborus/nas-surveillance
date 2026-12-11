@@ -1,0 +1,261 @@
+//! Significant visual change detection for reduced grayscale frames.
+
+use std::time::Duration;
+
+/// Maximum frame size in pixels. The image buffers use six bytes per pixel.
+pub const MAX_PIXELS: usize = 640 * 480;
+
+/// Calibration settings for a fixed frame shape and sampling cadence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetectorConfig {
+    pub width: usize,
+    pub height: usize,
+    /// Inclusive absolute difference in grayscale levels, from 1 to 255.
+    pub pixel_threshold: u8,
+    /// Inclusive number of changed pixels with changed orthogonal neighbors.
+    /// Must be at least two and at most the frame size.
+    pub min_changed_pixels: usize,
+    /// Shortest accepted interval between samples. Must be positive.
+    pub min_sample_period: Duration,
+    /// Longest interval that preserves timing evidence.
+    /// Must be at least the minimum sample period.
+    pub max_sample_interval: Duration,
+    /// Consecutive significant samples must span at least this duration.
+    /// Must be at least the minimum sample period.
+    pub confirmation_time: Duration,
+    /// Consecutive samples must stay below the area threshold against both the
+    /// stability reference and the preceding sample for at least this duration.
+    /// Must be at least the minimum sample period.
+    pub stabilization_time: Duration,
+    /// Positive time constant for exponential background adaptation while idle.
+    pub background_time_constant: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigError {
+    InvalidDimensions,
+    FrameTooLarge,
+    InvalidPixelThreshold,
+    InvalidAreaThreshold,
+    InvalidSamplePeriod,
+    InvalidSampleInterval,
+    InvalidConfirmationTime,
+    InvalidStabilizationTime,
+    InvalidBackgroundTimeConstant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameError {
+    InvalidLength { expected: usize, actual: usize },
+    NonIncreasingTimestamp,
+    SampleTooSoon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    Activated,
+    Stabilized,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detection {
+    /// Filtered changed-pixel count against the background before this sample updates it.
+    pub changed_pixels: usize,
+    /// Activity state after processing the sample.
+    pub active: bool,
+    /// A signal emitted once when activity starts or the scene stabilizes.
+    pub transition: Option<Transition>,
+}
+
+enum State {
+    Idle,
+    Confirming { since: Duration },
+    Active { stable_since: Duration },
+}
+
+/// A stateful detector that reuses its image buffers for every sample.
+pub struct Detector {
+    config: DetectorConfig,
+    background: Vec<f32>,
+    stability_reference: Vec<u8>,
+    previous_active_frame: Vec<u8>,
+    last_sample: Option<Duration>,
+    state: State,
+}
+
+impl Detector {
+    /// Validates configuration and allocates all image storage.
+    pub fn new(config: DetectorConfig) -> Result<Self, ConfigError> {
+        if config.width == 0 || config.height == 0 {
+            return Err(ConfigError::InvalidDimensions);
+        }
+        let pixels = config
+            .width
+            .checked_mul(config.height)
+            .filter(|&pixels| pixels <= MAX_PIXELS)
+            .ok_or(ConfigError::FrameTooLarge)?;
+        if pixels < 2 {
+            return Err(ConfigError::InvalidDimensions);
+        }
+        if config.pixel_threshold == 0 {
+            return Err(ConfigError::InvalidPixelThreshold);
+        }
+        if !(2..=pixels).contains(&config.min_changed_pixels) {
+            return Err(ConfigError::InvalidAreaThreshold);
+        }
+        if config.min_sample_period.is_zero() {
+            return Err(ConfigError::InvalidSamplePeriod);
+        }
+        if config.max_sample_interval < config.min_sample_period {
+            return Err(ConfigError::InvalidSampleInterval);
+        }
+        if config.confirmation_time < config.min_sample_period {
+            return Err(ConfigError::InvalidConfirmationTime);
+        }
+        if config.stabilization_time < config.min_sample_period {
+            return Err(ConfigError::InvalidStabilizationTime);
+        }
+        if config.background_time_constant.is_zero() {
+            return Err(ConfigError::InvalidBackgroundTimeConstant);
+        }
+
+        Ok(Self {
+            config,
+            background: vec![0.0; pixels],
+            stability_reference: vec![0; pixels],
+            previous_active_frame: vec![0; pixels],
+            last_sample: None,
+            state: State::Idle,
+        })
+    }
+
+    /// Processes a tightly packed row-major grayscale frame and a timestamp
+    /// measured from a common monotonic clock origin chosen by the caller.
+    ///
+    /// The first sample seeds the background. After a gap longer than the
+    /// maximum interval, the arriving sample starts fresh timing evidence.
+    /// Invalid samples leave the detector unchanged.
+    pub fn observe(&mut self, timestamp: Duration, frame: &[u8]) -> Result<Detection, FrameError> {
+        let expected = self.background.len();
+        if frame.len() != expected {
+            return Err(FrameError::InvalidLength {
+                expected,
+                actual: frame.len(),
+            });
+        }
+
+        let Some(last_sample) = self.last_sample else {
+            self.seed_background(frame);
+            self.last_sample = Some(timestamp);
+            return Ok(Detection {
+                changed_pixels: 0,
+                active: false,
+                transition: None,
+            });
+        };
+        let elapsed = timestamp
+            .checked_sub(last_sample)
+            .filter(|elapsed| !elapsed.is_zero())
+            .ok_or(FrameError::NonIncreasingTimestamp)?;
+        if elapsed < self.config.min_sample_period {
+            return Err(FrameError::SampleTooSoon);
+        }
+        self.last_sample = Some(timestamp);
+
+        let gap = elapsed > self.config.max_sample_interval;
+        let threshold = f32::from(self.config.pixel_threshold);
+        let changed_pixels = self.count_changed(|index| {
+            (f32::from(frame[index]) - self.background[index]).abs() >= threshold
+        });
+        let transition = match self.state {
+            State::Active { stable_since } => {
+                if gap
+                    || self.has_significant_change(frame, &self.stability_reference)
+                    || self.has_significant_change(frame, &self.previous_active_frame)
+                {
+                    self.stability_reference.copy_from_slice(frame);
+                    self.state = State::Active {
+                        stable_since: timestamp,
+                    };
+                    None
+                } else if timestamp - stable_since >= self.config.stabilization_time {
+                    self.seed_background(frame);
+                    self.state = State::Idle;
+                    Some(Transition::Stabilized)
+                } else {
+                    None
+                }
+            }
+            _ if changed_pixels >= self.config.min_changed_pixels => {
+                let since = match self.state {
+                    State::Confirming { since } if !gap => since,
+                    _ => timestamp,
+                };
+                if timestamp - since >= self.config.confirmation_time {
+                    self.stability_reference.copy_from_slice(frame);
+                    self.state = State::Active {
+                        stable_since: timestamp,
+                    };
+                    Some(Transition::Activated)
+                } else {
+                    self.state = State::Confirming { since };
+                    None
+                }
+            }
+            _ => {
+                self.state = State::Idle;
+                if !gap {
+                    self.adapt_background(frame, elapsed);
+                }
+                None
+            }
+        };
+
+        let active = matches!(self.state, State::Active { .. });
+        if active {
+            self.previous_active_frame.copy_from_slice(frame);
+        }
+        Ok(Detection {
+            changed_pixels,
+            active,
+            transition,
+        })
+    }
+
+    fn has_significant_change(&self, frame: &[u8], reference: &[u8]) -> bool {
+        self.count_changed(|index| {
+            frame[index].abs_diff(reference[index]) >= self.config.pixel_threshold
+        }) >= self.config.min_changed_pixels
+    }
+
+    fn count_changed(&self, differs: impl Fn(usize) -> bool) -> usize {
+        let width = self.config.width;
+        let pixels = self.background.len();
+        (0..pixels)
+            .filter(|&index| {
+                if !differs(index) {
+                    return false;
+                }
+                let column = index % width;
+                (column > 0 && differs(index - 1))
+                    || (column + 1 < width && differs(index + 1))
+                    || (index >= width && differs(index - width))
+                    || (index + width < pixels && differs(index + width))
+            })
+            .count()
+    }
+
+    fn seed_background(&mut self, frame: &[u8]) {
+        for (background, &pixel) in self.background.iter_mut().zip(frame) {
+            *background = f32::from(pixel);
+        }
+    }
+
+    fn adapt_background(&mut self, frame: &[u8], elapsed: Duration) {
+        let exponent = -elapsed.as_secs_f32() / self.config.background_time_constant.as_secs_f32();
+        let weight = -exponent.exp_m1();
+        for (background, &pixel) in self.background.iter_mut().zip(frame) {
+            *background += weight * (f32::from(pixel) - *background);
+        }
+    }
+}
