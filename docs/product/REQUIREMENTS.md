@@ -32,6 +32,25 @@ core lifecycle, recording and storage independently of Telegram in local
 tests, including denied control and media delivery through a fake adapter. See
 [component boundaries](../ARCHITECTURE.md#replaceable-interfaces).
 
+For §4.5 and §9, event IDs and history rows are metadata. Requesters must
+supply an exact verified actor/route pair to look up events or access their
+media. The service confirms availability through publication before issuing a
+handle. Automatic notices and handoffs require a verified destination on the
+separate delivery allowlist. Receipts match the authorized requester pair or
+destination and the current attempt.
+
+### Manual delivery retention
+
+For §4.4, keep the same already captured payload briefly after a confirmed
+retryable delivery failure. Retry requires the original verified actor and
+route and a new send attempt against that payload. Delivery, terminal or
+ambiguous outcomes, expiration, authorization loss, disarm and shutdown
+release the media. Use bounded private temporary storage, release temporary
+capture resources before send and keep retries local to the service lifetime.
+Acceptance exercises retry identity and cleanup, including stalled transfer
+expiry and disarm when the desired state is already disarmed.
+[Manual capture bounds](../ARCHITECTURE.md#manual-capture)
+
 ## Configuration interpretations
 
 - For §6 and §9, require explicit verified actor/route pairs and a separate
@@ -62,7 +81,7 @@ tests, including denied control and media delivery through a fake adapter. See
 | Preview timing and interrupted capture | Define the latency budget at preview generation and, separately, Telegram delivery. Set the earliest valid interruption output and its handling when it is unavailable. |
 | Event end and hard rollover | Clarify the relationship between inactivity and post-event footage. Demonstrate playable parts within the 60-minute media cap, including pre/post-roll and A/V continuity, under actual keyframe constraints. |
 | Native device mode and audio | Establish which formats the camera and microphone produce, the viable defaults and whether selected output meets compatibility, synchronization and resource goals. |
-| Authorization and media delivery | Define sender/chat authorization, delivery destinations and API behavior. Resolve retention versus pending automatic uploads and the bounded expiration policy for manual captures. |
+| Authorization and media delivery | Define sender/chat authorization, delivery destinations and API behavior. Resolve retention versus pending automatic uploads. |
 | Queue/storage exhaustion | Specify observable behavior and limits during long outages and storage pressure while preserving local originals and protecting active files. |
 | Runtime budgets | Confirm test protocol and observed performance before interpreting aspirational resource values as achieved or relaxing them. |
 

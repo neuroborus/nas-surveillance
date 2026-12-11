@@ -1,12 +1,26 @@
 //! Runtime coordinator and transport-neutral control for the surveillance service.
 
+mod events;
+mod manual;
 mod workers;
+
+pub use events::{
+    DeliveryAttempt, DeliveryCommand, DeliveryOutcome, EventAvailability, EventCommand, EventError,
+    EventMedia, EventMediaKind, EventNotification, EventReply, EventSummary, FinalizedRecording,
+    MediaHandle, ReadyEvent, RecordingSummary,
+};
+
+pub use manual::{
+    ManualAttempt, ManualAudio, ManualCommand, ManualError, ManualHandle, ManualKind, ManualMedia,
+    ManualRead, ManualReply,
+};
 
 #[cfg(test)]
 mod tests;
 
 use std::{
     collections::VecDeque,
+    fs::File,
     io,
     sync::{
         Arc, Mutex,
@@ -30,10 +44,13 @@ use crate::{
         MediaFailure, Orchestrator, RecordingId, RecordingWriteError, RetryId, RouteId, SessionId,
         Status,
     },
-    storage::{Incident, Storage, StorageError},
+    storage::{Incident, IncidentId, Storage, StorageError},
 };
+use events::{EventRequest, Events};
+use manual::Manual;
 use workers::{
-    RecordOperation, RecordReport, SourceOperation, SourceReport, SourceSession, Worker, worker,
+    RecordOperation, RecordReport, SourceMode, SourceOperation, SourceOwner, SourceReport,
+    SourceSession, Worker, worker,
 };
 
 const INGRESS: usize = 16;
@@ -98,6 +115,32 @@ pub trait Publication: Send + 'static {
     /// the item only after taking durable responsibility for it.
     fn publish_next(&mut self, shutdown: &AtomicBool) -> PublicationProgress;
     fn status(&mut self, shutdown: &AtomicBool) -> PublicationStatus;
+
+    /// Take one preview-ready or finalized-recording transition. Preview
+    /// readiness can be reported while the recorder is still active.
+    fn take_ready_event(&mut self, _shutdown: &AtomicBool) -> Option<ReadyEvent> {
+        None
+    }
+
+    /// Check publication state without opening media. Keep finalized duration
+    /// available as metadata even when the corresponding output is absent.
+    fn event_availability(
+        &mut self,
+        _event: IncidentId,
+        _shutdown: &AtomicBool,
+    ) -> EventAvailability {
+        EventAvailability::default()
+    }
+
+    /// Open a read-only file only if this exact published revision is still
+    /// available. The file pins that output across subsequent archive changes.
+    fn open_event_media(
+        &mut self,
+        _media: EventMedia,
+        _shutdown: &AtomicBool,
+    ) -> io::Result<Option<File>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,9 +189,9 @@ pub enum Reply {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RoutedReply {
+pub struct RoutedReply<T = Reply> {
     pub requester: ControlOrigin,
-    pub result: Reply,
+    pub result: T,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,26 +247,49 @@ struct Signals {
     shutdown: AtomicBool,
     available: AtomicBool,
     replies: AtomicUsize,
+    requester_revocations: Vec<(ControlOrigin, Arc<AtomicBool>)>,
+    event_handles: events::HandleIssuer,
     notices: Mutex<VecDeque<DestinationNotices>>,
 }
 
 struct DestinationNotices {
     route: RouteId,
     pending: VecDeque<Notification>,
+    events: VecDeque<EventNotification>,
 }
 
 impl Signals {
-    fn new(routes: &[RouteId]) -> Self {
+    fn revocation(&self, origin: ControlOrigin) -> Option<&Arc<AtomicBool>> {
+        self.requester_revocations
+            .iter()
+            .find_map(|(pair, flag)| (*pair == origin).then_some(flag))
+    }
+
+    fn new(routes: &[RouteId], origins: &[(crate::orchestrator::ActorId, RouteId)]) -> Self {
         Self {
             shutdown: AtomicBool::new(false),
             available: AtomicBool::new(false),
             replies: AtomicUsize::new(0),
+            requester_revocations: origins
+                .iter()
+                .map(|&(actor, route)| {
+                    (
+                        ControlOrigin {
+                            actor: Some(actor),
+                            route: Some(route),
+                        },
+                        Arc::new(AtomicBool::new(false)),
+                    )
+                })
+                .collect(),
+            event_handles: events::HandleIssuer::new(),
             notices: Mutex::new(
                 routes
                     .iter()
                     .map(|&route| DestinationNotices {
                         route,
                         pending: VecDeque::new(),
+                        events: VecDeque::new(),
                     })
                     .collect(),
             ),
@@ -269,13 +335,13 @@ impl Drop for ReplySlot {
 /// A private, single-result mailbox bound to the submitted requester.
 /// Dropping it releases reply capacity. An already accepted intent is settled
 /// even if its requester stops waiting.
-pub struct RequestTicket {
-    result: Receiver<RoutedReply>,
+pub struct RequestTicket<T = Reply> {
+    result: Receiver<RoutedReply<T>>,
     slot: Option<ReplySlot>,
 }
 
-impl RequestTicket {
-    pub fn try_recv(&mut self) -> Result<RoutedReply, mpsc::TryRecvError> {
+impl<T> RequestTicket<T> {
+    pub fn try_recv(&mut self) -> Result<RoutedReply<T>, mpsc::TryRecvError> {
         let result = self.result.try_recv();
         if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
             self.slot.take();
@@ -283,23 +349,30 @@ impl RequestTicket {
         result
     }
 
-    pub fn wait(self, timeout: Duration) -> Result<RoutedReply, RecvTimeoutError> {
+    pub fn wait(self, timeout: Duration) -> Result<RoutedReply<T>, RecvTimeoutError> {
         self.result.recv_timeout(timeout)
     }
 }
 
-struct Request {
-    origin: ControlOrigin,
-    command: Command,
-    result: SyncSender<RoutedReply>,
+enum Request {
+    Control(Command, ReplyPort<Reply>),
+    Event(EventRequest),
+    Manual(ManualCommand, ReplyPort<Result<ManualReply, ManualError>>),
 }
 
-impl Request {
-    fn reply(self, result: Reply) {
-        let _ = self.result.try_send(RoutedReply {
-            requester: self.origin,
-            result,
-        });
+struct ReplyPort<T> {
+    origin: ControlOrigin,
+    result: SyncSender<RoutedReply<T>>,
+}
+
+impl<T> ReplyPort<T> {
+    fn reply(self, result: T) -> bool {
+        self.result
+            .try_send(RoutedReply {
+                requester: self.origin,
+                result,
+            })
+            .is_ok()
     }
 }
 
@@ -318,6 +391,14 @@ impl Control {
         origin: ControlOrigin,
         command: Command,
     ) -> Result<RequestTicket, Admission> {
+        self.enqueue(origin, |reply| Request::Control(command, reply))
+    }
+
+    fn enqueue<T>(
+        &self,
+        origin: ControlOrigin,
+        request: impl FnOnce(ReplyPort<T>) -> Request,
+    ) -> Result<RequestTicket<T>, Admission> {
         self.signals
             .replies
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
@@ -329,11 +410,10 @@ impl Control {
             result,
             slot: Some(ReplySlot(Arc::clone(&self.signals))),
         };
-        match self.commands.try_send(Request {
+        match self.commands.try_send(request(ReplyPort {
             origin,
-            command,
             result: sender,
-        }) {
+        })) {
             Ok(()) => {
                 self.coordinator.unpark();
                 Ok(ticket)
@@ -346,6 +426,17 @@ impl Control {
     fn busy(&self) -> Admission {
         self.signals.notify(Notice::Pressure(Pressure::Control), 1);
         Admission::Busy
+    }
+
+    /// Revoke a configured pair for this service lifetime. A trusted adapter
+    /// calls this when its verification is withdrawn. Revocation has no queue.
+    pub fn revoke_requester(&self, origin: ControlOrigin) -> bool {
+        let Some(revoked) = self.signals.revocation(origin) else {
+            return false;
+        };
+        revoked.store(true, Ordering::Release);
+        self.coordinator.unpark();
+        true
     }
 
     pub fn set_transport_available(&self, available: bool) {
@@ -397,7 +488,37 @@ impl Service {
             settings,
             recorder,
             publication,
-            |capture, _| Ok(Box::new(capture.start()?)),
+            |capture, mode, _| {
+                let session = match mode {
+                    SourceMode::Surveillance => capture.start(),
+                    SourceMode::Snapshot => capture.start_video_only(),
+                    SourceMode::Clip => capture.start_manual_clip(),
+                }?;
+                Ok(Box::new(session))
+            },
+            |storage, write| storage.commit_intent(write.desired()),
+        )
+    }
+
+    /// Run the coordinator with generated camera and microphone inputs.
+    pub fn start_synthetic(
+        settings: Settings,
+        recorder: impl Recorder,
+        publication: impl Publication,
+        input: crate::camera::SyntheticInput,
+    ) -> Result<Self, StartError> {
+        Self::start_with(
+            settings,
+            recorder,
+            publication,
+            move |capture, mode, _| {
+                let session = match mode {
+                    SourceMode::Surveillance => capture.start_synthetic(input),
+                    SourceMode::Snapshot => capture.start_synthetic_manual(input, false),
+                    SourceMode::Clip => capture.start_synthetic_manual(input, true),
+                }?;
+                Ok(Box::new(session))
+            },
             |storage, write| storage.commit_intent(write.desired()),
         )
     }
@@ -408,28 +529,61 @@ impl Service {
         publication: impl Publication,
         source_start: impl FnMut(
             &mut Capture<'_>,
+            SourceMode,
             &AtomicBool,
         ) -> Result<Box<dyn SourceSession>, CaptureError>
         + Send
         + 'static,
         write_intent: impl FnMut(&mut Storage, IntentWrite) -> Result<(), StorageError> + Send + 'static,
     ) -> Result<Self, StartError> {
+        let builder = manual::Ffmpeg {
+            bitrate_kbps: settings.recording().bitrate_kbps,
+        };
+        Self::start_with_builder(
+            settings,
+            recorder,
+            publication,
+            source_start,
+            write_intent,
+            builder,
+        )
+    }
+
+    fn start_with_builder(
+        settings: Settings,
+        recorder: impl Recorder,
+        publication: impl Publication,
+        source_start: impl FnMut(
+            &mut Capture<'_>,
+            SourceMode,
+            &AtomicBool,
+        ) -> Result<Box<dyn SourceSession>, CaptureError>
+        + Send
+        + 'static,
+        write_intent: impl FnMut(&mut Storage, IntentWrite) -> Result<(), StorageError> + Send + 'static,
+        builder: impl manual::MediaBuilder + 'static,
+    ) -> Result<Self, StartError> {
         let storage = Storage::open(&settings).map_err(StartError::Storage)?;
         let restored = storage.restore_intent().map_err(StartError::Storage)?;
         let last_event = Mutex::new(storage.latest_incident().unwrap_or_default());
         let (commands, requests) = mpsc::sync_channel(INGRESS);
         let (startup, started) = mpsc::sync_channel(1);
-        let signals = Arc::new(Signals::new(settings.delivery_routes()));
+        let signals = Arc::new(Signals::new(
+            settings.delivery_routes(),
+            settings.control_origins(),
+        ));
         let shared = Arc::clone(&signals);
         let thread = thread::Builder::new()
             .name("surveillance".into())
             .spawn(move || {
                 let result = thread::scope(|scope| -> io::Result<()> {
-                    let (storage_worker, storage_port) = worker();
+                    // Intent commits and event reads each reserve a command and report slot.
+                    let (storage_worker, storage_port) = workers::worker_with_capacity(2, 2);
                     let (source, source_port) = worker();
                     // One write confirmation and one write failure can precede a terminal report.
-                    let (recorder_worker, recorder_port) = workers::worker_with_reports(3);
-                    let (publisher, publication_port) = worker();
+                    let (recorder_worker, recorder_port) = workers::worker_with_capacity(1, 3);
+                    // Backlog polling and requester work each reserve a slot.
+                    let (publisher, publication_port) = workers::worker_with_capacity(2, 2);
                     let (units, recorder_units) = mpsc::sync_channel(
                         crate::camera::queue_limits(&settings).into_iter().sum(),
                     );
@@ -448,6 +602,7 @@ impl Service {
                     thread::Builder::new().spawn_scoped(scope, move || {
                         workers::publish(publication_port, publication, shutdown)
                     })?;
+                    let manual = manual::start(settings, scope, builder)?;
                     if startup.send(Ok(())).is_err() {
                         return Ok(());
                     }
@@ -463,6 +618,8 @@ impl Service {
                         publisher,
                         units,
                         pending_intent: None,
+                        events: Events::new(settings),
+                        manual,
                         last_event,
                         media: None,
                         retry: None,
@@ -547,6 +704,8 @@ struct MediaSession {
     trigger: Option<Duration>,
     capacity: Option<RecorderCapacity>,
     pending_unit: Option<MediaLease>,
+    sealing_units: VecDeque<MediaLease>,
+    sealing_counts: [usize; 2],
 }
 
 struct Coordinator<'a> {
@@ -554,12 +713,14 @@ struct Coordinator<'a> {
     settings: &'a Settings,
     signals: &'a Signals,
     requests: Receiver<Request>,
-    storage: Worker<IntentWrite, workers::WriteResult>,
+    storage: Worker<workers::StorageOperation, workers::StorageReport>,
     source: Worker<SourceOperation, SourceReport>,
     recorder: Worker<RecordOperation, RecordReport>,
-    publisher: Worker<(), workers::PublicationReport>,
+    publisher: Worker<workers::PublicationOperation, workers::PublicationReport>,
     units: SyncSender<(SessionId, MediaLease)>,
-    pending_intent: Option<Request>,
+    pending_intent: Option<ReplyPort<Reply>>,
+    events: Events,
+    manual: Manual,
     last_event: &'a Mutex<Option<Incident>>,
     media: Option<MediaSession>,
     retry: Option<(RetryId, Instant)>,
@@ -594,10 +755,14 @@ impl Coordinator<'_> {
                     break;
                 };
                 self.check_shutdown();
-                self.request(request);
+                match request {
+                    Request::Control(command, reply) => self.request(command, reply),
+                    Request::Event(request) => self.request_event(request),
+                    Request::Manual(command, reply) => self.request_manual(command, reply),
+                }
             }
             self.check_shutdown();
-            if self.core.is_shutdown_complete() {
+            if self.core.is_shutdown_complete() && !self.manual.pending() {
                 break;
             }
             if let Some((retry, at)) = self.retry
@@ -608,9 +773,15 @@ impl Coordinator<'_> {
             }
             self.poll_media();
             self.retry_recording_admission();
+            self.poll_manual();
             self.poll_publication();
             thread::park_timeout(
-                if self.media.is_some() || self.pending_intent.is_some() || self.shutting_down {
+                if self.media.is_some()
+                    || self.pending_intent.is_some()
+                    || self.events.has_pending()
+                    || self.manual.pending()
+                    || self.shutting_down
+                {
                     POLL
                 } else {
                     IDLE_POLL
@@ -622,11 +793,14 @@ impl Coordinator<'_> {
     fn check_shutdown(&mut self) {
         if !self.shutting_down && self.signals.shutdown.load(Ordering::Acquire) {
             self.shutting_down = true;
+            self.events.stop_pending();
+            self.manual.cancel(ManualError::Stopped);
             self.signals.notify(Notice::ShuttingDown, 1);
             let effect = self.core.begin_shutdown();
             if let Some(MediaEffect::CancelAcquisition(id)) = effect
                 && self.media.is_none()
             {
+                self.manual.deferred = None;
                 // Shutdown won before acquisition was dispatched.
                 self.complete(MediaCompletion::Acquisition(id, EffectOutcome::Cancelled));
             } else {
@@ -635,29 +809,57 @@ impl Coordinator<'_> {
         }
     }
 
-    fn request(&mut self, request: Request) {
-        match self.core.request(request.origin, request.command) {
-            ControlResult::Denied(denial) => request.reply(Reply::Denied(denial)),
-            ControlResult::Busy => request.reply(Reply::Busy),
-            ControlResult::Acknowledged(desired) => request.reply(Reply::Acknowledged(desired)),
-            ControlResult::Status(lifecycle) => {
-                request.reply(Reply::Status(self.status(lifecycle)))
-            }
+    fn authorize_requester(&self, origin: ControlOrigin) -> Result<(), Denial> {
+        self.core.authorize(origin)?;
+        if self
+            .signals
+            .revocation(origin)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(Denial::Unauthorized);
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, command: Command, request: ReplyPort<Reply>) {
+        let result = match self.authorize_requester(request.origin) {
+            Ok(()) => self.core.request(request.origin, command),
+            Err(denial) => ControlResult::Denied(denial),
+        };
+        if command == Command::Disarm
+            && matches!(
+                result,
+                ControlResult::WriteIntent(_) | ControlResult::Acknowledged(_)
+            )
+        {
+            self.manual.cancel(ManualError::Cancelled);
+        }
+        let reply = match result {
+            ControlResult::Denied(denial) => Reply::Denied(denial),
+            ControlResult::Busy => Reply::Busy,
+            ControlResult::Acknowledged(desired) => Reply::Acknowledged(desired),
+            ControlResult::Status(lifecycle) => Reply::Status(self.status(lifecycle)),
             ControlResult::WriteIntent(write) => {
                 assert!(self.core.is_pending_intent(write) && self.pending_intent.is_none());
                 self.pending_intent = Some(request);
-                self.storage.send(write);
+                self.storage.send(workers::StorageOperation::Write(write));
+                return;
             }
-        }
+        };
+        request.reply(reply);
     }
 
     fn status(&self, lifecycle: Status) -> ServiceStatus {
-        let unavailable = if self.media.is_some() {
+        let unavailable = if self.media.is_some() || self.manual.owns_source() {
             TrackState::Starting
         } else {
             TrackState::Stopped
         };
-        let tracks = self.media.as_ref().and_then(|media| media.tracks);
+        let tracks = self
+            .media
+            .as_ref()
+            .and_then(|media| media.tracks)
+            .or_else(|| self.manual.temporary_status());
         let microphone = if self.settings.audio().enabled {
             tracks.map_or(unavailable, |tracks| tracks.microphone.state)
         } else {
@@ -705,10 +907,17 @@ impl Coordinator<'_> {
             {
                 self.check_shutdown();
             }
+            Some(MediaEffect::Acquire(id)) if self.manual.owns_source() => {
+                self.manual.cancel(ManualError::Cancelled);
+                self.manual.deferred = Some(id);
+            }
             Some(MediaEffect::Acquire(id)) => {
                 let cancel_open = Arc::new(AtomicBool::new(false));
-                self.source
-                    .send(SourceOperation::Open(id, Arc::clone(&cancel_open)));
+                self.source.send(SourceOperation::Open(
+                    SourceOwner::Surveillance(id),
+                    SourceMode::Surveillance,
+                    Arc::clone(&cancel_open),
+                ));
                 self.media = Some(MediaSession {
                     id,
                     cancel_open,
@@ -724,7 +933,13 @@ impl Coordinator<'_> {
                     trigger: None,
                     capacity: None,
                     pending_unit: None,
+                    sealing_units: VecDeque::new(),
+                    sealing_counts: [0; 2],
                 });
+            }
+            Some(MediaEffect::CancelAcquisition(id)) if self.manual.deferred == Some(id) => {
+                self.manual.deferred = None;
+                self.complete(MediaCompletion::Acquisition(id, EffectOutcome::Cancelled));
             }
             Some(MediaEffect::CancelAcquisition(id)) => {
                 let media = self.media.as_mut().expect("acquisition session");
@@ -766,11 +981,14 @@ impl Coordinator<'_> {
                 self.recorder.send(RecordOperation::Finalize(id));
             }
             Some(MediaEffect::Release(id)) => {
+                self.manual.surveillance_stopping();
                 let media = self.media.as_mut().expect("releasing session");
                 media.stopping = Some(Close::Release);
                 media.trigger = None;
                 media.capacity = None;
                 media.pending_unit = None;
+                media.sealing_units.clear();
+                media.sealing_counts = [0; 2];
                 self.recorder.send(RecordOperation::Release(id));
             }
             None => {}
@@ -782,7 +1000,10 @@ impl Coordinator<'_> {
             && let Some(source) = media.source.take()
         {
             media.retry_stop = None;
-            self.source.send(SourceOperation::Close(media.id, source));
+            self.source.send(SourceOperation::Close(
+                SourceOwner::Surveillance(media.id),
+                source,
+            ));
         }
     }
 
@@ -799,56 +1020,24 @@ impl Coordinator<'_> {
     }
 
     fn poll_workers(&mut self) {
-        if let Some((write, result)) = self.storage.receive() {
+        if let Some(report) = self.storage.receive() {
             self.check_shutdown();
-            if let Some(completion) = self.core.complete_intent(write, outcome(&result)) {
-                let request = self.pending_intent.take().expect("reserved intent reply");
-                let (reply, effect) = match completion {
-                    IntentCompletion::Acknowledged { desired, media } => {
-                        (Reply::Acknowledged(desired), media)
+            match report {
+                workers::StorageReport::Written(write, result) => {
+                    self.intent_written(write, result)
+                }
+                workers::StorageReport::History(result) => {
+                    if !self.shutting_down {
+                        self.event_history(result);
                     }
-                    IntentCompletion::WriteFailed => {
-                        let error = result.expect_err("failed transaction");
-                        self.signals.notify(Notice::IntentFailed(error), 1);
-                        (Reply::WriteFailed(error), None)
-                    }
-                };
-                let reply = self
-                    .core
-                    .authorize(request.origin)
-                    .err()
-                    .map_or(reply, Reply::Denied);
-                request.reply(reply);
-                self.dispatch(effect);
+                }
             }
         }
         if let Some(report) = self.source.receive() {
             self.check_shutdown();
-            match report {
-                SourceReport::Opened(id, Some(source)) => {
-                    let media = self.media.as_mut().expect("opening capture");
-                    assert_eq!(id, media.id);
-                    media.source = Some(source);
-                    if media.stopping.is_some() {
-                        self.stop_capture();
-                    }
-                }
-                SourceReport::Opened(id, None) | SourceReport::Closed(id) => {
-                    assert_eq!(self.media.as_ref().map(|media| media.id), Some(id));
-                    self.finish_capture();
-                }
-                SourceReport::CloseFailed(id, source) => {
-                    let media = self.media.as_mut().expect("stopping capture");
-                    assert_eq!(media.id, id);
-                    media.source = Some(source);
-                    media.retry_stop = Some(Instant::now() + WORKER_RETRY);
-                    if matches!(media.stopping, Some(Close::Release)) {
-                        self.complete(MediaCompletion::Release(id, EffectOutcome::Failed));
-                    } else {
-                        self.signals
-                            .notify(Notice::MediaFailed(MediaFailure::Release), 1);
-                    }
-                }
+            match report.owner() {
+                SourceOwner::Manual(_) => self.temporary_report(report),
+                SourceOwner::Surveillance(id) => self.surveillance_source_report(id, report),
             }
         }
         if let Some(report) = self.recorder.receive() {
@@ -927,6 +1116,60 @@ impl Coordinator<'_> {
         }
     }
 
+    fn surveillance_source_report(&mut self, id: SessionId, report: SourceReport) {
+        match report {
+            SourceReport::Opened(_, Some(source)) => {
+                let media = self.media.as_mut().expect("opening capture");
+                assert_eq!(id, media.id);
+                media.source = Some(source);
+                if media.stopping.is_some() {
+                    self.stop_capture();
+                }
+            }
+            SourceReport::Opened(_, None) | SourceReport::Closed(_) => {
+                assert_eq!(self.media.as_ref().map(|media| media.id), Some(id));
+                self.finish_capture();
+            }
+            SourceReport::CloseFailed(_, source) => {
+                let media = self.media.as_mut().expect("stopping capture");
+                assert_eq!(media.id, id);
+                media.source = Some(source);
+                media.retry_stop = Some(Instant::now() + WORKER_RETRY);
+                if matches!(media.stopping, Some(Close::Release)) {
+                    self.complete(MediaCompletion::Release(id, EffectOutcome::Failed));
+                } else {
+                    self.signals
+                        .notify(Notice::MediaFailed(MediaFailure::Release), 1);
+                }
+            }
+        }
+    }
+
+    fn intent_written(&mut self, write: IntentWrite, result: Result<(), StorageError>) {
+        if let Some(completion) = self.core.complete_intent(write, outcome(&result)) {
+            let request = self.pending_intent.take().expect("reserved intent reply");
+            let (reply, effect) = match completion {
+                IntentCompletion::Acknowledged { desired, media } => {
+                    if desired == DesiredState::Armed && self.manual.owns_source() {
+                        self.manual.cancel(ManualError::Cancelled);
+                    }
+                    (Reply::Acknowledged(desired), media)
+                }
+                IntentCompletion::WriteFailed => {
+                    let error = result.expect_err("failed transaction");
+                    self.signals.notify(Notice::IntentFailed(error), 1);
+                    (Reply::WriteFailed(error), None)
+                }
+            };
+            let reply = self
+                .authorize_requester(request.origin)
+                .err()
+                .map_or(reply, Reply::Denied);
+            request.reply(reply);
+            self.dispatch(effect);
+        }
+    }
+
     fn poll_media(&mut self) {
         let Some(media) = self.media.as_mut() else {
             return;
@@ -962,6 +1205,7 @@ impl Coordinator<'_> {
         media.tracks = Some(tracks);
         let camera = tracks.camera;
         let id = media.id;
+        self.manual.camera_state(id, camera);
         if matches!(camera.state, TrackState::Exhausted | TrackState::Stopped) {
             self.complete(MediaCompletion::SourceLost(id));
             return;
@@ -1032,13 +1276,43 @@ impl Coordinator<'_> {
         }
 
         let actual = self.core.status().actual;
-        if !matches!(actual, ActualState::Stopping | ActualState::Finalizing) {
+        let collecting = self.manual.collecting();
+        source.set_manual_consumer(collecting);
+        if actual == ActualState::Finalizing && collecting {
+            let limits = crate::camera::queue_limits(self.settings);
+            for _ in 0..MEDIA_BATCH {
+                let Some(unit) = source.take_unit() else {
+                    break;
+                };
+                self.manual.share_unit(&unit);
+                let track = unit.info().codec.source().index();
+                if media.sealing_counts[track] < limits[track] {
+                    media.sealing_counts[track] += 1;
+                    media.sealing_units.push_back(unit);
+                } else {
+                    self.signals
+                        .notify(Notice::Pressure(Pressure::RecorderInput), 1);
+                }
+                if !self.manual.collecting() {
+                    break;
+                }
+            }
+        } else if !matches!(actual, ActualState::Stopping | ActualState::Finalizing) {
             for _ in 0..MEDIA_BATCH {
                 let pending = media.pending_unit.take();
                 let retrying = pending.is_some();
-                let Some(unit) = pending.or_else(|| source.take_unit()) else {
-                    break;
-                };
+                let unit = pending
+                    .or_else(|| {
+                        let unit = media.sealing_units.pop_front()?;
+                        media.sealing_counts[unit.info().codec.source().index()] -= 1;
+                        Some(unit)
+                    })
+                    .or_else(|| {
+                        let unit = source.take_unit()?;
+                        self.manual.share_unit(&unit);
+                        Some(unit)
+                    });
+                let Some(unit) = unit else { break };
                 match self.units.try_send((id, unit)) {
                     Ok(()) => {}
                     Err(TrySendError::Full((_, unit))) => {
@@ -1063,23 +1337,30 @@ impl Coordinator<'_> {
 
     fn poll_publication(&mut self) {
         if let Some(report) = self.publisher.receive() {
-            self.publication_in_flight = false;
-            self.publication_status = report.status;
-            match report.progress {
-                PublicationProgress::Accepted => {
-                    if self.publication_failed {
-                        self.signals.notify(Notice::PublicationRecovered, 1);
-                        self.publication_failed = false;
+            self.check_shutdown();
+            match report {
+                workers::PublicationReport::Polled(progress, status, event) => {
+                    self.publication_in_flight = false;
+                    self.publication_status = status;
+                    self.publication_progress(progress);
+                    if let Some(event) = event
+                        && !self.shutting_down
+                    {
+                        self.signals.notify_event(event);
+                        if !self.publication_failed {
+                            self.refresh_publication = Instant::now();
+                        }
                     }
-                    self.refresh_publication = Instant::now();
                 }
-                PublicationProgress::Retry => {
-                    self.signals.notify(Notice::PublicationFailed, 1);
-                    self.publication_failed = true;
-                    self.refresh_publication = Instant::now() + WORKER_RETRY;
+                workers::PublicationReport::Inspected(events) => {
+                    if !self.shutting_down {
+                        self.events_inspected(events);
+                    }
                 }
-                PublicationProgress::Idle => {
-                    self.refresh_publication = Instant::now() + STATUS_REFRESH;
+                workers::PublicationReport::Opened(file) => {
+                    if !self.shutting_down {
+                        self.event_media_opened(file);
+                    }
                 }
             }
         }
@@ -1087,9 +1368,28 @@ impl Coordinator<'_> {
             && !self.publication_in_flight
             && Instant::now() >= self.refresh_publication
         {
-            self.publisher.send(());
+            self.publisher.send(workers::PublicationOperation::Poll);
             self.publication_in_flight = true;
         }
+    }
+
+    fn publication_progress(&mut self, progress: PublicationProgress) {
+        self.refresh_publication = Instant::now()
+            + match progress {
+                PublicationProgress::Accepted => {
+                    if self.publication_failed {
+                        self.signals.notify(Notice::PublicationRecovered, 1);
+                        self.publication_failed = false;
+                    }
+                    Duration::ZERO
+                }
+                PublicationProgress::Retry => {
+                    self.signals.notify(Notice::PublicationFailed, 1);
+                    self.publication_failed = true;
+                    WORKER_RETRY
+                }
+                PublicationProgress::Idle => STATUS_REFRESH,
+            };
     }
 }
 

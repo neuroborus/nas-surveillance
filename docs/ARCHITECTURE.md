@@ -3,12 +3,13 @@
 ## Status
 
 The Rust library coordinates typed control, SQLite intent, supervised capture
-and grayscale detection. It provides bounded A/V history, incident staging,
+and grayscale detection. It provides authorized event lookup and media
+handoff, manual photos and clips, bounded A/V history, incident staging,
 recoverable MP4 publication, the hosted Telegram transport and video
 preparation. Offline service tests exercise the coordinator with fake sources
-and ports and real SQLite. Production recorder and archive worker
-composition, Telegram command and delivery wiring, deployment and target
-acceptance remain pending.
+and ports and real SQLite. The production entry point, recorder and archive
+worker composition, Telegram command and reply bridge, storage delivery
+integration, deployment and target acceptance remain pending.
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
@@ -96,9 +97,9 @@ reports cannot affect a replacement session.
 ### Service coordinator
 
 `Service` owns the orchestrator and runs one coordinator thread with separate
-SQLite, capture start/stop, recorder and publication workers. Startup restores
-committed intent and confirms all workers have started before returning a
-control handle. Partial thread startup closes the worker mailboxes and joins
+SQLite, capture start/stop, recorder, publication and manual media workers.
+Startup restores committed intent and confirms all workers have started before
+returning a control handle. Partial thread startup closes the worker mailboxes and joins
 the workers that started before returning a typed error. A trusted transport
 submits typed arm, disarm and status requests with verified identities. The
 coordinator applies the core's exact-pair policy and rechecks the requester
@@ -130,8 +131,12 @@ orchestrator. Microphone exhaustion leaves video operational.
 The recorder handoff holds one full capture backlog of video fragments and
 AAC units. The coordinator holds one pending unit when the handoff fills,
 signals pressure and pauses dequeueing. Capture applies its existing queue
-and scratch limits while the handoff is stalled. Intake also pauses during
-sealing and teardown. Detector activation supplies the trigger time on the
+and scratch limits while the handoff is stalled. During ordinary sealing, an
+active manual collector still receives new units. Recorder copies wait in
+publication order in a separate queue with the same per-track limits as
+capture. Overflow drops the incoming recorder copy for that track and reports
+pressure. The sealing recording consumes only its previously accepted input.
+Intake stops during teardown. Detector activation supplies the trigger time on the
 capture session's monotonic timeline. An active recorder write failure
 reports its recording identifier, stops input to that recording and starts
 sealing without waiting for stabilization. Each recording's first write
@@ -165,8 +170,62 @@ Startup, shutdown, failure, recovery and pressure notices coalesce by kind
 and configured destination until the transport takes them. The latest
 occurrence determines the pending notice's position.
 
-Manual capture, event lookup, media delivery and production adapters remain
-pending. Recording operation identifiers are local to the orchestrator.
+The publication worker also checks event media availability and opens the
+published revision requested by the service. It reports preview readiness
+while recording is active and reports finalized recording metadata separately.
+Each configured destination has a best-effort queue of 32 event notices.
+The queue drops the oldest notice when full. Durable automatic delivery stays
+at the downstream owner. Recording operation identifiers are local to the
+orchestrator.
+
+### Manual capture
+
+One manual slot covers capture, output and delivery. A disarmed snapshot uses
+temporary video-only acquisition. A disarmed clip also starts configured
+audio. Both bypass the detector and leave desired intent unchanged. Physical
+manual capture uses the same V4L2 timestamp gate, selected VA-API path and
+bounded fallback as surveillance. If arm commits while a manual request owns
+the source, the coordinator cancels the request and waits for confirmed release
+before starting surveillance.
+
+Armed requests share the existing capture consumer and the recorder keeps
+its original input. Manual capture uses eight queued loans and one active loan
+with a combined page charge capped at the smaller of `scratch_bytes` and
+32 MiB. While a manual collector is active, new eligible capture units use
+anonymous kernel memory files. Only those files may be lent. Recorder leases
+for them remain charged to the normal capture budget until released. Manual
+loans then retain those pages under their own budget without occupying the
+configured scratch mount. An overflow fails the manual request and leaves
+the recorder handoff intact.
+Camera loss or a change of camera generation fences unfinished requests,
+including when a track reopens inside the same surveillance session.
+
+The media worker copies the needed fragments into anonymous memory-backed
+files, limited together to the smaller of `scratch_bytes` and 64 MiB.
+Temporary startup has the configured camera startup deadline. Capture allows
+two configured segment intervals, two output frame periods and one input
+frame period for pipeline lookahead, and 300 ms of timing margin. Clips
+receive five additional seconds. The worker selects the first eligible frame at or after
+the capture boundary for a full-resolution JPEG or a five-second MP4. It
+aligns continuous AAC to the camera clock, trimming or filling up to 300 ms
+at the edges. Missing or discontinuous audio yields an explicit degraded
+result with video only. A microphone reopen outside the selected window
+can leave a continuous run available for the full clip. Worker completion
+time settles the collection deadline and starts the ten-second FFmpeg
+assembly deadline. The coordinator allows one 50 ms interval to receive a
+collection report without extending capture. Captured input is released
+before assembly and a temporary source must confirm release
+before output is handed off. Armed capture remains available to the recorder.
+
+A single anonymous output is limited to the smallest of `scratch_bytes`,
+`video_max_bytes` and 32 MiB. These manual budgets are separate from the
+capture scratch budget. The output expires at the smaller of 30 seconds and
+`attempt_timeout_seconds` after handoff to the requester. A confirmed retryable
+failure retains the same payload for at most ten more seconds within that
+original lifetime. Delivery, terminal failure and ambiguous outcomes release
+it. Authorized disarm, shutdown, expiration and authorization loss revoke
+access and cancel the active attempt. The coordinator closes its output even
+if the transport is stalled and no receipt arrives.
 
 ## Durable state and event metadata
 
@@ -191,7 +250,12 @@ The adapter restores committed intent into the existing orchestrator before
 acquisition. A rejected write leaves the previous intent in effect and clears
 the pending operation so an authorized request can retry. The service's
 storage worker owns the synchronous connection and reports the transaction
-result with the original intent write identifier.
+result with the original intent write identifier. An admitted history read
+has its own command and report capacity on that worker. One event history
+or media-open request can be pending at a time. Intent commits and backlog
+polling retain their reserved slots. Shutdown settles the pending event
+ticket with a stopped result and discards late worker results, including
+any open file.
 
 One transaction assigns a durable incident ID and its initial part ID.
 Later parts join the same incident. IDs are monotonic within the database and
@@ -295,9 +359,12 @@ detector activity through the session lifecycle. Target calibration remains pend
 
 A `camera::Capture` starts a supervised session. V4L2 acquires the configured
 input mode, initially H.264 at 1920 × 1080 and 30 fps. A common decoded stream
-feeds the grayscale sampler and the H.264 encoder, initially at 15 fps. Real
-V4L2 H.264 uses VA-API decode when VA-API encoding and a render node are
-selected. Encoder frames stay on hardware surfaces. The detector branch
+feeds the H.264 encoder at the configured output cadence, initially 15 fps,
+and supplies the grayscale sampler while detection is enabled. Both modes
+require timestamped ingress and verified closed video before reporting ready.
+Surveillance also requires grayscale output. Real V4L2 H.264 uses VA-API
+decode when VA-API encoding and a render node are selected. Encoder frames
+stay on hardware surfaces. The detector branch
 selects frames by timestamp before scaling in VA-API and downloads only the
 detector-sized samples for grayscale conversion.
 
@@ -307,6 +374,9 @@ retain CPU decode. V4L2 MJPEG uses CPU decode. Auto selects software with
 no configured render node and falls back to software on a verified VA-API
 device initialization or encoder failure. Explicit modes keep their selected
 encoder. Source and timestamp faults take precedence over decode rejection.
+For video-only capture, a decode rejection starts a diagnostic drain of up to
+100 ms before the existing reopen. This leaves time for a higher-priority
+diagnostic and keeps the manual startup budget fixed.
 Decode rejection uses the existing process-loss event, and
 `CaptureSession::effective_video_path` exposes the verified decode and
 encode path once the current camera generation is running.
@@ -356,8 +426,10 @@ closed boundaries independently of queue and scratch pressure. Camera
 exhaustion ends acquisition. Audio exhaustion leaves the video timeline
 running. A consumer reads only the most recent unread grayscale sample.
 
-Production capture uses anonymous files in an existing service-owned
-`0700` tmpfs directory, held exclusively for the session. Provision it on a
+Production capture reserves an existing service-owned `0700` tmpfs directory
+exclusively for the session. It uses anonymous files on that mount for ordinary
+capture and independent kernel memory files for [manual loans](#manual-capture).
+Provision the mount on a
 size-bounded noexec tmpfs with swapping disabled for zero idle HDD video writes.
 Capture charges page-rounded use while units are open, queued or leased.
 The video queue uses the configured segment count. The audio queue uses that many segments'
@@ -571,14 +643,46 @@ and target throughput under concurrent capture and delivery remain pending.
 
 ## Replaceable interfaces
 
-Keep Telegram types, Bot API calls and its authorization mapping inside the
-adapter. Map verified actors and eligible routes into core policy inputs.
-Enforce authorization at core control and media boundaries for every
-adapter, including event lookup and delivery. Missing, invalid or
-unauthorized actor or route information must fail closed. Keep routing and retries from becoming
-capture or recording dependencies. The core lifecycle, storage and recording
-must be testable with a fake interface. Add another concrete interface only
-for an actual need.
+Keep Telegram types and Bot API calls inside the adapter. The adapter verifies
+both identifiers before supplying an actor and route to the core. Control,
+event history, manual capture, media opens and requester deliveries use the
+same fail-closed exact-pair policy. Replies go to the ticket for the originating requester.
+Recent events return up to 100 SQLite incidents with UTC trigger timestamps.
+The publication port supplies preview availability and finalized recording
+availability and total duration. Incident metadata remains visible to
+authorized requesters when the media is missing.
+
+The coordinator rechecks requester authorization after asynchronous SQLite
+and publication work and at media opening and handoff. An opaque handle
+expires after 60 seconds and is scoped to the service instance, recipient
+and published revision. The publication port opens the exact current revision
+as a read-only file. An unavailable or replaced revision cannot be served
+through that handle.
+
+An adapter separately verifies a configured automatic destination before
+taking event notices, starting a media handoff or reporting a receipt.
+Automatic authorization confers no control rights. An event notice includes
+the incident ID, trigger timestamp, which output became ready or finalized,
+and the publication availability observed for each output.
+
+A delivery handoff issues an attempt ID for the authorized requester pair or
+automatic destination. The service tracks up to 16 concurrent event attempts
+and allows one active attempt per recipient, event and media kind. Receipt
+eligibility ends at the configured delivery attempt timeout or when a matching
+receipt settles that attempt. Transport owns the transfer and any durable
+retry policy. Delivered, retryable, terminal and ambiguous outcomes are
+reported through the delivery reply independently of recording and acquisition.
+The core lifecycle, storage and recording can run with a fake interface.
+
+Manual handles are scoped to a service instance and the verified requester
+pair. The coordinator rechecks that pair at completion, open, send and retry.
+A send issues a revocable reader and an attempt ID that is specific to the
+request and that send. Adapters must abort a transfer when its reader is
+cancelled, including during stalled outbound I/O. A trusted adapter can
+report loss of verification for an exact requester pair. Revocation applies
+for the service lifetime, invalidates the reader immediately and wakes the
+coordinator to cancel capture or reclaim output. Only a receipt for the
+current attempt from that same pair can settle it.
 
 ## Decisions requiring evidence
 

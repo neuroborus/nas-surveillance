@@ -814,3 +814,436 @@ fn stalled_consumer_and_scratch_pressure_allow_restart() {
     }
     restarted.stop().unwrap();
 }
+
+mod manual {
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
+
+    use nas_surveillance::{
+        camera::MediaLease,
+        config::Settings,
+        orchestrator::{
+            ActorId, Command, ControlOrigin, DesiredState, EffectOutcome, RecordingId,
+            RecordingWriteError, RouteId, SessionId,
+        },
+        service::{
+            Control, DeliveryOutcome, ManualAudio, ManualCommand, ManualKind, ManualMedia,
+            ManualReply, Publication, PublicationProgress, PublicationStatus, Recorder,
+            RecorderInput, RecorderStart, RecordingStatus, Reply, RequestTicket, Service,
+            ServiceStatus,
+        },
+    };
+
+    use super::{Duration, Instant, SyntheticInput, TrackState, thread, tool};
+
+    const ORIGIN: ControlOrigin = ControlOrigin {
+        actor: Some(ActorId(1)),
+        route: Some(RouteId(2)),
+    };
+    const TIMEOUT: Duration = Duration::from_secs(16);
+
+    struct StateDir(PathBuf);
+
+    impl StateDir {
+        fn settings(&self, audio: bool) -> Settings {
+            self.settings_with(audio, &[])
+        }
+
+        fn settings_with(&self, audio: bool, changes: &[(&str, &str)]) -> Settings {
+            let mut overrides = vec![
+                ("/data/state", self.0.to_str().unwrap()),
+                ("\nfps = 5", "\nfps = 15"),
+                ("confirmation_ms = 200", "confirmation_ms = 80"),
+            ];
+            if !audio {
+                overrides.push(("enabled = true", "enabled = false"));
+            }
+            overrides.extend_from_slice(changes);
+            super::settings(&overrides)
+        }
+    }
+
+    impl Drop for StateDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[derive(Default)]
+    struct Recording {
+        writes: AtomicUsize,
+        video_units: AtomicUsize,
+    }
+
+    struct Sink(Arc<Recording>, bool);
+
+    impl Recorder for Sink {
+        fn observe(
+            &mut self,
+            _: SessionId,
+            unit: MediaLease,
+        ) -> Result<RecorderInput, RecordingWriteError> {
+            // Validate that the recorder's copy can still read the scratch unit.
+            assert_eq!(unit.read_at(0, &mut [0]).unwrap(), 1);
+            if matches!(
+                unit.info().codec,
+                nas_surveillance::camera::Codec::H264 { .. }
+            ) {
+                self.0.video_units.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(if self.1 {
+                self.0.writes.fetch_add(1, Ordering::Relaxed);
+                RecorderInput::Written
+            } else {
+                RecorderInput::Buffered
+            })
+        }
+
+        fn start(&mut self, _: RecordingId, _: Duration, _: &AtomicBool) -> RecorderStart {
+            self.1 = true;
+            RecorderStart::Started
+        }
+
+        fn capacity_available(&mut self, _: SessionId) -> bool {
+            true
+        }
+
+        fn finalize(&mut self, _: RecordingId) -> EffectOutcome {
+            self.1 = false;
+            EffectOutcome::Succeeded
+        }
+
+        fn release(&mut self, _: SessionId) {}
+    }
+
+    struct IdlePublication;
+
+    impl Publication for IdlePublication {
+        fn publish_next(&mut self, _: &AtomicBool) -> PublicationProgress {
+            PublicationProgress::Idle
+        }
+
+        fn status(&mut self, _: &AtomicBool) -> PublicationStatus {
+            PublicationStatus::default()
+        }
+    }
+
+    fn result<T>(ticket: RequestTicket<T>) -> T {
+        let reply = ticket.wait(TIMEOUT).unwrap();
+        assert_eq!(reply.requester, ORIGIN);
+        reply.result
+    }
+
+    fn status(control: &Control) -> ServiceStatus {
+        let Reply::Status(status) = result(control.submit(ORIGIN, Command::Status).unwrap()) else {
+            panic!("expected status");
+        };
+        status
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !condition() {
+            assert!(Instant::now() < deadline, "synthetic service timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn captured(reply: ManualReply) -> ManualMedia {
+        let ManualReply::Captured(media) = reply else {
+            panic!("expected capture")
+        };
+        media
+    }
+
+    fn take_media(control: &Control, media: ManualMedia, recording: Option<&Recording>) -> Vec<u8> {
+        let ManualReply::Delivery {
+            attempt, reader, ..
+        } = result(
+            control
+                .submit_manual(ORIGIN, ManualCommand::BeginDelivery(media.handle))
+                .unwrap(),
+        )
+        .unwrap()
+        else {
+            panic!("expected delivery");
+        };
+        if let Some(recording) = recording {
+            let writes = recording.writes.load(Ordering::Relaxed);
+            wait_for(|| recording.writes.load(Ordering::Relaxed) > writes);
+            assert!(!reader.is_cancelled());
+        }
+        let mut bytes = vec![0; media.bytes as usize];
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let count = reader.read_at(offset as u64, &mut bytes[offset..]).unwrap();
+            assert_ne!(count, 0);
+            offset += count;
+        }
+        let outcome = DeliveryOutcome::Delivered;
+        assert!(matches!(
+            result(
+                control
+                    .submit_manual(ORIGIN, ManualCommand::Report(attempt, outcome))
+                    .unwrap()
+            ),
+            Ok(ManualReply::DeliveryReported(DeliveryOutcome::Delivered))
+        ));
+        assert!(reader.is_cancelled());
+        bytes
+    }
+
+    fn assert_marker_alignment(bytes: &[u8]) {
+        let frames = tool(
+            "ffmpeg",
+            &[
+                "-v", "error", "-i", "pipe:0", "-map", "0:v", "-pix_fmt", "gray", "-f", "rawvideo",
+                "pipe:1",
+            ],
+            bytes,
+        );
+        let samples = tool(
+            "ffmpeg",
+            &[
+                "-v", "error", "-i", "pipe:0", "-map", "0:a", "-ac", "1", "-ar", "16000", "-f",
+                "s16le", "pipe:1",
+            ],
+            bytes,
+        );
+        let flashes = rising_edges(
+            frames
+                .as_chunks::<{ 160 * 90 }>()
+                .0
+                .iter()
+                .map(|frame| frame[0] > 180),
+            15,
+        );
+        let tones = rising_edges(
+            samples.as_chunks::<320>().0.iter().map(|block| {
+                block
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|&s| i16::from_le_bytes(s).unsigned_abs() > 3000)
+            }),
+            100,
+        );
+        let flashes: Vec<_> = flashes
+            .into_iter()
+            .filter(|time| (0.25..4.75).contains(time))
+            .collect();
+        assert!(flashes.len() >= 4, "{flashes:?}");
+        for flash in flashes {
+            assert!(
+                tones.iter().any(|tone| (flash - tone).abs() < 0.14),
+                "{flash}, {tones:?}"
+            );
+        }
+    }
+
+    fn rising_edges(active: impl Iterator<Item = bool>, rate: u32) -> Vec<f64> {
+        let mut previous = false;
+        active
+            .enumerate()
+            .filter_map(|(index, active)| {
+                let rising = active && !previous;
+                previous = active;
+                rising.then_some(index as f64 / f64::from(rate))
+            })
+            .collect()
+    }
+
+    fn clip(control: &Control, root: &StateDir, audio: ManualAudio) {
+        let media = captured(
+            result(
+                control
+                    .submit_manual(ORIGIN, ManualCommand::Capture(ManualKind::Clip))
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(media.audio, audio);
+        let bytes = take_media(control, media, None);
+        let path = root.0.join("probe.mp4");
+        fs::write(&path, &bytes).unwrap();
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,width,height,start_time,duration",
+                "-of",
+                "compact=p=1:nk=0",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(probe.status.success());
+        let fields = String::from_utf8(probe.stdout).unwrap();
+        let video = fields
+            .lines()
+            .find(|line| line.contains("codec_name=h264"))
+            .unwrap();
+        assert!(video.contains("width=160|height=90"), "{fields}");
+        assert!(
+            video.contains("start_time=0.000000|duration=5.000000"),
+            "{fields}"
+        );
+        let aac = fields.lines().find(|line| line.contains("codec_name=aac"));
+        if audio == ManualAudio::Synchronized {
+            let aac = aac.unwrap();
+            assert!(aac.contains("start_time=0.000000"), "{fields}");
+            let length: f64 = aac.split("duration=").nth(1).unwrap().parse().unwrap();
+            assert!((5.0..=5.065).contains(&length), "{fields}");
+            assert_marker_alignment(&bytes);
+        } else {
+            assert!(aac.is_none(), "{fields}");
+        }
+        tool(
+            "ffmpeg",
+            &["-v", "error", "-xerror", "-i", "pipe:0", "-f", "null", "-"],
+            &bytes,
+        );
+    }
+
+    fn snapshot(control: &Control, recording: Option<&Recording>) {
+        let disarmed = recording.is_none();
+        let ticket = control
+            .submit_manual(ORIGIN, ManualCommand::Capture(ManualKind::Snapshot))
+            .unwrap();
+        if disarmed {
+            wait_for(|| {
+                let state = status(control);
+                if state.camera == TrackState::Running {
+                    assert_eq!(state.microphone, TrackState::Disabled);
+                    assert_eq!(state.lifecycle.desired, DesiredState::Disarmed);
+                    return true;
+                }
+                false
+            });
+        }
+        let media = captured(result(ticket).unwrap());
+        assert_eq!(media.kind, ManualKind::Snapshot);
+        assert_eq!(media.audio, ManualAudio::NotRequested);
+        if disarmed {
+            assert_eq!(status(control).camera, TrackState::Stopped);
+        }
+        let bytes = take_media(control, media, recording);
+        // JPEG decodes to exactly one full-resolution frame.
+        let pixels = tool(
+            "ffmpeg",
+            &[
+                "-v", "error", "-xerror", "-i", "pipe:0", "-pix_fmt", "gray", "-f", "rawvideo",
+                "pipe:1",
+            ],
+            &bytes,
+        );
+        assert_eq!(pixels.len(), 160 * 90);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn manual_snapshot_after_one_fps_frame_boundary() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("synthetic-manual-slow-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        let root = StateDir(path);
+        let recording = Arc::new(Recording::default());
+        let service = Service::start_synthetic(
+            root.settings_with(
+                false,
+                &[
+                    ("input_fps = 30", "input_fps = 1"),
+                    ("output_fps = 15", "output_fps = 1"),
+                    ("\nfps = 15", "\nfps = 1"),
+                    ("confirmation_ms = 80", "confirmation_ms = 1000"),
+                    ("startup_timeout_seconds = 3", "startup_timeout_seconds = 6"),
+                ],
+            ),
+            Sink(Arc::clone(&recording), false),
+            IdlePublication,
+            SyntheticInput::default(),
+        )
+        .unwrap();
+        let control = service.control();
+        assert_eq!(
+            result(control.submit(ORIGIN, Command::Arm).unwrap()),
+            Reply::Acknowledged(DesiredState::Armed)
+        );
+        // A fragment is released when a later frame closes it. Submit just
+        // after that boundary and require a fresh frame, not queued history.
+        wait_for(|| recording.video_units.load(Ordering::Relaxed) != 0);
+        thread::sleep(Duration::from_millis(100));
+        let media = captured(
+            result(
+                control
+                    .submit_manual(ORIGIN, ManualCommand::Capture(ManualKind::Snapshot))
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        assert!(!take_media(&control, media, None).is_empty());
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and FFprobe"]
+    fn manual_service_uses_synthetic_source_and_keeps_recording() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("synthetic-manual-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        let root = StateDir(path);
+        let recording = Arc::new(Recording::default());
+        let service = Service::start_synthetic(
+            root.settings(true),
+            Sink(Arc::clone(&recording), false),
+            IdlePublication,
+            SyntheticInput::default(),
+        )
+        .unwrap();
+        let control = service.control();
+        snapshot(&control, None);
+        clip(&control, &root, ManualAudio::Synchronized);
+        assert_eq!(status(&control).camera, TrackState::Stopped);
+        assert_eq!(recording.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            result(control.submit(ORIGIN, Command::Arm).unwrap()),
+            Reply::Acknowledged(DesiredState::Armed)
+        );
+        wait_for(|| status(&control).recording == RecordingStatus::Active);
+        let writes = recording.writes.load(Ordering::Relaxed);
+        snapshot(&control, Some(&recording));
+        clip(&control, &root, ManualAudio::Synchronized);
+        assert!(recording.writes.load(Ordering::Relaxed) > writes);
+        assert_eq!(status(&control).recording, RecordingStatus::Active);
+        service.shutdown().unwrap();
+
+        // Start a fresh coordinator on the same SQLite intent with audio disabled.
+        let service = Service::start_synthetic(
+            root.settings(false),
+            Sink(Arc::clone(&recording), false),
+            IdlePublication,
+            SyntheticInput::default(),
+        )
+        .unwrap();
+        let control = service.control();
+        wait_for(|| status(&control).recording == RecordingStatus::Active);
+        clip(&control, &root, ManualAudio::Degraded);
+        assert_eq!(
+            result(control.submit(ORIGIN, Command::Disarm).unwrap()),
+            Reply::Acknowledged(DesiredState::Disarmed)
+        );
+        wait_for(|| status(&control).camera == TrackState::Stopped);
+        clip(&control, &root, ManualAudio::Degraded);
+        service.shutdown().unwrap();
+    }
+}

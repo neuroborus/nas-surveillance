@@ -36,6 +36,14 @@ impl Fixture {
     }
 
     fn settings(&self) -> Settings {
+        self.settings_with_routes("2001, 2002")
+    }
+
+    fn settings_with_routes(&self, routes: &str) -> Settings {
+        self.settings_with_delivery(routes, 120)
+    }
+
+    fn settings_with_delivery(&self, routes: &str, attempt_seconds: u32) -> Settings {
         Settings::parse(
             &include_str!("../../config.example.toml")
                 .replace("/data/", &format!("{}/", self.0.display()))
@@ -43,12 +51,19 @@ impl Fixture {
                     "control = []",
                     "control = [{ actor = 1001, route = 2001 }, { actor = 1002, route = 2002 }]",
                 )
-                .replace("delivery_routes = []", "delivery_routes = [2001, 2002]")
+                .replace(
+                    "delivery_routes = []",
+                    &format!("delivery_routes = [{routes}]"),
+                )
                 .replace(
                     "startup_timeout_seconds = 15",
                     "startup_timeout_seconds = 2",
                 )
-                .replace("pending_parts = 16", "pending_parts = 1"),
+                .replace("pending_parts = 16", "pending_parts = 1")
+                .replace(
+                    "attempt_timeout_seconds = 120",
+                    &format!("attempt_timeout_seconds = {attempt_seconds}"),
+                ),
         )
         .unwrap()
     }
@@ -132,6 +147,8 @@ struct SourceState {
     gray: Option<GraySample>,
     events: VecDeque<CaptureEvent>,
     units: usize,
+    manual_units: VecDeque<MediaLease>,
+    empty_unit_gate: Option<Receiver<()>>,
     stop_failures: usize,
 }
 
@@ -157,6 +174,8 @@ impl TestSource {
                 gray: None,
                 events: VecDeque::new(),
                 units: 0,
+                manual_units: VecDeque::new(),
+                empty_unit_gate: None,
                 stop_failures: 0,
             })),
             effects,
@@ -228,7 +247,15 @@ impl SourceSession for TestSource {
 
     fn take_unit(&self) -> Option<MediaLease> {
         let mut state = self.state.lock().unwrap();
+        if let Some(unit) = state.manual_units.pop_front() {
+            return Some(unit);
+        }
         if state.units == 0 {
+            let gate = state.empty_unit_gate.take();
+            drop(state);
+            if let Some(gate) = gate {
+                let _ = gate.recv_timeout(WAIT);
+            }
             return None;
         }
         state.units -= 1;
@@ -280,6 +307,7 @@ struct TestRecorder {
     parts: VecDeque<EventPart>,
     backlog: Arc<Mutex<VecDeque<EventPart>>>,
     stall_start: bool,
+    seal_gate: Option<Receiver<()>>,
     finish_start: Option<Arc<AtomicBool>>,
     capacity: Option<Arc<AtomicBool>>,
     starts: Arc<Mutex<Vec<(RecordingId, Duration)>>>,
@@ -298,6 +326,9 @@ impl Recorder for TestRecorder {
             assert_eq!(unit.read_at(0, &mut [0]).unwrap(), 1);
         }
         self.effects.add("unit");
+        if matches!(unit.info().codec, crate::camera::Codec::H264 { .. }) {
+            self.effects.add("video_unit");
+        }
         if self.active {
             self.writes
                 .pop_front()
@@ -347,6 +378,10 @@ impl Recorder for TestRecorder {
 
     fn finalize(&mut self, _: RecordingId) -> EffectOutcome {
         self.active = false;
+        if let Some(gate) = self.seal_gate.take() {
+            self.effects.add("sealing");
+            gate.recv_timeout(WAIT).unwrap();
+        }
         if let Some(part) = self.parts.pop_front() {
             self.backlog.lock().unwrap().push_back(part);
         }
@@ -393,7 +428,7 @@ impl Publication for TestPublication {
 fn launch(
     fixture: &Fixture,
     recorder: TestRecorder,
-    publication: TestPublication,
+    publication: impl Publication,
     release: Option<Arc<AtomicBool>>,
 ) -> (Service, Transport, Receiver<TestSource>) {
     let effects = recorder.effects.clone();
@@ -402,7 +437,7 @@ fn launch(
         fixture.settings(),
         recorder,
         publication,
-        move |_, _| {
+        move |_, _, _| {
             let source = TestSource::new(effects.clone(), release.clone());
             effects.add("open");
             opened.send(source.clone()).unwrap();
@@ -540,7 +575,7 @@ fn calibration_deadline_counts_time_before_the_coordinator_observes_video() {
         fixture.settings(),
         TestRecorder::default(),
         TestPublication::default(),
-        move |_, _| {
+        move |_, _, _| {
             let source = TestSource::new(effects.clone(), None);
             if first {
                 // Video was ready at zero, but the coordinator has yet to see it.
@@ -578,19 +613,23 @@ fn shutdown_rejects_a_queued_open_before_source_admission() {
 
     thread::scope(|scope| {
         let (worker, port) = worker();
-        worker.send(SourceOperation::Open(id, Arc::new(AtomicBool::new(false))));
+        worker.send(SourceOperation::Open(
+            SourceOwner::Surveillance(id),
+            SourceMode::Surveillance,
+            Arc::new(AtomicBool::new(false)),
+        ));
         shutdown.store(true, Ordering::Release);
         scope.spawn(|| {
             workers::source(
                 port,
                 &settings,
-                |_, _| panic!("shutdown must prevent opening capture"),
+                |_, _, _| panic!("shutdown must prevent opening capture"),
                 &shutdown,
             );
         });
         assert!(matches!(
             eventually(|| worker.receive()),
-            SourceReport::Opened(completed, None) if completed == id
+            SourceReport::Opened(SourceOwner::Surveillance(completed), None) if completed == id
         ));
     });
 }
@@ -607,7 +646,7 @@ fn blocked_write_keeps_status_and_shutdown_live_at_reply_capacity() {
         fixture.settings(),
         TestRecorder::default(),
         TestPublication::default(),
-        move |_, _| {
+        move |_, _, _| {
             opened.fetch_add(1, Ordering::Relaxed);
             Err(CaptureError::WorkerStart)
         },
@@ -702,7 +741,7 @@ fn blocked_write_keeps_status_and_shutdown_live_at_reply_capacity() {
 #[test]
 fn full_ingress_rejects_before_accepting_and_shutdown_has_no_queue_slot() {
     let (commands, requests) = mpsc::sync_channel(INGRESS);
-    let signals = Arc::new(Signals::new(&[RouteId(2002)]));
+    let signals = Arc::new(Signals::new(&[RouteId(2002)], &[]));
     let control = Control {
         commands,
         signals,
@@ -724,7 +763,7 @@ fn full_ingress_rejects_before_accepting_and_shutdown_has_no_queue_slot() {
     assert!(
         requests
             .iter()
-            .all(|request| request.command == Command::Status)
+            .all(|request| matches!(request, Request::Control(Command::Status, _)))
     );
     assert_eq!(control.take_notification().unwrap().occurrences, 3);
     assert!(control.take_notification().is_none());
@@ -948,19 +987,19 @@ fn short_reopen_restarts_motion_confirmation() {
 
 #[test]
 fn terminal_camera_loss_prevents_restart_after_sealing() {
-    check_recording_restart(false);
+    thread::scope(|scope| check_recording_restart(scope, false));
 }
 
 #[test]
 fn terminal_camera_loss_prevents_restart_after_failed_start() {
-    check_recording_restart(true);
+    thread::scope(|scope| check_recording_restart(scope, true));
 }
 
-fn check_recording_restart(fail_start: bool) {
+fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fail_start: bool) {
     for camera_lost in [false, true] {
         let fixture = Fixture::new();
         let settings = fixture.settings();
-        let signals = Signals::new(settings.delivery_routes());
+        let signals = Signals::new(settings.delivery_routes(), settings.control_origins());
         let (storage, _storage_port) = worker();
         let (source, source_port) = worker();
         let (recorder, recorder_port) = worker();
@@ -980,6 +1019,15 @@ fn check_recording_restart(fail_start: bool) {
             publisher,
             units,
             pending_intent: None,
+            events: Events::new(&settings),
+            manual: manual::start(
+                &settings,
+                scope,
+                manual::Ffmpeg {
+                    bitrate_kbps: settings.recording().bitrate_kbps,
+                },
+            )
+            .unwrap(),
             last_event: &last_event,
             media: None,
             retry: None,
@@ -993,7 +1041,9 @@ fn check_recording_restart(fail_start: bool) {
             shutting_down: false,
         };
         coordinator.dispatch(initial);
-        let SourceOperation::Open(session, _) = source_port.commands.try_recv().unwrap() else {
+        let SourceOperation::Open(SourceOwner::Surveillance(session), SourceMode::Surveillance, _) =
+            source_port.commands.try_recv().unwrap()
+        else {
             panic!("expected source acquisition");
         };
         let source = TestSource::new(Effects::default(), None);
@@ -1001,7 +1051,7 @@ fn check_recording_restart(fail_start: bool) {
             source_port
                 .reports
                 .try_send(SourceReport::Opened(
-                    session,
+                    SourceOwner::Surveillance(session),
                     Some(Box::new(source.clone())),
                 ))
                 .is_ok()
@@ -1208,7 +1258,7 @@ fn stalled_scratch_read_leaves_status_and_shutdown_responsive() {
             ..TestRecorder::default()
         },
         TestPublication::default(),
-        move |_, _| Ok(Box::new(capture.take().unwrap())),
+        move |_, _, _| Ok(Box::new(capture.take().unwrap())),
         |storage, write| storage.commit_intent(write.desired()),
     )
     .unwrap();
@@ -1260,7 +1310,7 @@ fn startup_audio_backlog_reaches_recorder_without_pressure() {
 
 #[test]
 fn coalesced_health_notices_follow_latest_transition_order() {
-    let signals = Signals::new(&[RouteId(1), RouteId(2)]);
+    let signals = Signals::new(&[RouteId(1), RouteId(2)], &[]);
     let failure = Notice::TrackFailed(Source::Camera, SourceFailure::Timeout);
     let recovery = Notice::TrackRecovered(Source::Camera);
     signals.notify(failure, 1);
@@ -1379,5 +1429,1290 @@ fn active_write_failure_seals_without_stabilization() {
             );
         }
     }
+    service.shutdown().unwrap();
+}
+
+#[derive(Default)]
+struct PublishedEvents {
+    readiness: VecDeque<ReadyEvent>,
+    availability: std::collections::HashMap<crate::storage::IncidentId, EventAvailability>,
+}
+
+struct EventPublication {
+    state: Arc<Mutex<PublishedEvents>>,
+    effects: Effects,
+    file: PathBuf,
+    unblock_open: Option<Arc<AtomicBool>>,
+}
+
+impl Publication for EventPublication {
+    fn publish_next(&mut self, _: &AtomicBool) -> PublicationProgress {
+        PublicationProgress::Idle
+    }
+
+    fn status(&mut self, _: &AtomicBool) -> PublicationStatus {
+        PublicationStatus::default()
+    }
+
+    fn take_ready_event(&mut self, _: &AtomicBool) -> Option<ReadyEvent> {
+        self.state.lock().unwrap().readiness.pop_front()
+    }
+
+    fn event_availability(
+        &mut self,
+        event: crate::storage::IncidentId,
+        _: &AtomicBool,
+    ) -> EventAvailability {
+        self.effects.add("inspect");
+        self.state
+            .lock()
+            .unwrap()
+            .availability
+            .get(&event)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn open_event_media(
+        &mut self,
+        media: EventMedia,
+        _: &AtomicBool,
+    ) -> io::Result<Option<fs::File>> {
+        self.effects.add("open_event");
+        if let Some(unblock) = &self.unblock_open {
+            eventually(|| unblock.load(Ordering::Acquire).then_some(()));
+        }
+        let state = self.state.lock().unwrap();
+        if state
+            .availability
+            .get(&media.event)
+            .and_then(|event| event.revision(media.kind))
+            == Some(media.revision)
+        {
+            fs::File::open(&self.file).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl EventPublication {
+    fn new(fixture: &Fixture) -> Self {
+        let file = fixture.0.join("published");
+        fs::write(&file, b"synthetic published media").unwrap();
+        Self {
+            state: Default::default(),
+            effects: Effects::default(),
+            file,
+            unblock_open: None,
+        }
+    }
+}
+
+fn events_reply(
+    control: &Control,
+    origin: ControlOrigin,
+    command: EventCommand,
+) -> Result<EventReply, EventError> {
+    let reply = control
+        .submit_event(origin, command)
+        .unwrap()
+        .wait(WAIT)
+        .unwrap();
+    assert_eq!(reply.requester, origin);
+    reply.result
+}
+
+fn automatic_reply(
+    control: &Control,
+    route: Option<RouteId>,
+    command: DeliveryCommand,
+) -> Result<EventReply, EventError> {
+    let reply = control
+        .submit_automatic_delivery(route, command)
+        .unwrap()
+        .wait(WAIT)
+        .unwrap();
+    assert_eq!(reply.requester, ControlOrigin { actor: None, route });
+    reply.result
+}
+
+fn seed_incident(storage: &mut Storage, triggered_at_ms: i64) -> Incident {
+    Incident {
+        id: storage.start_incident(triggered_at_ms).unwrap().incident,
+        triggered_at_ms,
+    }
+}
+
+#[test]
+fn events_history_is_bounded_and_only_grants_available_requester_media() {
+    let fixture = Fixture::new();
+    let mut storage = Storage::open(&fixture.settings()).unwrap();
+    let incidents: Vec<_> = (0..105).map(|i| seed_incident(&mut storage, i)).collect();
+    let incident = *incidents.last().unwrap();
+    let publication = EventPublication::new(&fixture);
+    let state = Arc::clone(&publication.state);
+    let effects = publication.effects.clone();
+    state.lock().unwrap().availability.insert(
+        incident.id,
+        EventAvailability {
+            preview_revision: Some(1),
+            recording: Some(FinalizedRecording {
+                total_duration: Duration::from_secs(8),
+                revision: None,
+            }),
+        },
+    );
+    let (service, Transport(control), _) =
+        launch(&fixture, TestRecorder::default(), publication, None);
+    let Ok(EventReply::Recent(events)) = events_reply(&control, ALICE, EventCommand::Recent) else {
+        panic!("expected history");
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.incident)
+            .collect::<Vec<_>>(),
+        incidents.into_iter().rev().take(100).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        events[0].recording,
+        Some(RecordingSummary {
+            total_duration: Duration::from_secs(8),
+            media: None,
+        })
+    );
+    assert!(
+        events[1..]
+            .iter()
+            .all(|event| event.preview.is_none() && event.recording.is_none())
+    );
+    let handle = events[0].preview.unwrap();
+
+    let denied = [
+        (
+            ControlOrigin {
+                actor: None,
+                route: ALICE.route,
+            },
+            Denial::MissingActor,
+        ),
+        (
+            ControlOrigin {
+                actor: ALICE.actor,
+                route: None,
+            },
+            Denial::MissingRoute,
+        ),
+        (
+            ControlOrigin {
+                actor: Some(crate::orchestrator::ActorId(0)),
+                route: ALICE.route,
+            },
+            Denial::InvalidActor,
+        ),
+        (
+            ControlOrigin {
+                actor: ALICE.actor,
+                route: Some(RouteId(0)),
+            },
+            Denial::InvalidRoute,
+        ),
+        (
+            ControlOrigin {
+                actor: ALICE.actor,
+                route: BOB.route,
+            },
+            Denial::Unauthorized,
+        ),
+    ];
+    for (origin, denial) in denied {
+        for command in [
+            EventCommand::Recent,
+            EventCommand::Open(handle),
+            EventCommand::Delivery(DeliveryCommand::Begin(handle)),
+        ] {
+            assert!(matches!(events_reply(&control, origin, command),
+                Err(EventError::Denied(actual)) if actual == denial));
+        }
+    }
+    assert!(matches!(
+        events_reply(&control, BOB, EventCommand::Open(handle)),
+        Err(EventError::StaleHandle)
+    ));
+    assert!(matches!(
+        automatic_reply(&control, ALICE.route, DeliveryCommand::Begin(handle)),
+        Err(EventError::StaleHandle)
+    ));
+    assert_eq!(effects.count("inspect"), 100);
+    assert_eq!(effects.count("open_event"), 0);
+    assert_eq!(storage.restore_intent().unwrap(), DesiredState::Disarmed);
+
+    let Ok(EventReply::Opened(mut file)) =
+        events_reply(&control, ALICE, EventCommand::Open(handle))
+    else {
+        panic!("expected the published file");
+    };
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+    assert_eq!(bytes, b"synthetic published media");
+
+    let Ok(EventReply::Delivery { attempt, .. }) = events_reply(
+        &control,
+        ALICE,
+        EventCommand::Delivery(DeliveryCommand::Begin(handle)),
+    ) else {
+        panic!("expected requester-bound delivery");
+    };
+    let receipt =
+        EventCommand::Delivery(DeliveryCommand::Report(attempt, DeliveryOutcome::Ambiguous));
+    assert!(matches!(
+        events_reply(&control, BOB, receipt),
+        Err(EventError::StaleAttempt)
+    ));
+    assert!(matches!(
+        events_reply(&control, ALICE, receipt),
+        Ok(EventReply::DeliveryReported {
+            outcome: DeliveryOutcome::Ambiguous,
+            ..
+        })
+    ));
+
+    state
+        .lock()
+        .unwrap()
+        .availability
+        .get_mut(&incident.id)
+        .unwrap()
+        .preview_revision = Some(2);
+    assert!(matches!(
+        events_reply(&control, ALICE, EventCommand::Open(handle)),
+        Err(EventError::Unavailable)
+    ));
+    service.shutdown().unwrap();
+
+    let publication = EventPublication::new(&fixture);
+    let effects = publication.effects.clone();
+    let (service, Transport(control), _) =
+        launch(&fixture, TestRecorder::default(), publication, None);
+    assert!(matches!(
+        events_reply(&control, ALICE, EventCommand::Open(handle)),
+        Err(EventError::StaleHandle)
+    ));
+    assert_eq!(effects.count("open_event"), 0);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn events_preview_delivery_precedes_finalization_and_does_not_stall_recording() {
+    let fixture = Fixture::new();
+    let route = RouteId(3001);
+    let settings = fixture.settings_with_routes("2001, 3001");
+    let mut storage = Storage::open(&settings).unwrap();
+    let incident = seed_incident(&mut storage, 1234);
+    let publication = EventPublication::new(&fixture);
+    let published = Arc::clone(&publication.state);
+    let media_effects = publication.effects.clone();
+    let recorder_effects = Effects::default();
+    let source = TestSource::new(recorder_effects.clone(), None);
+    let source_for_worker = source.clone();
+    let service = Service::start_with(
+        settings,
+        TestRecorder {
+            effects: recorder_effects.clone(),
+            ..TestRecorder::default()
+        },
+        publication,
+        move |_, _, _| Ok(Box::new(source_for_worker.clone())),
+        |storage, write| storage.commit_intent(write.desired()),
+    )
+    .unwrap();
+    let control = service.control();
+    let transport = Transport(control.clone());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    transport.wait_state(|state| state.camera == TrackState::Running);
+    source.gray(100, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    source.trigger(400, 1, 255);
+    transport.actual(ActualState::Recording);
+
+    {
+        let mut published = published.lock().unwrap();
+        published.availability.insert(
+            incident.id,
+            EventAvailability {
+                preview_revision: Some(1),
+                recording: None,
+            },
+        );
+        published.readiness.push_back(ReadyEvent {
+            incident,
+            kind: EventMediaKind::Preview,
+        });
+    }
+    assert!(control.take_event_notification(None).is_none());
+    assert!(control.take_event_notification(BOB.route).is_none());
+    let preview = eventually(|| control.take_event_notification(Some(route)));
+    assert_eq!(preview.destination, route);
+    assert_eq!(preview.ready, EventMediaKind::Preview);
+    assert_eq!(preview.event.incident, incident);
+    assert!(preview.event.recording.is_none());
+    assert_eq!(recorder_effects.count("seal"), 0);
+    let handle = preview.event.preview.unwrap();
+
+    for (destination, denial) in [
+        (None, Denial::MissingRoute),
+        (Some(RouteId(0)), Denial::InvalidRoute),
+        (BOB.route, Denial::Unauthorized),
+    ] {
+        assert!(
+            matches!(automatic_reply(&control, destination, DeliveryCommand::Begin(handle)),
+            Err(EventError::Denied(actual)) if actual == denial)
+        );
+    }
+    assert!(matches!(
+        automatic_reply(&control, ALICE.route, DeliveryCommand::Begin(handle)),
+        Err(EventError::StaleHandle)
+    ));
+    assert_eq!(media_effects.count("open_event"), 0);
+
+    let Ok(EventReply::Delivery {
+        attempt: first,
+        file: stalled_transfer,
+    }) = automatic_reply(&control, Some(route), DeliveryCommand::Begin(handle))
+    else {
+        panic!("expected preview delivery");
+    };
+    source.state.lock().unwrap().units += 1;
+    recorder_effects.wait("unit");
+    transport.actual(ActualState::Recording);
+    assert!(matches!(
+        automatic_reply(&control, Some(route), DeliveryCommand::Begin(handle)),
+        Err(EventError::Busy)
+    ));
+    assert!(matches!(
+        automatic_reply(
+            &control,
+            ALICE.route,
+            DeliveryCommand::Report(first, DeliveryOutcome::Delivered)
+        ),
+        Err(EventError::StaleAttempt)
+    ));
+
+    drop(stalled_transfer);
+    assert!(
+        matches!(automatic_reply(&control, Some(route), DeliveryCommand::Report(first, DeliveryOutcome::RetryableFailure)),
+        Ok(EventReply::DeliveryReported { attempt, outcome: DeliveryOutcome::RetryableFailure }) if attempt == first)
+    );
+    let Ok(EventReply::Delivery { attempt: next, .. }) =
+        automatic_reply(&control, Some(route), DeliveryCommand::Begin(handle))
+    else {
+        panic!("expected another attempt");
+    };
+    assert_ne!(first, next);
+    assert!(matches!(
+        automatic_reply(
+            &control,
+            Some(route),
+            DeliveryCommand::Report(first, DeliveryOutcome::Delivered)
+        ),
+        Err(EventError::StaleAttempt)
+    ));
+    assert!(matches!(
+        events_reply(
+            &control,
+            ALICE,
+            EventCommand::Delivery(DeliveryCommand::Report(next, DeliveryOutcome::Delivered))
+        ),
+        Err(EventError::StaleAttempt)
+    ));
+    assert!(
+        matches!(automatic_reply(&control, Some(route), DeliveryCommand::Report(next, DeliveryOutcome::Delivered)),
+        Ok(EventReply::DeliveryReported { attempt, outcome: DeliveryOutcome::Delivered }) if attempt == next)
+    );
+
+    transport.intent(Command::Disarm, DesiredState::Disarmed);
+    transport.actual(ActualState::Disarmed);
+    recorder_effects.wait("seal");
+    let duration = Duration::from_millis(12_345);
+    {
+        let mut published = published.lock().unwrap();
+        published
+            .availability
+            .get_mut(&incident.id)
+            .unwrap()
+            .recording = Some(FinalizedRecording {
+            total_duration: duration,
+            revision: Some(1),
+        });
+        published.readiness.push_back(ReadyEvent {
+            incident,
+            kind: EventMediaKind::Recording,
+        });
+    }
+    let finalized = eventually(|| control.take_event_notification(Some(route)));
+    assert_eq!(finalized.ready, EventMediaKind::Recording);
+    assert_eq!(finalized.event.incident, incident);
+    assert!(finalized.event.preview.is_some());
+    let recording = finalized.event.recording.unwrap();
+    assert_eq!(recording.total_duration, duration);
+    assert!(matches!(
+        automatic_reply(
+            &control,
+            Some(route),
+            DeliveryCommand::Begin(recording.media.unwrap())
+        ),
+        Ok(EventReply::Delivery { .. })
+    ));
+    {
+        let mut published = published.lock().unwrap();
+        published
+            .availability
+            .get_mut(&incident.id)
+            .unwrap()
+            .recording
+            .as_mut()
+            .unwrap()
+            .revision = None;
+        published.readiness.push_back(ReadyEvent {
+            incident,
+            kind: EventMediaKind::Recording,
+        });
+    }
+    let metadata = eventually(|| control.take_event_notification(Some(route)));
+    assert_eq!(
+        metadata.event.recording,
+        Some(RecordingSummary {
+            total_duration: duration,
+            media: None,
+        })
+    );
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn events_denied_lookup_does_not_reserve_work_and_intent_keeps_its_slot() {
+    let fixture = Fixture::new();
+    let publication = EventPublication::new(&fixture);
+    let effects = publication.effects.clone();
+    let mut storage = Storage::open(&fixture.settings()).unwrap();
+    let incident = seed_incident(&mut storage, 999);
+    // Keep the storage worker occupied so any reserved history operation is observable.
+    let entered = Arc::new(AtomicBool::new(false));
+    let unblock = Arc::new(AtomicBool::new(false));
+    let worker_entered = Arc::clone(&entered);
+    let worker_unblock = Arc::clone(&unblock);
+    let source = TestSource::new(Effects::default(), None);
+    let service = Service::start_with(
+        fixture.settings(),
+        TestRecorder::default(),
+        publication,
+        move |_, _, _| Ok(Box::new(source.clone())),
+        move |storage, write| {
+            worker_entered.store(true, Ordering::Release);
+            eventually(|| worker_unblock.load(Ordering::Acquire).then_some(()));
+            storage.commit_intent(write.desired())
+        },
+    )
+    .unwrap();
+    let control = service.control();
+    let arm = control.submit(ALICE, Command::Arm).unwrap();
+    eventually(|| entered.load(Ordering::Acquire).then_some(()));
+
+    let crossed = ControlOrigin {
+        actor: ALICE.actor,
+        route: BOB.route,
+    };
+    assert!(matches!(
+        events_reply(&control, crossed, EventCommand::Recent),
+        Err(EventError::Denied(Denial::Unauthorized))
+    ));
+    let history = control.submit_event(BOB, EventCommand::Recent).unwrap();
+    assert!(matches!(
+        events_reply(&control, ALICE, EventCommand::Recent),
+        Err(EventError::Busy)
+    ));
+    assert_eq!(effects.count("inspect"), 0);
+
+    unblock.store(true, Ordering::Release);
+    assert_eq!(
+        arm.wait(WAIT).unwrap().result,
+        Reply::Acknowledged(DesiredState::Armed)
+    );
+    let reply = history.wait(WAIT).unwrap();
+    assert_eq!(reply.requester, BOB);
+    let Ok(EventReply::Recent(events)) = reply.result else {
+        panic!("expected history");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].incident, incident);
+    assert_eq!(effects.count("inspect"), 1);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn events_shutdown_while_disarmed_replies_before_publication_open_finishes() {
+    let fixture = Fixture::new();
+    let mut storage = Storage::open(&fixture.settings()).unwrap();
+    let incident = seed_incident(&mut storage, 1234);
+    let mut publication = EventPublication::new(&fixture);
+    publication.state.lock().unwrap().availability.insert(
+        incident.id,
+        EventAvailability {
+            preview_revision: Some(1),
+            recording: None,
+        },
+    );
+    let unblock_open = Arc::new(AtomicBool::new(false));
+    publication.unblock_open = Some(Arc::clone(&unblock_open));
+    let effects = publication.effects.clone();
+    let (service, transport, _) = launch(&fixture, TestRecorder::default(), publication, None);
+    assert_eq!(transport.state().lifecycle.actual, ActualState::Disarmed);
+    let control = &transport.0;
+    let Ok(EventReply::Recent(events)) = events_reply(control, ALICE, EventCommand::Recent) else {
+        panic!("expected history");
+    };
+    let ticket = control
+        .submit_event(
+            ALICE,
+            EventCommand::Delivery(DeliveryCommand::Begin(events[0].preview.unwrap())),
+        )
+        .unwrap();
+    effects.wait("open_event");
+    control.request_shutdown();
+    let reply = ticket.wait(WAIT);
+    unblock_open.store(true, Ordering::Release);
+    let reply = reply.unwrap();
+
+    assert_eq!(reply.requester, ALICE);
+    assert!(matches!(reply.result, Err(EventError::Stopped)));
+    service.shutdown().unwrap();
+}
+
+type ManualTicket = RequestTicket<Result<ManualReply, ManualError>>;
+
+fn manual_ticket(
+    transport: &Transport,
+    origin: ControlOrigin,
+    command: ManualCommand,
+) -> ManualTicket {
+    transport.0.submit_manual(origin, command).unwrap()
+}
+
+fn manual_result(ticket: ManualTicket, origin: ControlOrigin) -> Result<ManualReply, ManualError> {
+    let reply = ticket.wait(WAIT).unwrap();
+    assert_eq!(reply.requester, origin);
+    reply.result
+}
+
+fn manual_call(
+    transport: &Transport,
+    origin: ControlOrigin,
+    command: ManualCommand,
+) -> Result<ManualReply, ManualError> {
+    manual_result(manual_ticket(transport, origin, command), origin)
+}
+
+struct ManualBuilder {
+    windows: mpsc::Sender<(u32, u32)>,
+    gate: Option<mpsc::Receiver<()>>,
+}
+
+impl manual::MediaBuilder for ManualBuilder {
+    fn build(
+        &mut self,
+        window: manual::Window,
+        output: &mut dyn io::Write,
+        _: &AtomicBool,
+    ) -> io::Result<()> {
+        self.windows
+            .send((window.first_frame, window.frames))
+            .unwrap();
+        if let Some(gate) = self.gate.take() {
+            gate.recv_timeout(WAIT).unwrap();
+        }
+        output.write_all(b"manual fixture")
+    }
+}
+
+fn launch_manual(
+    settings: Settings,
+    release: Option<Arc<AtomicBool>>,
+    gate: Option<Receiver<()>>,
+) -> (
+    Service,
+    Transport,
+    Receiver<TestSource>,
+    Receiver<(u32, u32)>,
+) {
+    launch_manual_with_recorder(settings, release, gate, TestRecorder::default())
+}
+
+fn launch_manual_with_recorder(
+    settings: Settings,
+    release: Option<Arc<AtomicBool>>,
+    gate: Option<Receiver<()>>,
+    recorder: TestRecorder,
+) -> (
+    Service,
+    Transport,
+    Receiver<TestSource>,
+    Receiver<(u32, u32)>,
+) {
+    let (opened, sessions) = mpsc::channel();
+    let (windows, staged) = mpsc::channel();
+    let effects = recorder.effects.clone();
+    let service = Service::start_with_builder(
+        settings,
+        recorder,
+        TestPublication::default(),
+        move |_, mode, _| {
+            let temporary = !matches!(mode, SourceMode::Surveillance);
+            let source = TestSource::new(
+                effects.clone(),
+                if temporary { release.clone() } else { None },
+            );
+            effects.add("open");
+            opened.send(source.clone()).unwrap();
+            Ok(Box::new(source))
+        },
+        |storage, write| storage.commit_intent(write.desired()),
+        ManualBuilder { windows, gate },
+    )
+    .unwrap();
+    let transport = Transport(service.control());
+    (service, transport, sessions, staged)
+}
+
+fn manual_video(
+    scratch: &crate::camera::CaptureSession,
+    generation: u64,
+    seconds: u64,
+) -> MediaLease {
+    use crate::camera::{Codec, RandomAccess, Timing, UnitInfo, VideoFormat};
+    scratch.publish_fixture(
+        UnitInfo {
+            bytes: 1,
+            timing: Timing {
+                generation,
+                presentation_ns: (seconds * 1_000_000_000) as i64,
+                decode_ns: (seconds * 1_000_000_000) as i64,
+                playable_duration: Duration::from_secs(1),
+            },
+            codec: Codec::H264 {
+                format: VideoFormat {
+                    width: 1920,
+                    height: 1080,
+                    frames_per_second: 15,
+                },
+                boundary: RandomAccess::ClosedIdr,
+                frames: 15,
+            },
+        },
+        &[42],
+    )
+}
+
+fn manual_scratch(fixture: &Fixture) -> crate::camera::CaptureSession {
+    let capture = crate::camera::CaptureSession::stalled_read_fixture(&fixture.settings(), || {});
+    drop(capture.take_unit());
+    capture
+}
+
+fn submit_snapshot(
+    transport: &Transport,
+    sessions: &Receiver<TestSource>,
+    scratch: &crate::camera::CaptureSession,
+    windows: &Receiver<(u32, u32)>,
+    seconds: u64,
+) -> ManualMedia {
+    let ticket = manual_ticket(
+        transport,
+        ALICE,
+        ManualCommand::Capture(ManualKind::Snapshot),
+    );
+    let source = sessions.recv_timeout(WAIT).unwrap();
+    source
+        .state
+        .lock()
+        .unwrap()
+        .manual_units
+        .push_back(manual_video(scratch, 1, seconds));
+    assert_eq!(windows.recv_timeout(WAIT).unwrap(), (0, 1));
+    let ManualReply::Captured(media) = manual_result(ticket, ALICE).unwrap() else {
+        panic!("expected snapshot");
+    };
+    assert_eq!(
+        source.effects.count("stop"),
+        source.effects.count("stopped")
+    );
+    assert_eq!(transport.state().camera, TrackState::Stopped);
+    media
+}
+
+fn begin_manual(transport: &Transport, media: ManualMedia) -> (ManualAttempt, ManualRead) {
+    let ManualReply::Delivery {
+        attempt,
+        media: sent,
+        reader,
+    } = manual_call(transport, ALICE, ManualCommand::BeginDelivery(media.handle)).unwrap()
+    else {
+        panic!("expected delivery");
+    };
+    assert_eq!(sent, media);
+    (attempt, reader)
+}
+
+fn assert_released(reader: &ManualRead) {
+    assert!(reader.is_cancelled());
+    assert!(reader.released());
+    assert_eq!(
+        reader.read_at(0, &mut [0]).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn disarmed_snapshot_finishes_after_video_only_decode_fallback() {
+    let fixture = Fixture::new();
+    let (launched, attempts) = mpsc::channel();
+    let (windows, staged) = mpsc::channel();
+    let effects = Effects::default();
+    let source_effects = effects.clone();
+    let service = Service::start_with_builder(
+        fixture.settings(),
+        TestRecorder::default(),
+        TestPublication::default(),
+        move |capture, mode, _| {
+            assert!(matches!(mode, SourceMode::Snapshot));
+            source_effects.add("open");
+            Ok(Box::new(
+                crate::camera::tests::start_video_only_decode_recovery(capture, launched.clone())?,
+            ))
+        },
+        |storage, write| storage.commit_intent(write.desired()),
+        ManualBuilder {
+            windows,
+            gate: None,
+        },
+    )
+    .unwrap();
+    let transport = Transport(service.control());
+    assert!(matches!(
+        manual_call(
+            &transport,
+            ALICE,
+            ManualCommand::Capture(ManualKind::Snapshot)
+        ),
+        Ok(ManualReply::Captured(_))
+    ));
+    assert_eq!(staged.try_recv().unwrap(), (0, 1));
+    assert_eq!(attempts.try_iter().count(), 1);
+    assert_eq!(effects.count("open"), 1);
+    let status = transport.state();
+    assert_eq!(status.camera, TrackState::Stopped);
+    assert_eq!(status.lifecycle.desired, DesiredState::Disarmed);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn manual_authorization_retry_and_terminal_cleanup() {
+    let fixture = Fixture::new();
+    let scratch = manual_scratch(&fixture);
+    let (service, transport, sessions, windows) = launch_manual(fixture.settings(), None, None);
+    for origin in [
+        ControlOrigin {
+            actor: None,
+            route: ALICE.route,
+        },
+        ControlOrigin {
+            actor: ALICE.actor,
+            route: None,
+        },
+        ControlOrigin {
+            actor: ALICE.actor,
+            route: BOB.route,
+        },
+    ] {
+        assert!(matches!(
+            manual_call(&transport, origin, ManualCommand::Capture(ManualKind::Clip)),
+            Err(ManualError::Denied(_))
+        ));
+    }
+    assert!(sessions.try_recv().is_err());
+    let media = submit_snapshot(&transport, &sessions, &scratch, &windows, 0);
+    for command in [
+        ManualCommand::Open(media.handle),
+        ManualCommand::BeginDelivery(media.handle),
+    ] {
+        assert!(matches!(
+            manual_call(&transport, BOB, command),
+            Err(ManualError::StaleHandle)
+        ));
+    }
+    let (first, reader) = begin_manual(&transport, media);
+    let mut payload = vec![0; media.bytes as usize];
+    assert_eq!(reader.read_at(0, &mut payload).unwrap(), payload.len());
+    assert!(matches!(
+        manual_call(
+            &transport,
+            BOB,
+            ManualCommand::Report(first, DeliveryOutcome::Delivered)
+        ),
+        Err(ManualError::StaleAttempt)
+    ));
+    assert!(matches!(
+        manual_call(
+            &transport,
+            ALICE,
+            ManualCommand::Report(first, DeliveryOutcome::RetryableFailure)
+        ),
+        Ok(ManualReply::DeliveryReported(
+            DeliveryOutcome::RetryableFailure
+        ))
+    ));
+    assert!(reader.is_cancelled());
+    assert!(!reader.released());
+    let (retry, again) = begin_manual(&transport, media);
+    assert_ne!(retry, first);
+    let mut retried = vec![0; payload.len()];
+    assert_eq!(again.read_at(0, &mut retried).unwrap(), retried.len());
+    assert_eq!(payload, retried);
+    assert!(matches!(
+        manual_call(
+            &transport,
+            ALICE,
+            ManualCommand::Report(first, DeliveryOutcome::Delivered)
+        ),
+        Err(ManualError::StaleAttempt)
+    ));
+    assert!(!again.is_cancelled());
+    assert!(matches!(
+        manual_call(
+            &transport,
+            ALICE,
+            ManualCommand::Report(retry, DeliveryOutcome::Ambiguous)
+        ),
+        Ok(ManualReply::DeliveryReported(DeliveryOutcome::Ambiguous))
+    ));
+    assert_released(&again);
+
+    for (index, outcome) in [
+        DeliveryOutcome::Delivered,
+        DeliveryOutcome::TerminalFailure,
+        DeliveryOutcome::RetryableFailure,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let media = submit_snapshot(&transport, &sessions, &scratch, &windows, index as u64 + 1);
+        let (attempt, reader) = begin_manual(&transport, media);
+        assert!(matches!(
+            manual_call(&transport, ALICE, ManualCommand::Report(attempt, outcome)),
+            Ok(ManualReply::DeliveryReported(observed)) if observed == outcome
+        ));
+        if outcome == DeliveryOutcome::RetryableFailure {
+            let ManualReply::Opened(opened) =
+                manual_call(&transport, ALICE, ManualCommand::Open(media.handle)).unwrap()
+            else {
+                panic!("expected retained payload");
+            };
+            transport.intent(Command::Disarm, DesiredState::Disarmed);
+            assert_released(&opened);
+        }
+        assert_released(&reader);
+        assert!(matches!(
+            manual_call(
+                &transport,
+                ALICE,
+                ManualCommand::BeginDelivery(media.handle)
+            ),
+            Err(ManualError::StaleHandle)
+        ));
+    }
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn manual_expiry_disarm_and_shutdown_cancel_in_flight_delivery() {
+    let fixture = Fixture::new();
+    let scratch = manual_scratch(&fixture);
+    let (service, transport, sessions, windows) =
+        launch_manual(fixture.settings_with_delivery("2001, 2002", 1), None, None);
+    let media = submit_snapshot(&transport, &sessions, &scratch, &windows, 0);
+    let (attempt, reader) = begin_manual(&transport, media);
+    eventually(|| reader.released().then_some(()));
+    assert_released(&reader);
+    assert!(matches!(
+        manual_call(&transport, ALICE, ManualCommand::Open(media.handle)),
+        Err(ManualError::StaleHandle)
+    ));
+    assert!(matches!(
+        manual_call(
+            &transport,
+            ALICE,
+            ManualCommand::Report(attempt, DeliveryOutcome::Delivered)
+        ),
+        Err(ManualError::StaleAttempt)
+    ));
+    let next = submit_snapshot(&transport, &sessions, &scratch, &windows, 1);
+    let (attempt, reader) = begin_manual(&transport, next);
+    transport.intent(Command::Disarm, DesiredState::Disarmed);
+    assert_released(&reader);
+    assert!(matches!(
+        manual_call(
+            &transport,
+            ALICE,
+            ManualCommand::Report(attempt, DeliveryOutcome::RetryableFailure)
+        ),
+        Err(ManualError::StaleAttempt)
+    ));
+    let last = submit_snapshot(&transport, &sessions, &scratch, &windows, 2);
+    let (_, reader) = begin_manual(&transport, last);
+    service.shutdown().unwrap();
+    assert_released(&reader);
+}
+
+#[test]
+fn manual_arm_waits_for_temporary_source_release() {
+    let fixture = Fixture::new();
+    let release = Arc::new(AtomicBool::new(false));
+    let (service, transport, sessions, _) =
+        launch_manual(fixture.settings(), Some(Arc::clone(&release)), None);
+    let ticket = manual_ticket(&transport, ALICE, ManualCommand::Capture(ManualKind::Clip));
+    let temporary = sessions.recv_timeout(WAIT).unwrap();
+    transport.intent(Command::Arm, DesiredState::Armed);
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Err(ManualError::Cancelled)
+    ));
+    temporary.effects.wait("stop");
+    assert_eq!(temporary.effects.count("open"), 1);
+    assert_eq!(temporary.effects.count("stopped"), 0);
+    release.store(true, Ordering::Release);
+    let armed = sessions.recv_timeout(WAIT).unwrap();
+    assert_eq!(armed.effects.count("stopped"), 1);
+    armed.gray(100, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn manual_camera_reopen_and_disarm_fence_unfinished_shared_capture() {
+    let fixture = Fixture::new();
+    let scratch = manual_scratch(&fixture);
+    let (finish, gate) = mpsc::channel();
+    let (service, transport, sessions, windows) =
+        launch_manual(fixture.settings(), None, Some(gate));
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let shared = sessions.recv_timeout(WAIT).unwrap();
+    shared.gray(200, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    let snapshot = ManualCommand::Capture(ManualKind::Snapshot);
+    let ticket = manual_ticket(&transport, ALICE, snapshot);
+    transport.state();
+    shared
+        .state
+        .lock()
+        .unwrap()
+        .manual_units
+        .push_back(manual_video(&scratch, 1, 0));
+    // The sample at 200 ms should be chosen over the segment's first frame.
+    assert_eq!(windows.recv_timeout(WAIT).unwrap(), (3, 1));
+    shared.event(
+        Source::Camera,
+        track(TrackState::Reopening, 1),
+        EventKind::Lost(SourceFailure::Unavailable),
+    );
+    shared.event(
+        Source::Camera,
+        track(TrackState::Running, 2),
+        EventKind::Recovered,
+    );
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Err(ManualError::SourceLost)
+    ));
+    assert_eq!(shared.effects.count("open"), 1);
+    finish.send(()).unwrap();
+
+    let ticket = eventually(|| {
+        let mut ticket = manual_ticket(&transport, ALICE, snapshot);
+        transport.state();
+        match ticket.try_recv() {
+            Ok(reply) if matches!(reply.result, Err(ManualError::Busy)) => None,
+            Err(mpsc::TryRecvError::Empty) => Some(ticket),
+            _ => panic!("expected an admitted request or busy"),
+        }
+    });
+    let clip = manual_ticket(&transport, ALICE, ManualCommand::Capture(ManualKind::Clip));
+    assert!(matches!(manual_result(clip, ALICE), Err(ManualError::Busy)));
+    transport.intent(Command::Disarm, DesiredState::Disarmed);
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Err(ManualError::Cancelled)
+    ));
+    transport.actual(ActualState::Disarmed);
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let replacement = sessions.recv_timeout(WAIT).unwrap();
+    replacement.gray(100, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    let ticket = manual_ticket(&transport, ALICE, snapshot);
+    transport.state();
+    transport.0.request_shutdown();
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Err(ManualError::Stopped)
+    ));
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn manual_input_pressure_releases_leases_without_losing_recorder_units() {
+    let fixture = Fixture::new();
+    let (reading, entered) = mpsc::sync_channel(1);
+    let release = Arc::new(AtomicBool::new(false));
+    let resume = Arc::clone(&release);
+    let scratch =
+        crate::camera::CaptureSession::stalled_read_fixture(&fixture.settings(), move || {
+            let _ = reading.try_send(());
+            eventually(|| resume.load(Ordering::Acquire).then_some(()));
+        });
+    drop(scratch.take_unit());
+    let (service, transport, sessions, _) = launch_manual(fixture.settings(), None, None);
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let shared = sessions.recv_timeout(WAIT).unwrap();
+    shared.gray(100, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    shared.trigger(300, 1, 255);
+    transport.actual(ActualState::Recording);
+
+    let ticket = manual_ticket(&transport, ALICE, ManualCommand::Capture(ManualKind::Clip));
+    transport.state();
+    shared
+        .state
+        .lock()
+        .unwrap()
+        .manual_units
+        .push_back(manual_video(&scratch, 1, 0));
+    entered.recv_timeout(WAIT).unwrap();
+    {
+        let mut state = shared.state.lock().unwrap();
+        for index in 1..=12 {
+            state
+                .manual_units
+                .push_back(manual_video(&scratch, 1, index));
+        }
+    }
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Err(ManualError::Capacity)
+    ));
+    eventually(|| (shared.effects.count("unit") == 13).then_some(()));
+    assert_eq!(transport.state().recording, RecordingStatus::Active);
+    // The recorder's ownership and accounting are released even though the
+    // manual copy is still blocked inside its read.
+    assert_eq!(scratch.status().scratch_used, 0);
+    release.store(true, Ordering::Release);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn manual_snapshot_completes_while_recorder_seals() {
+    let fixture = Fixture::new();
+    let scratch = manual_scratch(&fixture);
+    let (release, gate) = mpsc::channel();
+    let recorder = TestRecorder {
+        seal_gate: Some(gate),
+        writes: [Err(RecordingWriteError::StorageFull)].into(),
+        ..Default::default()
+    };
+    let (service, transport, sessions, windows) =
+        launch_manual_with_recorder(fixture.settings(), None, None, recorder);
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let shared = sessions.recv_timeout(WAIT).unwrap();
+    shared.gray(100, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    shared.trigger(300, 1, 255);
+    transport.actual(ActualState::Recording);
+    shared.state.lock().unwrap().units += 1;
+    shared.effects.wait("sealing");
+    assert_eq!(transport.state().lifecycle.actual, ActualState::Finalizing);
+
+    let ticket = manual_ticket(
+        &transport,
+        ALICE,
+        ManualCommand::Capture(ManualKind::Snapshot),
+    );
+    transport.state();
+    let [video_limit, audio_limit] = crate::camera::queue_limits(&fixture.settings());
+    // Fill the combined allowance with AAC before exposing the video lease.
+    shared.state.lock().unwrap().units += audio_limit + video_limit;
+    eventually(|| (shared.state.lock().unwrap().units == 0).then_some(()));
+    shared
+        .state
+        .lock()
+        .unwrap()
+        .manual_units
+        .push_back(manual_video(&scratch, 1, 1));
+    assert_eq!(windows.recv_timeout(WAIT).unwrap(), (0, 1));
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Ok(ManualReply::Captured(_))
+    ));
+    assert_eq!(transport.state().recording, RecordingStatus::Sealing);
+    assert_eq!(shared.effects.count("unit"), 1);
+    release.send(()).unwrap();
+    shared.effects.wait("video_unit");
+    assert_eq!(shared.effects.count("unit"), audio_limit + 2);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn manual_revocation_reclaims_stalled_transfer_and_pending_capture() {
+    let fixture = Fixture::new();
+    let scratch = manual_scratch(&fixture);
+    let (service, transport, sessions, windows) = launch_manual(fixture.settings(), None, None);
+    let media = submit_snapshot(&transport, &sessions, &scratch, &windows, 0);
+    let (attempt, reader) = begin_manual(&transport, media);
+    assert!(!transport.0.revoke_requester(ControlOrigin {
+        actor: ALICE.actor,
+        route: BOB.route
+    }));
+    assert!(!reader.is_cancelled());
+    assert!(transport.0.revoke_requester(ALICE));
+    assert!(reader.is_cancelled());
+    eventually(|| reader.released().then_some(()));
+    assert_released(&reader);
+    for command in [
+        ManualCommand::Open(media.handle),
+        ManualCommand::BeginDelivery(media.handle),
+        ManualCommand::Report(attempt, DeliveryOutcome::RetryableFailure),
+    ] {
+        assert!(matches!(
+            manual_call(&transport, ALICE, command),
+            Err(ManualError::Denied(Denial::Unauthorized))
+        ));
+    }
+    let pending = manual_ticket(&transport, BOB, ManualCommand::Capture(ManualKind::Clip));
+    let source = sessions.recv_timeout(WAIT).unwrap();
+    assert!(transport.0.revoke_requester(BOB));
+    assert!(matches!(
+        manual_result(pending, BOB),
+        Err(ManualError::Denied(Denial::Unauthorized))
+    ));
+    source.effects.wait("stopped");
+    service.shutdown().unwrap();
+}
+
+fn manual_audio(
+    scratch: &crate::camera::CaptureSession,
+    generation: u64,
+    seconds: i64,
+) -> MediaLease {
+    use crate::camera::{AudioFormat, Codec, Timing, UnitInfo};
+    let start = seconds * 1_000_000_000;
+    scratch.publish_fixture(
+        UnitInfo {
+            timing: Timing {
+                generation,
+                presentation_ns: start,
+                decode_ns: start,
+                playable_duration: Duration::from_secs(1),
+            },
+            codec: Codec::AacLc {
+                format: AudioFormat {
+                    sample_rate_hz: 16_000,
+                },
+                samples: 16_000,
+                priming: 0,
+                padding: 0,
+            },
+            bytes: 1,
+        },
+        &[42],
+    )
+}
+
+fn manual_clip_with_audio_runs(audio: &[(u64, std::ops::Range<i64>)], video_start: u64) {
+    let fixture = Fixture::new();
+    let scratch = manual_scratch(&fixture);
+    let (service, transport, sessions, windows) = launch_manual(fixture.settings(), None, None);
+    let ticket = manual_ticket(&transport, ALICE, ManualCommand::Capture(ManualKind::Clip));
+    let source = sessions.recv_timeout(WAIT).unwrap();
+    {
+        let mut state = source.state.lock().unwrap();
+        for (generation, range) in audio {
+            for second in range.clone() {
+                state
+                    .manual_units
+                    .push_back(manual_audio(&scratch, *generation, second));
+            }
+        }
+    }
+    for index in video_start..video_start + 5 {
+        eventually(|| {
+            source
+                .state
+                .lock()
+                .unwrap()
+                .manual_units
+                .is_empty()
+                .then_some(())
+        });
+        source
+            .state
+            .lock()
+            .unwrap()
+            .manual_units
+            .push_back(manual_video(&scratch, 1, index));
+    }
+    assert_eq!(windows.recv_timeout(WAIT).unwrap(), (0, 75));
+    assert!(
+        matches!(manual_result(ticket, ALICE), Ok(ManualReply::Captured(media)) if media.audio == ManualAudio::Synchronized)
+    );
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn manual_clip_keeps_complete_audio_across_later_reopen() {
+    manual_clip_with_audio_runs(&[(1, 0..5), (2, 6..7)], 0);
+}
+
+#[test]
+fn manual_clip_uses_reopened_audio_that_covers_the_window() {
+    manual_clip_with_audio_runs(&[(1, 0..1), (2, 2..7)], 2);
+}
+
+#[test]
+fn manual_timely_collection_survives_late_coordinator_poll() {
+    let fixture = Fixture::new();
+    let scratch = manual_scratch(&fixture);
+    let (service, transport, sessions, windows) = launch_manual(fixture.settings(), None, None);
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let source = sessions.recv_timeout(WAIT).unwrap();
+    source.gray(100, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    let ticket = manual_ticket(
+        &transport,
+        ALICE,
+        ManualCommand::Capture(ManualKind::Snapshot),
+    );
+    transport.state();
+    let (release, gate) = mpsc::channel();
+    {
+        let mut state = source.state.lock().unwrap();
+        state.manual_units.push_back(manual_video(&scratch, 1, 1));
+        state.empty_unit_gate = Some(gate);
+    }
+    assert_eq!(windows.recv_timeout(WAIT).unwrap(), (0, 1));
+    // The builder has seen the collected window, but the coordinator has
+    // not yet read its report. Hold the poll beyond the collection deadline.
+    thread::sleep(Duration::from_millis(2600));
+    release.send(()).unwrap();
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Ok(ManualReply::Captured(_))
+    ));
     service.shutdown().unwrap();
 }

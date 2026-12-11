@@ -40,6 +40,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const SOURCE_CLOCK_TOLERANCE: Duration = Duration::from_millis(250);
 const MAX_READ: usize = 64 * 1024;
 const REOPEN_BACKOFF_MS: [u64; 3] = [100, 200, 400];
+const DECODE_DIAGNOSTIC_WINDOW: Duration = Duration::from_millis(100);
 
 fn video_gap_limit(input_fps: u32) -> i64 {
     i64::from((3 * CLOCK as u32).div_ceil(input_fps))
@@ -266,6 +267,15 @@ pub enum Codec {
     },
 }
 
+impl Codec {
+    pub(crate) fn source(self) -> Source {
+        match self {
+            Self::H264 { .. } => Source::Camera,
+            Self::AacLc { .. } => Source::Microphone,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnitInfo {
     pub timing: Timing,
@@ -328,6 +338,36 @@ impl MediaLease {
         self.id
     }
 
+    /// Lend the same anonymous file to a separately budgeted consumer.
+    /// The recorder's original lease still controls the capture byte charge.
+    pub(crate) fn lend(&self) -> io::Result<Option<LentUnit>> {
+        let revoked = || io::Error::from(io::ErrorKind::BrokenPipe);
+        let shared = self.shared.upgrade().ok_or_else(revoked)?;
+        let draft = {
+            let state = shared.lock();
+            if shared.revoked.load(Ordering::Acquire) {
+                return Err(revoked());
+            }
+            Arc::clone(&state.units.get(&self.id).ok_or_else(revoked)?.1)
+        };
+        // Mounted scratch must never be pinned beyond the recorder's lease.
+        if !draft.loanable {
+            return Ok(None);
+        }
+        let file = draft
+            .file
+            .as_ref()
+            .expect("published draft has a file")
+            .try_clone()?;
+        Ok(Some(LentUnit {
+            info: self.info,
+            charged: draft.charged,
+            file,
+            shared: self.shared.clone(),
+            _scratch: Arc::clone(&draft.scratch),
+        }))
+    }
+
     /// Reads at most 64 KiB per call. Returns BrokenPipe after revocation.
     pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         let revoked = || io::Error::from(io::ErrorKind::BrokenPipe);
@@ -368,6 +408,36 @@ impl Drop for MediaLease {
             let removed = shared.lock().units.remove(&self.id);
             drop(removed);
         }
+    }
+}
+
+/// A separately budgeted read of capture scratch. Retain the scratch owner
+/// until the duplicate descriptor closes so source release still fences reads.
+pub(crate) struct LentUnit {
+    pub(crate) info: UnitInfo,
+    pub(crate) charged: u64,
+    file: File,
+    shared: Weak<Shared>,
+    _scratch: Arc<Scratch>,
+}
+
+impl LentUnit {
+    pub(crate) fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let revoked = || io::Error::from(io::ErrorKind::BrokenPipe);
+        let shared = self.shared.upgrade().ok_or_else(revoked)?;
+        if shared.revoked.load(Ordering::Acquire) {
+            return Err(revoked());
+        }
+        #[cfg(test)]
+        if let Some(before_read) = &shared.before_read {
+            before_read();
+        }
+        let length = buffer.len().min(MAX_READ);
+        let read = self.file.read_at(&mut buffer[..length], offset)?;
+        if shared.revoked.load(Ordering::Acquire) {
+            return Err(revoked());
+        }
+        Ok(read)
     }
 }
 
@@ -439,7 +509,17 @@ impl<'a> Capture<'a> {
     /// Start supervised V4L2 and optional ALSA acquisition. Device startup is
     /// asynchronous. Use the track states or events to observe readiness.
     pub fn start(&mut self) -> Result<CaptureSession, CaptureError> {
-        self.start_with(None)
+        self.start_with(None, true, true)
+    }
+
+    /// Start temporary video without a microphone or detector stream.
+    pub fn start_video_only(&mut self) -> Result<CaptureSession, CaptureError> {
+        self.start_with(None, false, false)
+    }
+
+    /// Start temporary video and configured audio without a detector stream.
+    pub fn start_manual_clip(&mut self) -> Result<CaptureSession, CaptureError> {
+        self.start_with(None, true, false)
     }
 
     /// Start the same capture pipeline with generated inputs and anonymous
@@ -447,6 +527,24 @@ impl<'a> Capture<'a> {
     pub fn start_synthetic(
         &mut self,
         input: SyntheticInput,
+    ) -> Result<CaptureSession, CaptureError> {
+        self.synthetic(input, true, true)
+    }
+
+    /// Start temporary capture with generated video and optional generated audio.
+    pub fn start_synthetic_manual(
+        &mut self,
+        input: SyntheticInput,
+        audio: bool,
+    ) -> Result<CaptureSession, CaptureError> {
+        self.synthetic(input, audio, false)
+    }
+
+    fn synthetic(
+        &mut self,
+        input: SyntheticInput,
+        audio: bool,
+        detection: bool,
     ) -> Result<CaptureSession, CaptureError> {
         if !(-5_000..=5_000).contains(&input.audio_clock_ppm)
             || input.second_video_flash_at.is_some_and(|start| {
@@ -463,12 +561,14 @@ impl<'a> Capture<'a> {
         {
             return Err(CaptureError::InvalidSyntheticInput);
         }
-        self.start_with(Some(input))
+        self.start_with(Some(input), audio, detection)
     }
 
     fn start_with(
         &mut self,
         synthetic: Option<SyntheticInput>,
+        with_audio: bool,
+        detection: bool,
     ) -> Result<CaptureSession, CaptureError> {
         if self.has_active_session() {
             return Err(CaptureError::AlreadyActive);
@@ -490,8 +590,13 @@ impl<'a> Capture<'a> {
             epoch: Instant::now(),
             cancelled: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
+            lend_units: AtomicBool::new(!detection),
             queue_limits: queue_limits(settings),
-            inner: Mutex::new(State::new(audio.enabled, encoder, Arc::clone(&scratch))),
+            inner: Mutex::new(State::new(
+                with_audio && audio.enabled,
+                encoder,
+                Arc::clone(&scratch),
+            )),
             #[cfg(test)]
             before_read: None,
         });
@@ -509,7 +614,7 @@ impl<'a> Capture<'a> {
                 + input_period,
         };
         let segment_limit = recording.max_segment_bytes;
-        if audio.enabled {
+        if with_audio && audio.enabled {
             session.spawn(Worker {
                 shared: Arc::clone(&shared),
                 scratch: Arc::clone(&scratch),
@@ -526,7 +631,7 @@ impl<'a> Capture<'a> {
             scratch,
             config: TrackConfig::Video(VideoConfig {
                 camera: camera.clone(),
-                detector: settings.detector_config(),
+                detector: detection.then(|| settings.detector_config()),
                 encoder,
                 render_device: recording.render_device.clone(),
                 fallback: matches!(recording.encoder, Encoder::Auto),
@@ -571,6 +676,7 @@ impl CaptureSession {
             epoch: Instant::now(),
             cancelled: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
+            lend_units: AtomicBool::new(false),
             queue_limits: queue_limits(settings),
             inner: Mutex::new(state),
             before_read: Some(Box::new(before_read)),
@@ -584,6 +690,16 @@ impl CaptureSession {
             workers: Vec::new(),
             video_publication_wait: Duration::ZERO,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_fixture(&self, info: UnitInfo, bytes: &[u8]) -> MediaLease {
+        let scratch = Arc::clone(self.shared.lock().scratch.as_ref().unwrap());
+        let mut draft = scratch.draft(1024).unwrap();
+        draft.append(bytes).unwrap();
+        let source = info.codec.source();
+        self.shared.publish(source, info.timing, info.codec, draft);
+        self.take_unit().unwrap()
     }
 
     fn spawn(&mut self, worker: Worker) -> Result<(), CaptureError> {
@@ -631,8 +747,9 @@ impl CaptureSession {
         }
     }
 
-    /// Return the generation and path once camera ingress, video output and
-    /// grayscale are verified. Synthetic input reports its actual software path.
+    /// Return the generation and path once camera ingress and video output are
+    /// verified, including grayscale when enabled. Synthetic input reports
+    /// its actual software path.
     pub fn effective_video_path(&self) -> Option<(u64, VideoPath)> {
         let state = self.shared.lock();
         let camera = state.tracks[Source::Camera.index()];
@@ -653,6 +770,10 @@ impl CaptureSession {
 
     pub(crate) fn take_events(&self) -> VecDeque<CaptureEvent> {
         std::mem::take(&mut self.shared.lock().events)
+    }
+
+    pub(crate) fn set_manual_consumer(&self, active: bool) {
+        self.shared.lend_units.store(active, Ordering::Release);
     }
 
     pub(crate) fn pending_units(&self) -> usize {
@@ -768,6 +889,7 @@ struct Shared {
     epoch: Instant,
     cancelled: AtomicBool,
     revoked: AtomicBool,
+    lend_units: AtomicBool,
     queue_limits: [usize; 2],
     inner: Mutex<State>,
     #[cfg(test)]
@@ -989,16 +1111,16 @@ impl Scratch {
             page: page as u64,
         };
         scratch
-            .file()
+            .file(false)
             .map_err(|_| CaptureError::ScratchUnavailable)?;
         Ok(scratch)
     }
 
-    fn file(&self) -> io::Result<File> {
+    fn file(&self, anonymous: bool) -> io::Result<File> {
         // SAFETY: the string literals are NUL-terminated. The directory
         // descriptor is live, and a successful call yields a new owned fd.
         let fd = unsafe {
-            match &self.root {
+            match self.root.as_ref().filter(|_| !anonymous) {
                 Some(root) => libc::openat(
                     root.as_raw_fd(),
                     c".".as_ptr(),
@@ -1012,13 +1134,34 @@ impl Scratch {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: fd is a new owned descriptor.
-        Ok(unsafe { File::from_raw_fd(fd) })
+        let file = unsafe { File::from_raw_fd(fd) };
+        // SAFETY: fchmod borrows the newly created live descriptor.
+        if (anonymous || self.root.is_none())
+            && unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(file)
     }
 
+    #[cfg(test)]
     fn draft(self: &Arc<Self>, limit: u64) -> Result<Draft, Gap> {
-        let file = self.file().map_err(|_| Gap::ScratchIo)?;
+        self.draft_for(limit, false)
+    }
+
+    fn draft_for(self: &Arc<Self>, limit: u64, manual: bool) -> Result<Draft, Gap> {
+        let (file, loanable) = match self.file(manual) {
+            Ok(file) => (file, manual || self.root.is_none()),
+            // Keep recorder capture available if the optional loan backing
+            // cannot be opened.
+            Err(_) if manual && self.root.is_some() => {
+                (self.file(false).map_err(|_| Gap::ScratchIo)?, false)
+            }
+            Err(_) => return Err(Gap::ScratchIo),
+        };
         Ok(Draft {
             file: Some(file),
+            loanable,
             scratch: Arc::clone(self),
             length: 0,
             charged: 0,
@@ -1053,6 +1196,7 @@ fn open_scratch(path: &Path) -> io::Result<File> {
 
 struct Draft {
     file: Option<File>,
+    loanable: bool,
     scratch: Arc<Scratch>,
     length: u64,
     charged: u64,
@@ -1107,7 +1251,7 @@ fn selected_encoder(mode: &Encoder, has_render_device: bool) -> VideoEncoder {
 
 struct VideoConfig {
     camera: CameraSettings,
-    detector: DetectorConfig,
+    detector: Option<DetectorConfig>,
     encoder: VideoEncoder,
     render_device: Option<PathBuf>,
     fallback: bool,
@@ -1325,7 +1469,7 @@ impl<'a> Attempt<'a> {
             boundary: None,
             injected_encoder_failure: false,
             video_path: None,
-            gray: false,
+            gray: matches!(&worker.config, TrackConfig::Video(config) if config.detector.is_none()),
             ready: false,
         }
     }
@@ -1355,6 +1499,11 @@ impl<'a> Attempt<'a> {
         }
         self.check_deadline()?;
 
+        #[cfg(test)]
+        if tests::recover_video_only(self) {
+            return Ok(());
+        }
+
         let mut command = encoding::ffmpeg();
         #[cfg(test)]
         if matches!(
@@ -1367,25 +1516,30 @@ impl<'a> Attempt<'a> {
         let mut gray_writer = None;
         let mut processor = match &self.worker.config {
             TrackConfig::Video(config) => {
-                let (read, write) = UnixStream::pair().map_err(|_| SourceFailure::Unavailable)?;
-                read.set_nonblocking(true)
-                    .map_err(|_| SourceFailure::Unavailable)?;
-                let fd = write.as_raw_fd();
-                self.video_path = Some(self.video_command(&mut command, config, fd)?);
-                #[cfg(test)]
-                tests::decode_fixture(self, &mut command, fd);
-                // SAFETY: the writer remains open until spawn completes. The
-                // child only invokes fcntl between fork and exec.
-                unsafe {
-                    command.pre_exec(move || {
-                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
+                if let Some(detector) = config.detector {
+                    let (read, write) =
+                        UnixStream::pair().map_err(|_| SourceFailure::Unavailable)?;
+                    read.set_nonblocking(true)
+                        .map_err(|_| SourceFailure::Unavailable)?;
+                    gray = Some(GrayPipe::new(read, detector));
+                    gray_writer = Some(write);
                 }
-                gray = Some(GrayPipe::new(read, config.detector));
-                gray_writer = Some(write);
+                let gray_fd = gray_writer.as_ref().map(AsRawFd::as_raw_fd);
+                self.video_path = Some(self.video_command(&mut command, config, gray_fd)?);
+                #[cfg(test)]
+                tests::decode_fixture(self, &mut command, gray_fd);
+                if let Some(fd) = gray_fd {
+                    // SAFETY: the writer remains open until spawn completes. The
+                    // child only invokes fcntl between fork and exec.
+                    unsafe {
+                        command.pre_exec(move || {
+                            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
+                    }
+                }
                 let cuts = synthetic
                     .filter(|_| self.generation == 1)
                     .map_or(SyntheticVideoCuts::Normal, |input| input.video_cuts);
@@ -1419,8 +1573,16 @@ impl<'a> Attempt<'a> {
             if self.worker.cancelled() {
                 return Ok(());
             }
-            if diagnostic_deadline.is_none() {
-                self.check_deadline()?;
+            if diagnostic_deadline.is_none()
+                && let Err(failure) = self.check_deadline()
+            {
+                if pipes.gray.is_none()
+                    && self.video_path == Some(VideoPath::VaapiDecodeEncode)
+                    && let Some(diagnostic) = pipes.failure
+                {
+                    return Err(diagnostic);
+                }
+                return Err(failure.into());
             }
             let active = pipes.drain(self, &mut processor)?;
             if pipes.gray.as_ref().is_some_and(GrayPipe::invalid) {
@@ -1431,6 +1593,25 @@ impl<'a> Attempt<'a> {
                 if pipes.stderr_eof || Instant::now() >= deadline || self.check_deadline().is_err()
                 {
                     return Err(pipes.failure.unwrap_or(SourceFailure::InvalidOutput.into()));
+                }
+            } else if pipes.gray.is_none()
+                && self.video_path == Some(VideoPath::VaapiDecodeEncode)
+                && (diagnostic_deadline.is_some()
+                    || matches!(
+                        pipes.failure,
+                        Some(
+                            AttemptFailure::DecodeRejected
+                                | AttemptFailure::Source(SourceFailure::Unavailable)
+                        )
+                    ))
+            {
+                // Give source faults and resets a chance to supersede the
+                // rejection without waiting for the manual startup deadline.
+                let deadline = *diagnostic_deadline
+                    .get_or_insert_with(|| Instant::now() + DECODE_DIAGNOSTIC_WINDOW);
+                if pipes.stderr_eof || Instant::now() >= deadline || self.check_deadline().is_err()
+                {
+                    return Err(pipes.failure.expect("terminal decode diagnostic"));
                 }
             } else {
                 self.update_ready();
@@ -1594,14 +1775,19 @@ impl<'a> Attempt<'a> {
         &mut self,
         command: &mut Command,
         config: &VideoConfig,
-        gray_fd: RawFd,
+        gray_fd: Option<RawFd>,
     ) -> Result<VideoPath, SourceFailure> {
         #[cfg(test)]
         if matches!(
             self.worker.timing_fixture,
             Some(tests::TimingFixture::Video)
         ) {
-            tests::video_fixture(self, command, config, gray_fd)?;
+            tests::video_fixture(
+                self,
+                command,
+                config,
+                gray_fd.expect("timing fixture has detector output"),
+            )?;
             return Ok(VideoPath::Software);
         }
 
@@ -1714,34 +1900,38 @@ impl<'a> Attempt<'a> {
     fn video_outputs(
         command: &mut Command,
         config: &VideoConfig,
-        gray_fd: RawFd,
+        gray_fd: Option<RawFd>,
         path: VideoPath,
         miss_first_cut: bool,
         timing: &str,
     ) {
-        let detector = config.detector;
-        let period =
-            (detector.min_sample_period.as_nanos() * CLOCK as u128).div_ceil(1_000_000_000);
         let encode_format = match path {
             VideoPath::Software => ",format=yuv420p",
             VideoPath::VaapiEncode => ",format=nv12,hwupload@capture",
             VideoPath::VaapiDecodeEncode => "",
         };
-        let scale = if path == VideoPath::VaapiDecodeEncode {
+        let fps = config.camera.output_fps;
+        let ingress = format!("{timing}[accepted]showinfo@ingress=checksum=0");
+        let filters = if let Some(detector) = config.detector {
+            let period =
+                (detector.min_sample_period.as_nanos() * CLOCK as u128).div_ceil(1_000_000_000);
+            let scale = if path == VideoPath::VaapiDecodeEncode {
+                format!(
+                    "scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12",
+                    detector.width, detector.height
+                )
+            } else {
+                format!("scale={}:{}:flags=area", detector.width, detector.height)
+            };
             format!(
-                "scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12",
-                detector.width, detector.height
+                "{ingress},split[encode][sample];\
+                 [encode]fps=fps={fps}:round=up{encode_format}[video];\
+                 [sample]select='isnan(prev_selected_pts)+gte(pts-prev_selected_pts,{period})',\
+                 {scale},format=gray,showinfo@gray=checksum=0[gray]"
             )
         } else {
-            format!("scale={}:{}:flags=area", detector.width, detector.height)
+            format!("{ingress},fps=fps={fps}:round=up{encode_format}[video]")
         };
-        let filters = format!(
-            "{timing}[accepted]showinfo@ingress=checksum=0,split[encode][sample];\
-             [encode]fps=fps={}:round=up{encode_format}[video];\
-             [sample]select='isnan(prev_selected_pts)+gte(pts-prev_selected_pts,{period})',\
-             {scale},format=gray,showinfo@gray=checksum=0[gray]",
-            config.camera.output_fps
-        );
         command.args(["-filter_complex", &filters, "-map", "[video]"]);
         encoding::video_encoder(
             command,
@@ -1751,19 +1941,21 @@ impl<'a> Attempt<'a> {
             miss_first_cut,
         );
         encoding::transport_output(command);
-        command.args([
-            "-map",
-            "[gray]",
-            "-c:v",
-            "rawvideo",
-            "-threads:v",
-            "1",
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            &format!("pipe:{gray_fd}"),
-        ]);
+        if let Some(gray_fd) = gray_fd {
+            command.args([
+                "-map",
+                "[gray]",
+                "-c:v",
+                "rawvideo",
+                "-threads:v",
+                "1",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "rawvideo",
+                &format!("pipe:{gray_fd}"),
+            ]);
+        }
     }
 
     fn audio_command(
@@ -1846,7 +2038,7 @@ impl<'a> Attempt<'a> {
     }
 }
 
-struct ReapedChild(Child);
+pub(crate) struct ReapedChild(pub(crate) Child);
 
 impl Drop for ReapedChild {
     fn drop(&mut self) {
@@ -1857,7 +2049,7 @@ impl Drop for ReapedChild {
     }
 }
 
-fn set_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
+pub(crate) fn set_nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
     let fd = fd.as_raw_fd();
     // SAFETY: fcntl borrows a live descriptor and takes an integer flag.
     unsafe {
@@ -2312,7 +2504,9 @@ fn append(attempt: &Attempt<'_>, draft: &mut Option<Draft>, bytes: &[u8]) {
 }
 
 fn draft(attempt: &Attempt<'_>) -> Option<Draft> {
-    match attempt.worker.scratch.draft(attempt.worker.segment_limit) {
+    let worker = attempt.worker;
+    let manual = worker.shared.lend_units.load(Ordering::Acquire);
+    match worker.scratch.draft_for(worker.segment_limit, manual) {
         Ok(draft) => Some(draft),
         Err(gap) => {
             attempt.worker.shared.gap(attempt.source, gap);
@@ -2647,7 +2841,7 @@ impl AudioOutput {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{ffi::OsString, sync::mpsc};
 
     use super::*;
@@ -2704,9 +2898,11 @@ mod tests {
         Partial,
         Unmatched,
         PartialWhileRunning,
+        Absent,
+        VideoOnlyRecovery,
     }
 
-    pub(super) struct Launch {
+    pub(crate) struct Launch {
         generation: u64,
         reopen: u8,
         at: Duration,
@@ -2719,7 +2915,11 @@ mod tests {
         "[video4linux2,v4l2 @ 0x1234] ioctl(VIDIOC_DQBUF): Input/output error";
     const TIMESTAMP_RESET: &str = "[showinfo@reset @ 0x1234] n: 0 pts: NOPTS";
 
-    pub(super) fn decode_fixture(attempt: &Attempt<'_>, command: &mut Command, gray_fd: RawFd) {
+    pub(super) fn decode_fixture(
+        attempt: &Attempt<'_>,
+        command: &mut Command,
+        gray_fd: Option<RawFd>,
+    ) {
         let Some(TimingFixture::Decode {
             tail,
             gray_fault,
@@ -2740,9 +2940,11 @@ mod tests {
         let script = match (attempt.generation, gray_fault) {
             (1, GrayFault::Unmatched) => format!(
                 "printf '%s\\n' \"$1\" >&2\nprintf '%s' \"$2\" >&2\nexec 2>&-\n\
-                 printf '%2304s' x >&{gray_fd}\nexit 1"
+                 printf '%2304s' x >&{}\nexit 1",
+                gray_fd.unwrap()
             ),
             (1, GrayFault::Partial | GrayFault::PartialWhileRunning) => {
+                let gray_fd = gray_fd.unwrap();
                 let finish = if matches!(gray_fault, GrayFault::PartialWhileRunning) {
                     "exec sleep 3"
                 } else {
@@ -2755,6 +2957,10 @@ mod tests {
                      printf x >&{gray_fd}\nexec {gray_fd}>&-\nsleep 0.05\n\
                      printf '%s\\n' \"$1\" >&2\nsleep 0.05\nprintf '%s' \"$2\" >&2\n{finish}"
                 )
+            }
+            (1, GrayFault::Absent | GrayFault::VideoOnlyRecovery) => {
+                "printf '%s\\n' \"$1\" >&2\nsleep 0.05\nprintf '%s\\n' \"$2\" >&2\nexec sleep 3"
+                    .to_owned()
             }
             _ => "exit 1".to_owned(),
         };
@@ -2792,7 +2998,7 @@ mod tests {
         Attempt::video_outputs(
             command,
             config,
-            gray_fd,
+            Some(gray_fd),
             VideoPath::Software,
             false,
             &timing,
@@ -3082,7 +3288,7 @@ mod tests {
                 output_fps: 15,
                 startup_timeout_seconds: 2,
             },
-            detector: DetectorConfig {
+            detector: Some(DetectorConfig {
                 width: 64,
                 height: 36,
                 pixel_threshold: 20,
@@ -3092,7 +3298,7 @@ mod tests {
                 confirmation_time: Duration::from_millis(200),
                 stabilization_time: Duration::from_secs(10),
                 background_time_constant: Duration::from_secs(30),
-            },
+            }),
             encoder: VideoEncoder::Software,
             render_device: None,
             fallback: false,
@@ -3106,6 +3312,7 @@ mod tests {
                 epoch: Instant::now() - Duration::from_millis(225),
                 cancelled: AtomicBool::new(false),
                 revoked: AtomicBool::new(false),
+                lend_units: AtomicBool::new(false),
                 queue_limits: [8, 256],
                 inner: Mutex::new(State::new(true, config.encoder, Arc::clone(&scratch))),
                 before_read: None,
@@ -3117,6 +3324,95 @@ mod tests {
             segment_limit: 1024 * 1024,
             timing_fixture: Some(TimingFixture::Video),
         }
+    }
+
+    pub(crate) fn start_video_only_decode_recovery(
+        capture: &mut Capture<'_>,
+        launches: mpsc::Sender<Launch>,
+    ) -> Result<CaptureSession, CaptureError> {
+        assert!(!capture.has_active_session());
+        let mut worker = fixture_worker();
+        let TrackConfig::Video(config) = &mut worker.config else {
+            unreachable!();
+        };
+        config.detector = None;
+        config.encoder = VideoEncoder::Vaapi;
+        config.render_device = Some("/unused/render".into());
+        worker.timeout =
+            Duration::from_secs(capture.settings.camera().startup_timeout_seconds.into());
+        worker.shared.lend_units.store(true, Ordering::Release);
+        {
+            let mut state = worker.shared.lock();
+            state.encoder = config.encoder;
+            state.tracks[Source::Microphone.index()].state = TrackState::Disabled;
+        }
+        worker.timing_fixture = Some(TimingFixture::Decode {
+            tail: "",
+            gray_fault: GrayFault::VideoOnlyRecovery,
+            launches,
+        });
+        capture.active = Arc::downgrade(&worker.scratch);
+        let mut session = CaptureSession {
+            shared: Arc::clone(&worker.shared),
+            workers: Vec::new(),
+            video_publication_wait: Duration::ZERO,
+        };
+        session.spawn(worker)?;
+        Ok(session)
+    }
+
+    pub(super) fn recover_video_only(attempt: &mut Attempt<'_>) -> bool {
+        if !matches!(
+            attempt.worker.timing_fixture,
+            Some(TimingFixture::Decode {
+                gray_fault: GrayFault::VideoOnlyRecovery,
+                ..
+            })
+        ) {
+            return false;
+        }
+        let TrackConfig::Video(config) = &attempt.worker.config else {
+            unreachable!();
+        };
+        if !config.cpu_decode_only {
+            return false;
+        }
+
+        // Model a working CPU-decoded source without a render node or FFmpeg.
+        // Only the real supervisor's decode downgrade can reach this branch.
+        assert_eq!(attempt.generation, 2);
+        attempt.video_path = Some(config.path(false));
+        let now = Instant::now();
+        attempt.ingress = Some((0, 0, now));
+        attempt.output = Some(now);
+        attempt.boundary = Some(now);
+        attempt.update_ready();
+        let start = (attempt.elapsed() + Duration::from_secs(1)).as_nanos() as i64;
+        let mut draft = attempt.worker.scratch.draft(1024).unwrap();
+        draft.append(&[42]).unwrap();
+        attempt.worker.shared.publish(
+            Source::Camera,
+            Timing {
+                generation: attempt.generation,
+                presentation_ns: start,
+                decode_ns: start,
+                playable_duration: Duration::from_secs(1),
+            },
+            Codec::H264 {
+                format: VideoFormat {
+                    width: config.camera.width,
+                    height: config.camera.height,
+                    frames_per_second: config.camera.output_fps,
+                },
+                boundary: RandomAccess::ClosedIdr,
+                frames: config.camera.output_fps,
+            },
+            draft,
+        );
+        while !attempt.worker.cancelled() {
+            thread::sleep(POLL);
+        }
+        true
     }
 
     #[test]
@@ -3202,7 +3498,7 @@ mod tests {
         let mut attempt = Attempt::new(&worker, 1, 0);
         let mut command = Command::new("true");
         assert_eq!(
-            attempt.video_command(&mut command, config, 9),
+            attempt.video_command(&mut command, config, Some(9)),
             Ok(VideoPath::VaapiDecodeEncode)
         );
         let args: Vec<_> = command
@@ -3283,8 +3579,8 @@ mod tests {
     }
 
     #[test]
-    fn vaapi_decode_invalid_gray_resolves_terminal_diagnostics_before_reopen() {
-        use GrayFault::{Partial, Unmatched};
+    fn vaapi_decode_resolves_terminal_diagnostics_before_reopen() {
+        use GrayFault::{Absent, Partial, Unmatched};
         for (gray_fault, tail, expected, downgraded, auto) in [
             (Partial, "", SourceFailure::ProcessExit, true, true),
             (Partial, "", SourceFailure::ProcessExit, true, false),
@@ -3303,6 +3599,21 @@ mod tests {
                 true,
             ),
             (Unmatched, "", SourceFailure::ProcessExit, true, true),
+            (Absent, "", SourceFailure::ProcessExit, true, true),
+            (
+                Absent,
+                SOURCE_FAULT,
+                SourceFailure::Unavailable,
+                false,
+                true,
+            ),
+            (
+                Absent,
+                TIMESTAMP_RESET,
+                SourceFailure::TimestampReset,
+                false,
+                true,
+            ),
             (
                 Unmatched,
                 SOURCE_FAULT,
@@ -3318,6 +3629,11 @@ mod tests {
             config.encoder = VideoEncoder::Vaapi;
             config.render_device = Some("/unused/render".into());
             config.fallback = auto;
+            let detector = !matches!(gray_fault, Absent);
+            if !detector {
+                config.detector = None;
+                worker.timeout = Duration::from_millis(300);
+            }
             worker.shared.lock().encoder = config.encoder;
             let (send, receive) = mpsc::channel();
             worker.timing_fixture = Some(TimingFixture::Decode {
@@ -3375,6 +3691,9 @@ mod tests {
                     .find(|pair| pair[0] == "-filter_complex")
                     .unwrap()[1];
                 assert_eq!(graph.contains("hwupload@capture"), index != 0 && downgraded);
+                assert_eq!(graph.contains("showinfo@gray"), detector);
+                assert_eq!(args.contains(&"[gray]"), detector);
+                assert!(graph.contains("showinfo@reset"));
                 if index > 0 {
                     assert!(
                         launch.at - launches[index - 1].at
@@ -3605,6 +3924,52 @@ mod tests {
         assert_eq!(attempt.check_deadline(), Ok(()));
         attempt.deadline = Instant::now() - Duration::from_secs(1);
         assert_eq!(attempt.check_deadline(), Err(SourceFailure::Timeout));
+    }
+
+    #[test]
+    fn manual_loans_use_backing_separate_from_recorder_scratch() {
+        use super::{File, MediaLease, Scratch, Source};
+        use std::{os::unix::fs::MetadataExt, sync::Arc};
+
+        let settings = Settings::parse(
+            &include_str!("../config.example.toml")
+                .replace("control = []", "control = [{ actor = 1001, route = 2001 }]")
+                .replace("delivery_routes = []", "delivery_routes = [2001]"),
+        )
+        .unwrap();
+        let session = CaptureSession::stalled_read_fixture(&settings, || {});
+        drop(session.take_unit());
+        // Model the mount's byte ceiling with a one-page capture allowance
+        // and use the real two descriptor paths for the data.
+        let mut scratch = Scratch::new(None, 0).unwrap();
+        scratch.limit = scratch.page;
+        let root = File::open(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mounted_device = root.metadata().unwrap().dev();
+        scratch.root = Some(root);
+        let scratch = Arc::new(scratch);
+        let info = MediaLease::empty_fixture().info();
+        let publish = |manual| {
+            let mut draft = scratch.draft_for(scratch.page, manual).unwrap();
+            draft.append(&[42]).unwrap();
+            session
+                .shared
+                .publish(Source::Microphone, info.timing, info.codec, draft);
+            session.take_unit().unwrap()
+        };
+        let recorder = publish(true);
+        let loan = recorder.lend().unwrap().unwrap();
+        assert_ne!(loan.file.metadata().unwrap().dev(), mounted_device);
+        assert_eq!(scratch.used.load(Ordering::Acquire), scratch.page);
+        drop(recorder);
+
+        for _ in 0..4 {
+            let recorder = publish(false);
+            assert!(recorder.lend().unwrap().is_none());
+            assert_eq!(recorder.read_at(0, &mut [0]).unwrap(), 1);
+            assert_eq!(scratch.used.load(Ordering::Acquire), scratch.page);
+        }
+        assert_eq!(loan.read_at(0, &mut [0]).unwrap(), 1);
+        assert_eq!(scratch.used.load(Ordering::Acquire), 0);
     }
 
     #[test]

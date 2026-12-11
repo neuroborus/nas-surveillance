@@ -8,7 +8,7 @@ width = 1920
 height = 1080
 input_fps = 30
 output_fps = 15
-# Also bounds the detector's initial seed wait once video reports ready.
+# Also bounds the initial detector seed wait and temporary manual startup.
 startup_timeout_seconds = 15
 
 [audio]
@@ -34,6 +34,9 @@ bitrate_kbps = 2000
 pre_roll_seconds = 3
 quiet_seconds = 10 # single detector stabilization and recording quiet window
 max_recording_seconds = 3600 # includes pre-roll and both playable stream tails
+# Manual capture allows two segment intervals, frame cadence lookahead,
+# and 300 ms of margin. Clips get five more seconds. Assembly has a
+# separate ten-second deadline.
 segment_seconds = 1
 max_segment_bytes = 1048576
 pre_roll_bytes = 4194304 # set to zero with pre_roll_seconds = 0
@@ -53,16 +56,21 @@ retention_days = 30
 # Pressure refuses additional reservations and preserves existing originals.
 min_archive_free_bytes = 10000000000
 spool_bytes = 536870912 # separate cap for spool files and grants
+# Manual media uses separate kernel memory budgets capped by this value. Hard caps
+# are 32 MiB for outstanding loans, 64 MiB for staging, and 32 MiB for output.
 scratch_bytes = 33554432
 
 [delivery]
 # Configured ceiling in decimal bytes, from 256000 up to 49999999.
+# Also caps each manual output.
 video_max_bytes = 45000000
 pending_jobs = 512
 archive_workers = 1 # one additional worker slot reserved for previews
 max_attempts = 12
 retry_initial_seconds = 5
 retry_max_seconds = 900
+# Manual output expires at the smaller of this timeout and 30 seconds.
+# A confirmed retryable failure keeps it for up to ten seconds within that limit.
 attempt_timeout_seconds = 120
 
 [authorization]

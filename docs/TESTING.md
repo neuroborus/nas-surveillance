@@ -87,7 +87,9 @@ frame without a timestamp. The supervisor fixture checks the next reopen
 and subsequent retries for CPU decode with the same VA-API encoder. The
 fixtures cover source-fault and timestamp-reset precedence, bounded
 diagnostic collection with a live child, retry exhaustion and
-generation-scoped path reporting.
+generation-scoped path reporting. The video-only fixture covers an open-pipe
+decode rejection and verifies that a source fault or timestamp reset observed
+during the short diagnostic drain still wins.
 
 The transfer suite runs serially after capture and recording. It requires
 FFmpeg and FFprobe 6.1 or later with the `fd` protocol, libx264 and AAC, a
@@ -227,6 +229,65 @@ publication handoff, stayed in the fake backlog, and reached publication after
 disarm. A focused capture unit test exercised revocation and
 scratch accounting during an in-flight read. Production composition,
 full-service recording and live delivery require later validation.
+
+Four focused offline event service tests passed with real SQLite, a fake
+publication port and transport, and synthetic media. They cover the 100-row
+history bound, metadata for unavailable media, exact-pair denials before
+lookup and opening, and handle rejection across requesters, publication
+revisions and service instances. They observe preview handoff before
+finalization, recorder input while transfer is stalled, and finalized notices
+with the trigger timestamp, media availability and total duration. They also
+verify independent destination authorization and rejection of wrong-requester,
+wrong-destination and superseded receipts. A disarmed shutdown returns
+a stopped result to the requester while the publication open is still
+blocked.
+
+A focused service regression drives a disarmed snapshot through a simulated
+VA-API decode rejection from a child that leaves its pipes open. The same
+request completes after CPU fallback within the original startup budget. The
+fixture observes one source admission and confirmed release before handoff.
+
+Focused offline manual service tests exercised requester-bound handles and
+attempts, current-frame selection from the shared stream, and arm waiting for
+confirmed release of the temporary source. They covered missing and mismatched
+identities, camera reopen within one surveillance session, and cancellation on
+disarm and shutdown. A snapshot completed while recorder sealing was blocked.
+Its video reached the recorder after sealing despite AAC backlog pressure.
+A snapshot also completed when the coordinator read an on-time collection
+report after the collection deadline. A separate pressure test
+held a manual read while all recorder input still arrived. The backing-store
+fixture also held a loan while the recorder repeatedly filled its one-page
+scratch allowance. It verified that the loan was on independent backing and
+that mounted recorder files could not be lent.
+
+The same payload was retried after a confirmed transient failure. The first
+receipt could not settle the retry. Delivered, terminal and ambiguous outcomes
+released output. Disarm while already disarmed reclaimed retained and
+in-flight output. Revoking a verified pair reclaimed a stalled transfer
+and cancelled a pending request, and expiry revoked and reclaimed an
+in-flight transfer before any receipt arrived. The clip collector preserved
+the complete audio window when the microphone reopened before the final
+video fragment arrived. It also used a new microphone generation that
+covered the whole window after an earlier reopen.
+
+Focused synthetic service cases used the real capture adapter. They decoded
+full-resolution snapshots, including a request after a 1 fps frame boundary,
+and playable five-second MP4 clips. A disarmed snapshot reported the real
+capture session's disabled microphone track with audio configured on.
+Decoded flash and tone onsets matched within 140 ms in clips with audio in
+both surveillance states. Clips without audio reported degradation in both
+states. The recorder continued receiving readable media during armed
+snapshots and clips and while a snapshot send awaited its receipt. Hardware
+capture, live transfer and target resource acceptance remain pending.
+
+The supervisor ran all eight cases in the synthetic capture suite for
+reviewed component `f8690d9` with Rust 1.100.1 in the pinned Ubuntu 26.04
+image with FFmpeg 8.0.1. All passed in 70.00 seconds. The suite includes
+armed capture alongside recording, disarmed video-only snapshots and a
+snapshot requested just after a 1 fps frame boundary. The run used synthetic
+inputs with no devices, network or credentials. This is component evidence.
+The ignored manual cases run in the current `check-media` capture suite at
+Runner FINALIZE.
 
 The coordinator regressions also cover a capacity rejection without a start
 failure, retry at the original detector timestamp when capacity returns, and
@@ -390,9 +451,9 @@ operator verified `BotClient::send_video`. Hosted Telegram accepted a
 544,839-byte synthetic MP4 with five seconds of H.264 video and mono AAC.
 The probe established standalone outbound transport acceptance.
 
-Production recorder and archive worker composition, Telegram command
-handling, storage lease and spool wiring, durable delivery, and the hardware
-retest remain pending. Full-service acceptance still includes target
+The production entry point, recorder and archive worker composition,
+Telegram command and reply bridge, storage lease and spool wiring, durable
+delivery, and the hardware retest remain pending. Full-service acceptance still includes target
 calibration, capture and A/V behavior, playable recording and delivery,
 deployment, and resource use. The supervising operator owns target validation
 and readiness reporting through the existing Telegram relay, including

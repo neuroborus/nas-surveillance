@@ -86,6 +86,13 @@ impl From<rusqlite::Error> for StorageError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IncidentId(i64);
 
+impl IncidentId {
+    /// Stable event identifier within this database.
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EventPartId(i64);
 

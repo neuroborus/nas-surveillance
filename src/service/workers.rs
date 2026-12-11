@@ -18,8 +18,9 @@ use crate::{
 };
 
 use super::{
-    MEDIA_BATCH, POLL, Publication, PublicationProgress, PublicationStatus, Recorder,
-    RecorderInput, RecorderStart, STATUS_REFRESH, WORKER_RETRY,
+    EventMedia, EventMediaKind, MEDIA_BATCH, POLL, Publication, PublicationProgress,
+    PublicationStatus, Recorder, RecorderInput, RecorderStart, STATUS_REFRESH, WORKER_RETRY,
+    events::EventUpdate,
 };
 
 /// Each worker has a dedicated operation mailbox and a reserved terminal reply.
@@ -35,12 +36,15 @@ pub(super) struct Port<Q, R> {
 }
 
 pub(super) fn worker<Q, R>() -> (Worker<Q, R>, Port<Q, R>) {
-    worker_with_reports(1)
+    worker_with_capacity(1, 1)
 }
 
-pub(super) fn worker_with_reports<Q, R>(capacity: usize) -> (Worker<Q, R>, Port<Q, R>) {
-    let (commands, requests) = mpsc::sync_channel(1);
-    let (replies, reports) = mpsc::sync_channel(capacity);
+pub(super) fn worker_with_capacity<Q, R>(
+    capacity: usize,
+    reports: usize,
+) -> (Worker<Q, R>, Port<Q, R>) {
+    let (commands, requests) = mpsc::sync_channel(capacity);
+    let (replies, reports) = mpsc::sync_channel(reports);
     (
         Worker { commands, reports },
         Port {
@@ -67,33 +71,43 @@ impl<Q, R> Worker<Q, R> {
     }
 }
 
-pub(super) type WriteResult = (IntentWrite, Result<(), StorageError>);
+pub(super) enum StorageOperation {
+    Write(IntentWrite),
+    History,
+}
+
+pub(super) enum StorageReport {
+    Written(IntentWrite, Result<(), StorageError>),
+    History(Result<Vec<Incident>, StorageError>),
+}
 
 pub(super) fn storage(
-    port: Port<IntentWrite, WriteResult>,
+    port: Port<StorageOperation, StorageReport>,
     mut storage: Storage,
     mut write: impl FnMut(&mut Storage, IntentWrite) -> Result<(), StorageError>,
     last_event: &Mutex<Option<Incident>>,
 ) {
     let mut refresh_at = Instant::now() + STATUS_REFRESH;
     loop {
-        match port
+        let report = match port
             .commands
             .recv_timeout(refresh_at.saturating_duration_since(Instant::now()))
         {
-            Ok(intent) => {
-                let result = write(&mut storage, intent);
-                if port.reports.send((intent, result)).is_err() {
-                    break;
-                }
+            Ok(StorageOperation::Write(intent)) => {
+                StorageReport::Written(intent, write(&mut storage, intent))
             }
+            Ok(StorageOperation::History) => StorageReport::History(storage.recent_incidents()),
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 if let Ok(incident) = storage.latest_incident() {
                     *last_event.lock().unwrap() = incident;
                 }
                 refresh_at = Instant::now() + STATUS_REFRESH;
+                continue;
             }
+        };
+        if port.reports.send(report).is_err() {
+            break;
         }
     }
 }
@@ -107,6 +121,7 @@ pub(super) trait SourceSession: Send {
     fn take_event(&self) -> Option<CaptureEvent>;
     fn take_gray(&self) -> Option<GraySample>;
     fn take_unit(&self) -> Option<MediaLease>;
+    fn set_manual_consumer(&self, _active: bool) {}
     fn stop(&mut self) -> Result<(), CaptureError>;
 }
 
@@ -129,37 +144,65 @@ impl SourceSession for CaptureSession {
     fn take_unit(&self) -> Option<MediaLease> {
         self.take_unit()
     }
+    fn set_manual_consumer(&self, active: bool) {
+        self.set_manual_consumer(active);
+    }
     fn stop(&mut self) -> Result<(), CaptureError> {
         self.stop()
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SourceOwner {
+    Surveillance(SessionId),
+    Manual(u64),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SourceMode {
+    Surveillance,
+    Snapshot,
+    Clip,
+}
+
 pub(super) enum SourceOperation {
-    Open(SessionId, Arc<AtomicBool>),
-    Close(SessionId, Box<dyn SourceSession>),
+    Open(SourceOwner, SourceMode, Arc<AtomicBool>),
+    Close(SourceOwner, Box<dyn SourceSession>),
 }
 
 pub(super) enum SourceReport {
-    Opened(SessionId, Option<Box<dyn SourceSession>>),
-    Closed(SessionId),
-    CloseFailed(SessionId, Box<dyn SourceSession>),
+    Opened(SourceOwner, Option<Box<dyn SourceSession>>),
+    Closed(SourceOwner),
+    CloseFailed(SourceOwner, Box<dyn SourceSession>),
+}
+
+impl SourceReport {
+    pub(super) fn owner(&self) -> SourceOwner {
+        match self {
+            Self::Opened(owner, _) | Self::Closed(owner) | Self::CloseFailed(owner, _) => *owner,
+        }
+    }
 }
 
 pub(super) fn source(
     port: Port<SourceOperation, SourceReport>,
     settings: &Settings,
-    mut start: impl FnMut(&mut Capture<'_>, &AtomicBool) -> Result<Box<dyn SourceSession>, CaptureError>,
+    mut start: impl FnMut(
+        &mut Capture<'_>,
+        SourceMode,
+        &AtomicBool,
+    ) -> Result<Box<dyn SourceSession>, CaptureError>,
     shutdown: &AtomicBool,
 ) {
     let mut capture = Capture::new(settings);
     while let Ok(command) = port.commands.recv() {
         let report = match command {
-            SourceOperation::Open(id, cancelled) => {
+            SourceOperation::Open(id, mode, cancelled) => {
                 let source =
                     if cancelled.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
                         None
                     } else {
-                        start(&mut capture, &cancelled).ok()
+                        start(&mut capture, mode, &cancelled).ok()
                     };
                 if source.is_none() {
                     // A partial spawn can leave a source completing its own
@@ -332,29 +375,72 @@ fn observe_units(
     Ok(())
 }
 
-pub(super) struct PublicationReport {
-    pub(super) progress: PublicationProgress,
-    pub(super) status: PublicationStatus,
+pub(super) enum PublicationOperation {
+    Poll,
+    Inspect(Vec<Incident>),
+    Open(EventMedia),
+}
+
+pub(super) enum PublicationReport {
+    Polled(PublicationProgress, PublicationStatus, Option<EventUpdate>),
+    Inspected(Vec<(Incident, super::EventAvailability)>),
+    Opened(std::io::Result<Option<std::fs::File>>),
 }
 
 pub(super) fn publish(
-    port: Port<(), PublicationReport>,
+    port: Port<PublicationOperation, PublicationReport>,
     mut publication: impl Publication,
     shutdown: &AtomicBool,
 ) {
-    while port.commands.recv().is_ok() {
-        if shutdown.load(Ordering::Acquire) {
-            // Keep the worker alive until the coordinator closes its mailbox.
-            // Any in-flight part remains recoverable at its durable owner.
-            continue;
-        }
-        let progress = publication.publish_next(shutdown);
-        let status = publication.status(shutdown);
-        if port
-            .reports
-            .send(PublicationReport { progress, status })
-            .is_err()
-        {
+    while let Ok(command) = port.commands.recv() {
+        let report = match command {
+            PublicationOperation::Poll => {
+                if shutdown.load(Ordering::Acquire) {
+                    continue;
+                }
+                let progress = publication.publish_next(shutdown);
+                let status = publication.status(shutdown);
+                let event = if shutdown.load(Ordering::Acquire) {
+                    None
+                } else {
+                    publication.take_ready_event(shutdown).and_then(|ready| {
+                        let availability =
+                            publication.event_availability(ready.incident.id, shutdown);
+                        let announced = match ready.kind {
+                            EventMediaKind::Preview => availability.preview_revision.is_some(),
+                            EventMediaKind::Recording => availability.recording.is_some(),
+                        };
+                        announced.then_some(EventUpdate {
+                            ready,
+                            availability,
+                        })
+                    })
+                };
+                PublicationReport::Polled(progress, status, event)
+            }
+            PublicationOperation::Inspect(incidents) => {
+                let mut events = Vec::with_capacity(incidents.len());
+                for incident in incidents {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    events.push((
+                        incident,
+                        publication.event_availability(incident.id, shutdown),
+                    ));
+                }
+                PublicationReport::Inspected(events)
+            }
+            PublicationOperation::Open(media) => {
+                let result = if shutdown.load(Ordering::Acquire) {
+                    Ok(None)
+                } else {
+                    publication.open_event_media(media, shutdown)
+                };
+                PublicationReport::Opened(result)
+            }
+        };
+        if port.reports.send(report).is_err() {
             break;
         }
     }
