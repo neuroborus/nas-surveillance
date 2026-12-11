@@ -19,3 +19,4 @@ check-media:
     command -v ffmpeg
     command -v ffprobe
     cargo test --locked --test media_capture --test media_recording -- --ignored
+    cargo test --locked --test transfer -- --ignored --test-threads=1

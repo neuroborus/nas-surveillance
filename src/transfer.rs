@@ -1,0 +1,1625 @@
+//! Offline preparation of leased MP4 media for hosted video delivery.
+
+use std::{
+    fmt,
+    fs::File,
+    io::{self, Read},
+    ops::Range,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            fs::{FileExt, MetadataExt},
+            process::CommandExt,
+        },
+    },
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use crate::config::{HOSTED_VIDEO_LIMIT_BYTES, MAX_RECORDING_SECONDS, Settings};
+
+const SOURCE_LIMIT_US: i64 = MAX_RECORDING_SECONDS as i64 * 1_000_000;
+const POLL: Duration = Duration::from_millis(5);
+const CLOCK_TOLERANCE_US: i64 = 2;
+const QUALITY: [&str; 5] = ["23", "30", "37", "44", "51"];
+
+/// A regular, immutable file held by the caller's authorized media lease.
+/// The caller verifies access and keeps the storage lease alive for the
+/// lifetime of this borrow and any resulting payload.
+pub struct AuthorizedSource<'a> {
+    file: &'a File,
+}
+
+impl<'a> AuthorizedSource<'a> {
+    pub fn from_caller_lease(file: &'a File) -> Self {
+        Self { file }
+    }
+}
+
+/// A caller-reserved, service-owned directory and its available spool budget.
+/// The directory must be private (mode 0700 or equivalent), and its filesystem
+/// must support Linux unnamed temporary files. One preparation uses it at a time.
+pub struct Workspace {
+    directory: File,
+    bytes: u64,
+    files: u32,
+    expires_at: Instant,
+    cancellation: Cancellation,
+}
+
+impl Workspace {
+    pub fn new(
+        directory: File,
+        bytes: u64,
+        files: u32,
+        expires_at: Instant,
+        cancellation: Cancellation,
+    ) -> Self {
+        Self {
+            directory,
+            bytes,
+            files,
+            expires_at,
+            cancellation,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        *self.0.cancelled.lock().unwrap() = true;
+        self.0.wake.notify_all();
+    }
+
+    fn check(&self, expires_at: Instant) -> Result<(), TransferError> {
+        if *self.0.cancelled.lock().unwrap() {
+            Err(TransferError::Cancelled)
+        } else if Instant::now() >= expires_at {
+            Err(TransferError::Expired)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Stable caller-assigned media/job identity paired with playback ordinal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PartId {
+    pub job: u64,
+    pub ordinal: u32,
+}
+
+/// Half-open presentation interval relative to the beginning of the source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceInterval {
+    pub start: Duration,
+    pub end: Duration,
+}
+
+/// Persist this before sending and reuse it until delivery is confirmed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Part {
+    pub id: PartId,
+    pub interval: SourceInterval,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArchiveResume {
+    Start,
+    Unconfirmed(Part),
+    Confirmed(Part),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Request {
+    Archive {
+        job: u64,
+        resume: ArchiveResume,
+    },
+    /// The prepared source is the entire requested preview or manual window.
+    Clip {
+        job: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Audio {
+    Aac,
+    VideoOnly,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PayloadKind {
+    Original,
+    StreamCopy,
+    Reencoded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PayloadInfo {
+    pub part: Part,
+    pub bytes: u64,
+    pub audio: Audio,
+    pub kind: PayloadKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    Inspecting,
+    Preparing { id: PartId, kind: PayloadKind },
+    OutputLimit { id: PartId },
+    Ready(PayloadInfo),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransferError {
+    SourceFile,
+    MalformedMedia,
+    UnsupportedMedia,
+    InvalidPart,
+    Workspace,
+    WorkspaceLimit,
+    ToolUnavailable,
+    ToolIo,
+    PartDoesNotFit,
+    RecordedIntervalDoesNotFit,
+    WindowDoesNotFit,
+    Cancelled,
+    Expired,
+    TimedOut,
+}
+
+impl fmt::Display for TransferError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for TransferError {}
+
+/// Prepares at most one payload. None means the caller confirmed the final
+/// archive interval. Release the payload before asking for the next part.
+pub fn prepare<'a>(
+    settings: &Settings,
+    source: AuthorizedSource<'a>,
+    workspace: Workspace,
+    request: Request,
+    mut progress: impl FnMut(Progress),
+) -> Result<Option<Payload<'a>>, TransferError> {
+    let control = Control {
+        cancellation: workspace.cancellation.clone(),
+        expiry: workspace.expires_at,
+        timeout: Instant::now()
+            + Duration::from_secs(settings.delivery().attempt_timeout_seconds.into()),
+    };
+    control.check()?;
+    let directory = lock_workspace(&workspace.directory)?;
+    let metadata = source
+        .file
+        .metadata()
+        .map_err(|_| TransferError::SourceFile)?;
+    // SAFETY: F_GETFL only inspects the open descriptor.
+    let flags = unsafe { libc::fcntl(source.file.as_raw_fd(), libc::F_GETFL) };
+    if !metadata.is_file()
+        || flags == -1
+        || flags & libc::O_PATH != 0
+        || flags & libc::O_ACCMODE == libc::O_WRONLY
+    {
+        return Err(TransferError::SourceFile);
+    }
+    let source_file = reopen(source.file).map_err(|_| TransferError::SourceFile)?;
+
+    let ceiling = settings
+        .delivery()
+        .video_max_bytes
+        .min(HOSTED_VIDEO_LIMIT_BYTES);
+    progress(Progress::Inspecting);
+    let media = probe(&source_file, &control)?;
+    let can_borrow = media.deliverable(metadata.len(), ceiling);
+    let limit = workspace.bytes.min(ceiling - 1);
+    let planning_limit = if can_borrow { metadata.len() } else { limit };
+    let Some(selection) = select(&media, request, metadata.len(), planning_limit)? else {
+        return Ok(None);
+    };
+    let Selection {
+        id,
+        span,
+        flexible,
+        failure,
+    } = selection;
+    let (file, info) = if span == media.span && can_borrow {
+        (
+            source_file,
+            media.info(id, span, metadata.len(), PayloadKind::Original),
+        )
+    } else {
+        if workspace.files == 0 || limit == 0 {
+            return Err(TransferError::WorkspaceLimit);
+        }
+        let mut work = Preparation {
+            control: &control,
+            source: &source_file,
+            media: &media,
+            directory: &directory,
+            limit,
+            ceiling,
+            id,
+            output_limited: false,
+            progress: &mut progress,
+        };
+        match work.part(span, flexible)? {
+            Some(part) => part,
+            None if failure != TransferError::RecordedIntervalDoesNotFit
+                && !media.compatible()
+                && !work.output_limited =>
+            {
+                return Err(TransferError::UnsupportedMedia);
+            }
+            None => return Err(failure),
+        }
+    };
+    control.check()?;
+    let payload = Payload::new(file, directory, info, source, workspace)?;
+    progress(Progress::Ready(info));
+    control.check()?;
+    Ok(Some(payload))
+}
+
+fn reopen(file: &File) -> io::Result<File> {
+    // Reopen the descriptor so child seeks and caller reads have separate cursors.
+    File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+fn lock_workspace(file: &File) -> Result<File, TransferError> {
+    let metadata = file.metadata().map_err(|_| TransferError::Workspace)?;
+    // SAFETY: geteuid has no arguments.
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(TransferError::Workspace);
+    }
+    let directory = reopen(file).map_err(|_| TransferError::Workspace)?;
+    // SAFETY: flock operates on the owned descriptor.
+    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(TransferError::Workspace);
+    }
+    Ok(directory)
+}
+
+/// Holds exactly one opened payload. The workspace lock and any temporary
+/// inode are released on cancellation, expiry, explicit release or drop.
+pub struct Payload<'a> {
+    info: PayloadInfo,
+    state: Arc<LeaseState>,
+    cancellation: Cancellation,
+    expiry: Instant,
+    monitor: Option<JoinHandle<()>>,
+    _source: AuthorizedSource<'a>,
+}
+
+struct LeaseState {
+    open: Mutex<Option<OpenPayload>>,
+    released: AtomicBool,
+}
+
+struct OpenPayload {
+    file: File,
+    _directory: File,
+}
+
+impl<'a> Payload<'a> {
+    fn new(
+        file: File,
+        directory: File,
+        info: PayloadInfo,
+        source: AuthorizedSource<'a>,
+        workspace: Workspace,
+    ) -> Result<Self, TransferError> {
+        let state = Arc::new(LeaseState {
+            open: Mutex::new(Some(OpenPayload {
+                file,
+                _directory: directory,
+            })),
+            released: AtomicBool::new(false),
+        });
+        let expiry = workspace.expires_at;
+        let cancellation = workspace.cancellation;
+        let monitor_state = Arc::clone(&state);
+        let monitor_cancel = cancellation.clone();
+        let monitor = thread::Builder::new()
+            .name("transfer-expiry".into())
+            .spawn(move || {
+                let signal = &monitor_cancel.0;
+                let mut cancelled = signal.cancelled.lock().unwrap();
+                while !*cancelled && !monitor_state.released.load(Ordering::Acquire) {
+                    let remaining = expiry.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    (cancelled, _) = signal.wake.wait_timeout(cancelled, remaining).unwrap();
+                }
+                drop(cancelled);
+                monitor_state.open.lock().unwrap().take();
+            })
+            .map_err(|_| TransferError::ToolIo)?;
+        Ok(Self {
+            info,
+            state,
+            cancellation,
+            expiry,
+            monitor: Some(monitor),
+            _source: source,
+        })
+    }
+
+    pub fn info(&self) -> PayloadInfo {
+        self.info
+    }
+
+    pub fn reader(&mut self) -> PayloadReader<'_> {
+        PayloadReader {
+            state: &self.state,
+            cancellation: &self.cancellation,
+            expiry: self.expiry,
+            offset: 0,
+        }
+    }
+
+    /// Closes the payload and releases the workspace before returning.
+    pub fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Payload<'_> {
+    fn drop(&mut self) {
+        {
+            let _signal = self.cancellation.0.cancelled.lock().unwrap();
+            self.state.released.store(true, Ordering::Release);
+            self.cancellation.0.wake.notify_all();
+        }
+        if let Some(monitor) = self.monitor.take() {
+            let _ = monitor.join();
+        }
+    }
+}
+
+/// Streams bytes without revealing a path or exporting the underlying file.
+pub struct PayloadReader<'a> {
+    state: &'a LeaseState,
+    cancellation: &'a Cancellation,
+    expiry: Instant,
+    offset: u64,
+}
+
+impl PayloadReader<'_> {
+    /// Returns typed cancellation and expiry errors in addition to read failures.
+    pub fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize, TransferError> {
+        self.read_with(|file, offset| file.read_at(buffer, offset))
+    }
+
+    fn read_with(
+        &mut self,
+        read: impl FnOnce(&File, u64) -> io::Result<usize>,
+    ) -> Result<usize, TransferError> {
+        self.cancellation.check(self.expiry)?;
+        let open = self.state.open.lock().unwrap();
+        self.cancellation.check(self.expiry)?;
+        let file = &open.as_ref().ok_or(TransferError::ToolIo)?.file;
+        let count = read(file, self.offset);
+        self.cancellation.check(self.expiry)?;
+        let count = count.map_err(|_| TransferError::ToolIo)?;
+        self.offset += count as u64;
+        Ok(count)
+    }
+}
+
+impl Read for PayloadReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // Interrupted invites std::io to retry forever after cancellation.
+        self.read_chunk(buffer).map_err(io::Error::other)
+    }
+}
+
+struct Control {
+    cancellation: Cancellation,
+    expiry: Instant,
+    timeout: Instant,
+}
+
+impl Control {
+    fn check(&self) -> Result<(), TransferError> {
+        self.cancellation.check(self.expiry)?;
+        if Instant::now() >= self.timeout {
+            return Err(TransferError::TimedOut);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Span {
+    start: i64,
+    end: i64,
+}
+
+impl Span {
+    fn length(self) -> i64 {
+        self.end - self.start
+    }
+
+    fn intersection(self, other: Self) -> Option<Self> {
+        let span = Self {
+            start: self.start.max(other.start),
+            end: self.end.min(other.end),
+        };
+        (span.start < span.end).then_some(span)
+    }
+
+    fn relative_to(self, origin: i64) -> Self {
+        Self {
+            start: self.start - origin,
+            end: self.end - origin,
+        }
+    }
+
+    fn as_source_interval(self, origin: i64) -> SourceInterval {
+        let span = self.relative_to(origin);
+        SourceInterval {
+            start: Duration::from_micros(span.start as u64),
+            end: Duration::from_micros(span.end as u64),
+        }
+    }
+}
+
+struct Stream {
+    span: Span,
+    compatible: bool,
+}
+
+struct VideoFrame {
+    pts: i64,
+    key: bool,
+}
+
+struct Media {
+    span: Span,
+    video: Stream,
+    frames: Vec<VideoFrame>,
+    audio: Option<AudioStream>,
+}
+
+struct AudioStream {
+    stream: Stream,
+    rate: u32,
+    coverage: Vec<Span>,
+}
+
+impl AudioStream {
+    fn sample_at(&self, micros: i64) -> i64 {
+        let scaled = i128::from(micros) * i128::from(self.rate);
+        ((scaled + scaled.signum() * 500_000) / 1_000_000) as i64
+    }
+
+    fn micros_at(&self, sample: i64) -> i64 {
+        let rate = i128::from(self.rate);
+        let scaled = i128::from(sample) * 1_000_000;
+        ((scaled + scaled.signum() * (rate / 2)) / rate) as i64
+    }
+
+    fn record_frame(&mut self, frame: Span) -> Result<(), TransferError> {
+        if let Some(last) = self.coverage.last_mut() {
+            let gap = frame.start - last.end;
+            if gap < -CLOCK_TOLERANCE_US || frame.end <= last.end {
+                return Err(TransferError::MalformedMedia);
+            }
+            if gap <= CLOCK_TOLERANCE_US {
+                last.end = frame.end;
+                return Ok(());
+            }
+        }
+        if self.coverage.len() == 4096 {
+            return Err(TransferError::UnsupportedMedia);
+        }
+        self.coverage.push(frame);
+        Ok(())
+    }
+
+    fn in_span(&self, span: Span) -> impl DoubleEndedIterator<Item = Span> + Clone + '_ {
+        self.coverage
+            .iter()
+            .filter_map(move |audio| audio.intersection(span))
+            .filter(|audio| self.sample_at(audio.start) < self.sample_at(audio.end))
+    }
+}
+
+impl Media {
+    fn deliverable(&self, bytes: u64, ceiling: u64) -> bool {
+        bytes > 0 && bytes < ceiling && self.compatible()
+    }
+
+    fn compatible(&self) -> bool {
+        self.video.compatible
+            && self.frames[0].key
+            && self
+                .audio
+                .as_ref()
+                .is_none_or(|audio| audio.stream.compatible)
+    }
+
+    fn audio_in(&self, span: Span) -> impl DoubleEndedIterator<Item = Span> + Clone + '_ {
+        self.audio.iter().flat_map(move |audio| audio.in_span(span))
+    }
+
+    fn info(&self, id: PartId, span: Span, bytes: u64, kind: PayloadKind) -> PayloadInfo {
+        PayloadInfo {
+            part: Part {
+                id,
+                interval: span.as_source_interval(self.span.start),
+            },
+            bytes,
+            audio: if self.audio_in(span).next().is_some() {
+                Audio::Aac
+            } else {
+                Audio::VideoOnly
+            },
+            kind,
+        }
+    }
+
+    fn is_boundary(&self, time: i64) -> bool {
+        time == self.span.start
+            || time == self.span.end
+            || self
+                .frames
+                .binary_search_by_key(&time, |frame| frame.pts)
+                .is_ok()
+    }
+}
+
+struct Selection {
+    id: PartId,
+    span: Span,
+    flexible: bool,
+    failure: TransferError,
+}
+
+fn select(
+    media: &Media,
+    request: Request,
+    bytes: u64,
+    limit: u64,
+) -> Result<Option<Selection>, TransferError> {
+    let (job, resume) = match request {
+        Request::Clip { job } => {
+            return Ok(Some(Selection {
+                id: PartId { job, ordinal: 0 },
+                span: media.span,
+                flexible: false,
+                failure: TransferError::WindowDoesNotFit,
+            }));
+        }
+        Request::Archive { job, resume } => (job, resume),
+    };
+    let mut id = PartId { job, ordinal: 0 };
+    let mut start = media.span.start;
+    if let ArchiveResume::Unconfirmed(part) | ArchiveResume::Confirmed(part) = resume {
+        let invalid = TransferError::InvalidPart;
+        let absolute = |value: Duration| {
+            let micros = i64::try_from(value.as_micros()).map_err(|_| invalid)?;
+            if !value.subsec_nanos().is_multiple_of(1000) || micros > media.span.length() {
+                return Err(invalid);
+            }
+            Ok(media.span.start + micros)
+        };
+        let span = Span {
+            start: absolute(part.interval.start)?,
+            end: absolute(part.interval.end)?,
+        };
+        if part.id.job != job
+            || span.length() <= 0
+            || !media.is_boundary(span.start)
+            || !media.is_boundary(span.end)
+            || (part.id.ordinal == 0) != (span.start == media.span.start)
+            || !media
+                .frames
+                .iter()
+                .any(|frame| (span.start..span.end).contains(&frame.pts))
+        {
+            return Err(invalid);
+        }
+        if matches!(resume, ArchiveResume::Unconfirmed(_)) {
+            return Ok(Some(Selection {
+                id: part.id,
+                span,
+                flexible: false,
+                failure: TransferError::RecordedIntervalDoesNotFit,
+            }));
+        }
+        if span.end == media.span.end {
+            return Ok(None);
+        }
+        id.ordinal = part.id.ordinal.checked_add(1).ok_or(invalid)?;
+        start = span.end;
+    }
+
+    let mut end = media.span.end;
+    if bytes > limit && limit > 0 {
+        let estimate = (u128::from(limit) * media.span.length() as u128 / u128::from(bytes)) as i64;
+        let target = start + estimate;
+        if target < end {
+            let first = media.frames.partition_point(|frame| frame.pts < start);
+            let boundaries = &media.frames[first + 1..];
+            end = boundaries
+                .iter()
+                .rev()
+                .find(|frame| frame.pts <= target && frame.key)
+                .or_else(|| boundaries.iter().rev().find(|frame| frame.pts <= target))
+                .or_else(|| boundaries.first())
+                .map_or(end, |frame| frame.pts);
+        }
+    }
+    Ok(Some(Selection {
+        id,
+        span: Span { start, end },
+        flexible: true,
+        failure: TransferError::PartDoesNotFit,
+    }))
+}
+
+struct Preparation<'a, 'b> {
+    control: &'a Control,
+    source: &'a File,
+    media: &'a Media,
+    directory: &'a File,
+    limit: u64,
+    ceiling: u64,
+    id: PartId,
+    output_limited: bool,
+    progress: &'b mut dyn FnMut(Progress),
+}
+
+impl Preparation<'_, '_> {
+    fn part(
+        &mut self,
+        mut span: Span,
+        flexible: bool,
+    ) -> Result<Option<(File, PayloadInfo)>, TransferError> {
+        for _ in 0..4 {
+            let at_keyframe = self
+                .media
+                .frames
+                .iter()
+                .find(|frame| frame.pts >= span.start)
+                .is_some_and(|frame| frame.key);
+            // Seeking into AAC drops the preceding packet's decoder overlap,
+            // even when the cut is on an AAC packet boundary. Only copy audio
+            // from the original start, with its priming packets intact.
+            let keeps_priming = (span.start == self.media.span.start && span.start == 0)
+                || self.media.audio_in(span).next().is_none();
+            if self.media.compatible()
+                && at_keyframe
+                && keeps_priming
+                && let Some(part) = self.candidate(span, None)?
+            {
+                return Ok(Some(part));
+            }
+            for quality in QUALITY {
+                if let Some(part) = self.candidate(span, Some(quality))? {
+                    return Ok(Some(part));
+                }
+            }
+            if !flexible {
+                break;
+            }
+            let midpoint = span.start + span.length() / 2;
+            let index = self
+                .media
+                .frames
+                .partition_point(|frame| frame.pts <= midpoint);
+            let Some(frame) = index
+                .checked_sub(1)
+                .and_then(|index| self.media.frames.get(index))
+            else {
+                break;
+            };
+            if frame.pts <= span.start
+                || frame.pts >= span.end
+                || frame.pts == self.media.frames[0].pts
+            {
+                break;
+            }
+            span.end = frame.pts;
+        }
+        Ok(None)
+    }
+
+    fn candidate(
+        &mut self,
+        span: Span,
+        quality: Option<&str>,
+    ) -> Result<Option<(File, PayloadInfo)>, TransferError> {
+        let kind = if quality.is_some() {
+            PayloadKind::Reencoded
+        } else {
+            PayloadKind::StreamCopy
+        };
+        (self.progress)(Progress::Preparing { id: self.id, kind });
+        self.control.check()?;
+        let file = temporary_file(self.directory)?;
+        let mut command = media_command("ffmpeg", self.source)?;
+        command.args([
+            "-nostdin",
+            "-xerror",
+            "-filter_threads",
+            "1",
+            "-copyts",
+            "-i",
+            "fd:",
+        ]);
+        let mut audio = self.media.audio_in(span);
+        let audio = audio.next().map(|first| Span {
+            start: first.start,
+            end: audio.next_back().map_or(first.end, |last| last.end),
+        });
+        command.args(["-map", "0:v:0"]);
+        if audio.is_some() {
+            command.args(["-map", "0:a:0"]);
+        }
+        if let Some(quality) = quality {
+            let video = format!(
+                "settb=AVTB,trim=start_pts={}:end_pts={},setpts=PTS-({}),pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                span.start, span.end, span.start,
+            );
+            command.args([
+                "-vf",
+                &video,
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "veryfast",
+                "-threads",
+                "2",
+                "-crf",
+                quality,
+                "-bf",
+                "0",
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base:v",
+                "1/1000000",
+            ]);
+            if let Some((track, audio)) = self.media.audio.as_ref().zip(audio) {
+                let rate = track.rate.to_string();
+                // Work in sample ticks and set both compensation thresholds
+                // below one sample even at the highest supported rate.
+                let filter = format!(
+                    "asettb=1/{rate},atrim=start_pts={}:end_pts={},asetpts=PTS-({}),aresample=first_pts=0:min_comp=0.000001:min_hard_comp=0.000001",
+                    track.sample_at(audio.start),
+                    track.sample_at(audio.end),
+                    track.sample_at(span.start),
+                );
+                command.args(["-af", &filter, "-c:a", "aac", "-ar", &rate, "-b:a", "64k"]);
+            }
+        } else {
+            if span.start != 0 {
+                command.args(["-ss", &seconds(span.start)]);
+            }
+            command.args(["-t", &seconds(span.length()), "-c", "copy"]);
+        }
+        command.args([
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-avoid_negative_ts",
+            "disabled",
+            "-movie_timescale",
+            "1000000",
+            "-video_track_timescale",
+            "1000000",
+            "-f",
+            "mp4",
+            "-fd",
+            "1",
+            "fd:",
+        ]);
+        command.stdout(file.try_clone().map_err(|_| TransferError::ToolIo)?);
+        let limit = self.limit;
+        // SAFETY: the callback does only async-signal-safe work before exec.
+        unsafe {
+            command.pre_exec(move || {
+                let limit = libc::rlimit {
+                    rlim_cur: limit,
+                    rlim_max: limit,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let written = run_tool(command, self.control, None)?;
+        let bytes = file.metadata().map_err(|_| TransferError::ToolIo)?.len();
+        if bytes > limit || (!written && bytes == limit) {
+            self.output_limited = true;
+            (self.progress)(Progress::OutputLimit { id: self.id });
+            self.control.check()?;
+            return Ok(None);
+        }
+        if !written || bytes == 0 {
+            return Ok(None);
+        }
+        let candidate = match probe(&file, self.control) {
+            Ok(candidate) => candidate,
+            Err(TransferError::MalformedMedia | TransferError::UnsupportedMedia) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if !candidate.deliverable(bytes, self.ceiling)
+            || !candidate.matches(self.media, span, quality.is_some())
+        {
+            return Ok(None);
+        }
+        Ok(Some((file, self.media.info(self.id, span, bytes, kind))))
+    }
+}
+
+fn seconds(micros: i64) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let micros = micros.abs();
+    format!("{sign}{}.{:06}", micros / 1_000_000, micros % 1_000_000)
+}
+
+fn temporary_file(directory: &File) -> Result<File, TransferError> {
+    // SAFETY: the descriptor names the locked private directory. O_EXCL
+    // prevents the unnamed inode from being linked into the filesystem.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_TMPFILE | libc::O_EXCL | libc::O_CLOEXEC | libc::O_RDWR,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(TransferError::Workspace);
+    }
+    // SAFETY: openat returned a new descriptor owned by this function.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+impl Media {
+    fn matches(&self, source: &Self, span: Span, encoded: bool) -> bool {
+        let Some(video) = source.video.span.intersection(span) else {
+            return false;
+        };
+        if !same_span(
+            self.video.span,
+            video.relative_to(span.start),
+            CLOCK_TOLERANCE_US,
+        ) {
+            return false;
+        }
+        let first = source
+            .frames
+            .partition_point(|frame| frame.pts < span.start);
+        let end = source.frames.partition_point(|frame| frame.pts < span.end);
+        let expected = &source.frames[first..end];
+        if expected.len() != self.frames.len()
+            || expected.iter().zip(&self.frames).any(|(original, output)| {
+                (original.pts - span.start - output.pts).abs() > CLOCK_TOLERANCE_US
+            })
+        {
+            return false;
+        }
+        let mut input = source.audio_in(span);
+        let Some(first) = input.next() else {
+            return self.audio.is_none();
+        };
+        let Some((input_track, output)) = source.audio.as_ref().zip(self.audio.as_ref()) else {
+            return false;
+        };
+        if input_track.rate != output.rate {
+            return false;
+        }
+        let origin = input_track.sample_at(span.start);
+        let expected_sample = |micros| input_track.sample_at(micros) - origin;
+        if encoded {
+            let end = input.next_back().map_or(first.end, |last| last.end);
+            return matches!(output.coverage.as_slice(), [actual]
+                if output.sample_at(actual.start) == 0
+                    && output.sample_at(actual.end) == expected_sample(end));
+        }
+        let input = std::iter::once(first).chain(input);
+        let count = input.clone().count();
+        output.coverage.len() == count
+            && output.coverage.iter().zip(input).all(|(&actual, source)| {
+                output.sample_at(actual.start) == expected_sample(source.start)
+                    && output.sample_at(actual.end) == expected_sample(source.end)
+            })
+    }
+}
+
+fn same_span(actual: Span, expected: Span, tolerance: i64) -> bool {
+    (actual.start - expected.start).abs() <= tolerance
+        && (actual.end - expected.end).abs() <= tolerance
+}
+
+fn media_command(program: &str, input: &File) -> Result<Command, TransferError> {
+    let mut command = Command::new(program);
+    command.env_clear().env("LC_ALL", "C");
+    command.args([
+        "-hide_banner",
+        "-v",
+        "error",
+        "-max_alloc",
+        "134217728",
+        "-max_streams",
+        "2",
+        "-max_pixels",
+        "8294400",
+        "-f",
+        "mov",
+        "-protocol_whitelist",
+        "fd",
+        "-fd",
+        "0",
+        "-enable_drefs",
+        "0",
+        "-use_absolute_path",
+        "0",
+        "-err_detect",
+        "explode",
+        "-threads",
+        "2",
+    ]);
+    command.stdin(reopen(input).map_err(|_| TransferError::ToolIo)?);
+    Ok(command)
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+type ProbeLine<'a> = dyn FnMut(&str) -> Result<(), TransferError> + 'a;
+
+fn run_tool(
+    mut command: Command,
+    control: &Control,
+    mut line: Option<&mut ProbeLine<'_>>,
+) -> Result<bool, TransferError> {
+    control.check()?;
+    command.stderr(Stdio::piped());
+    if line.is_some() {
+        command.stdout(Stdio::piped());
+    }
+    let mut child = Running(command.spawn().map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            TransferError::ToolUnavailable
+        } else {
+            TransferError::ToolIo
+        }
+    })?);
+    let mut stdout = child.0.stdout.take();
+    let mut stderr = child.0.stderr.take();
+    for fd in stdout
+        .iter()
+        .map(AsRawFd::as_raw_fd)
+        .chain(stderr.iter().map(AsRawFd::as_raw_fd))
+    {
+        // SAFETY: these are owned pipe ends exclusively read by this loop.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            return Err(TransferError::ToolIo);
+        }
+    }
+    let mut buffer = [0; 8192];
+    let mut pending = Vec::new();
+    let mut diagnostics = false;
+    loop {
+        control.check()?;
+        let mut active = false;
+        if let Some(pipe) = &mut stdout {
+            match read_pipe(pipe, &mut buffer)? {
+                Some(0) => stdout = None,
+                Some(count) => {
+                    active = true;
+                    for piece in buffer[..count].split_inclusive(|&byte| byte == b'\n') {
+                        if pending.len() + piece.len() > 16_384 {
+                            return Err(TransferError::MalformedMedia);
+                        }
+                        pending.extend_from_slice(piece);
+                        if piece.ends_with(b"\n") {
+                            let text = std::str::from_utf8(&pending)
+                                .map_err(|_| TransferError::MalformedMedia)?;
+                            line.as_mut().unwrap()(text.trim_end_matches(['\r', '\n']))?;
+                            pending.clear();
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        if let Some(pipe) = &mut stderr {
+            match read_pipe(pipe, &mut buffer)? {
+                Some(0) => stderr = None,
+                Some(_) => {
+                    // Drain without retaining potentially private diagnostics.
+                    diagnostics = true;
+                    active = true;
+                }
+                None => {}
+            }
+        }
+        if stdout.is_none()
+            && stderr.is_none()
+            && let Some(status) = child.0.try_wait().map_err(|_| TransferError::ToolIo)?
+        {
+            control.check()?;
+            return Ok(status.success() && !diagnostics && pending.is_empty());
+        }
+        if !active {
+            thread::sleep(POLL);
+        }
+    }
+}
+
+fn read_pipe(pipe: &mut impl Read, buffer: &mut [u8]) -> Result<Option<usize>, TransferError> {
+    match pipe.read(buffer) {
+        Ok(count) => Ok(Some(count)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(TransferError::ToolIo),
+    }
+}
+
+fn probe(file: &File, control: &Control) -> Result<Media, TransferError> {
+    inspect_container(file, control)?;
+    let mut command = media_command("ffprobe", file)?;
+    command.args([
+        "-show_entries",
+        "stream=codec_name,codec_type,start_time,duration,sample_rate,channels,width,height:stream_disposition=attached_pic:format_tags=major_brand",
+        "-of", "compact", "fd:",
+    ]);
+    let mut video = None;
+    let mut audio = None;
+    let mut mp4 = false;
+    let success = run_tool(
+        command,
+        control,
+        Some(&mut |line| {
+            let field = |key| probe_field(line, key);
+            if line.starts_with("format|") {
+                mp4 = field("tag:major_brand").is_some_and(|brand| {
+                    matches!(
+                        brand,
+                        "isom" | "mp41" | "mp42" | "avc1" | "M4V " | "dash" | "cmfc" | "cmfs"
+                    ) || matches!(brand.as_bytes(), [b'i', b's', b'o', b'2'..=b'9'])
+                });
+            }
+            if !line.starts_with("stream|") {
+                return Ok(());
+            }
+            let codec = field("codec_name").ok_or(TransferError::UnsupportedMedia)?;
+            let start = timestamp(field("start_time"))?;
+            let length = timestamp(field("duration"))?;
+            if !(1..=SOURCE_LIMIT_US).contains(&length) {
+                return Err(TransferError::UnsupportedMedia);
+            }
+            let span = Span {
+                start,
+                end: start + length,
+            };
+            match field("codec_type") {
+                Some("video")
+                    if video.is_none() && field("disposition:attached_pic") == Some("0") =>
+                {
+                    let width = number(field("width"))?;
+                    let height = number(field("height"))?;
+                    if !(1..=4096).contains(&width)
+                        || !(1..=4096).contains(&height)
+                        || width * height > 3840 * 2160
+                    {
+                        return Err(TransferError::UnsupportedMedia);
+                    }
+                    video = Some(Stream {
+                        span,
+                        compatible: codec == "h264",
+                    });
+                }
+                Some("audio") if audio.is_none() => {
+                    let rate = number(field("sample_rate"))?;
+                    let channels = number(field("channels"))?;
+                    if !(8_000..=96_000).contains(&rate) || !(1..=8).contains(&channels) {
+                        return Err(TransferError::UnsupportedMedia);
+                    }
+                    audio = Some(AudioStream {
+                        stream: Stream {
+                            span,
+                            compatible: codec == "aac",
+                        },
+                        rate,
+                        coverage: Vec::new(),
+                    });
+                }
+                _ => return Err(TransferError::UnsupportedMedia),
+            }
+            Ok(())
+        }),
+    )?;
+    if !success {
+        return Err(TransferError::MalformedMedia);
+    }
+    let video = video
+        .filter(|_| mp4)
+        .ok_or(TransferError::UnsupportedMedia)?;
+    let span = audio.as_ref().map_or(video.span, |audio| Span {
+        start: video.span.start.min(audio.stream.span.start),
+        end: video.span.end.max(audio.stream.span.end),
+    });
+    if span.length() > SOURCE_LIMIT_US {
+        return Err(TransferError::UnsupportedMedia);
+    }
+    let frames = decode(file, control, &video, audio.as_mut())?;
+    Ok(Media {
+        span,
+        video,
+        frames,
+        audio,
+    })
+}
+
+fn decode(
+    file: &File,
+    control: &Control,
+    video: &Stream,
+    mut audio: Option<&mut AudioStream>,
+) -> Result<Vec<VideoFrame>, TransferError> {
+    let mut command = media_command("ffprobe", file)?;
+    command.args([
+        "-show_frames", "-show_entries",
+        "frame=media_type,key_frame,best_effort_timestamp_time,pkt_duration_time,duration_time,nb_samples",
+        "-of", "compact", "fd:",
+    ]);
+    let malformed = TransferError::MalformedMedia;
+    let mut frames = Vec::<VideoFrame>::new();
+    let mut video_end = 0;
+    let mut audio_frames = 0;
+    let success = run_tool(
+        command,
+        control,
+        Some(&mut |line| {
+            if !line.starts_with("frame|") {
+                return Ok(());
+            }
+            let field = |key| probe_field(line, key);
+            let pts = timestamp(field("best_effort_timestamp_time"))?;
+            match field("media_type") {
+                Some("video") => {
+                    if frames.len() >= 360_000 {
+                        return Err(TransferError::UnsupportedMedia);
+                    }
+                    if frames.is_empty() && (pts - video.span.start).abs() > CLOCK_TOLERANCE_US
+                        || frames.last().is_some_and(|frame| frame.pts >= pts)
+                        || pts >= video.span.end
+                    {
+                        return Err(malformed);
+                    }
+                    let duration =
+                        timestamp(field("duration_time").or_else(|| field("pkt_duration_time")))?;
+                    if duration <= 0 {
+                        return Err(malformed);
+                    }
+                    video_end = pts + duration;
+                    frames.push(VideoFrame {
+                        pts,
+                        key: field("key_frame") == Some("1"),
+                    });
+                }
+                Some("audio") => {
+                    let audio = audio.as_deref_mut().ok_or(malformed)?;
+                    audio_frames += 1;
+                    if audio_frames > 3_600_000 {
+                        return Err(TransferError::UnsupportedMedia);
+                    }
+                    let samples = i64::from(number(field("nb_samples"))?);
+                    if samples == 0 || samples > i64::from(audio.rate) {
+                        return Err(malformed);
+                    }
+                    let start = audio.sample_at(pts);
+                    let decoded = Span {
+                        start: audio.micros_at(start),
+                        end: audio.micros_at(start + samples),
+                    };
+                    // Edit lists can hide priming and the final padded AAC samples.
+                    if let Some(frame) = decoded.intersection(audio.stream.span) {
+                        audio.record_frame(frame)?;
+                    }
+                }
+                _ => return Err(malformed),
+            }
+            Ok(())
+        }),
+    )?;
+    if !success
+        || frames.is_empty()
+        || (video_end - video.span.end).abs() > CLOCK_TOLERANCE_US
+        || audio.is_some_and(
+            |audio| match (audio.coverage.first(), audio.coverage.last()) {
+                (Some(first), Some(last)) => {
+                    audio.sample_at(first.start) != audio.sample_at(audio.stream.span.start)
+                        || audio.sample_at(last.end) != audio.sample_at(audio.stream.span.end)
+                }
+                _ => true,
+            },
+        )
+    {
+        return Err(malformed);
+    }
+    Ok(frames)
+}
+
+fn probe_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split('|')
+        .skip(1)
+        .filter_map(|field| field.split_once('='))
+        .find_map(|(name, value)| (name == key).then_some(value))
+}
+
+fn number(value: Option<&str>) -> Result<u32, TransferError> {
+    value
+        .and_then(|number| number.parse().ok())
+        .ok_or(TransferError::MalformedMedia)
+}
+
+fn timestamp(value: Option<&str>) -> Result<i64, TransferError> {
+    let malformed = TransferError::MalformedMedia;
+    let value = value.ok_or(malformed)?;
+    let (sign, value) = value
+        .strip_prefix('-')
+        .map_or((1, value), |value| (-1, value));
+    let (whole, fraction) = value.split_once('.').ok_or(malformed)?;
+    if fraction.len() != 6 {
+        return Err(malformed);
+    }
+    let whole = i64::from(number(Some(whole))?);
+    let fraction = i64::from(number(Some(fraction))?);
+    Ok(sign * (whole * 1_000_000 + fraction))
+}
+
+fn inspect_container(file: &File, control: &Control) -> Result<(), TransferError> {
+    let len = file.metadata().map_err(|_| TransferError::ToolIo)?.len();
+    let mut header = false;
+    let mut data = false;
+    let mut movie = false;
+    let mut tracks = 0;
+    visit_boxes(file, 0..len, control, |kind, range| {
+        match &kind {
+            b"ftyp" if !header && range.end - range.start >= 8 => header = true,
+            b"mdat" if !range.is_empty() => data = true,
+            b"moov" if !movie => {
+                movie = true;
+                let mut track_ranges = Vec::new();
+                visit_boxes(file, range, control, |kind, range| {
+                    match &kind {
+                        b"trak" => {
+                            if track_ranges.len() == 2 {
+                                return Err(TransferError::UnsupportedMedia);
+                            }
+                            track_ranges.push(range);
+                        }
+                        b"mvex" => return Err(TransferError::UnsupportedMedia),
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                tracks = track_ranges.len();
+                for track in track_ranges {
+                    inspect_track(file, control, track)?;
+                }
+            }
+            b"moof" => return Err(TransferError::UnsupportedMedia),
+            b"ftyp" | b"moov" => return Err(TransferError::MalformedMedia),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if !header || !data || tracks == 0 {
+        return Err(TransferError::MalformedMedia);
+    }
+    Ok(())
+}
+
+fn inspect_track(file: &File, control: &Control, range: Range<u64>) -> Result<(), TransferError> {
+    let media = find_box(file, range, control, b"mdia")?;
+    let info = find_box(file, media, control, b"minf")?;
+    let references = find_box(file, info.clone(), control, b"dinf")?;
+    let range = find_box(file, references, control, b"dref")?;
+    // A data reference must be the single self-contained URL entry. Refuse
+    // external sample storage even if a decoder happens to ignore the URL.
+    const LOCAL_REFERENCE: &[u8] = b"\0\0\0\0\0\0\0\x01\0\0\0\x0curl \0\0\0\x01";
+    let mut reference = [0; LOCAL_REFERENCE.len()];
+    if range.end - range.start != reference.len() as u64 {
+        return Err(TransferError::UnsupportedMedia);
+    }
+    file.read_exact_at(&mut reference, range.start)
+        .map_err(|_| TransferError::MalformedMedia)?;
+    if reference != LOCAL_REFERENCE {
+        return Err(TransferError::UnsupportedMedia);
+    }
+    let samples = find_box(file, info, control, b"stbl")?;
+    let descriptions = find_box(file, samples.clone(), control, b"stsd")?;
+    let count = inspect_sample_descriptions(file, control, descriptions)?;
+    let chunks = find_box(file, samples, control, b"stsc")?;
+    inspect_sample_to_chunk(file, control, chunks, count)
+}
+
+fn find_box(
+    file: &File,
+    range: Range<u64>,
+    control: &Control,
+    name: &[u8; 4],
+) -> Result<Range<u64>, TransferError> {
+    let mut found = None;
+    visit_boxes(file, range, control, |kind, range| {
+        if &kind == name && found.replace(range).is_some() {
+            return Err(TransferError::MalformedMedia);
+        }
+        Ok(())
+    })?;
+    found.ok_or(TransferError::MalformedMedia)
+}
+
+fn inspect_sample_descriptions(
+    file: &File,
+    control: &Control,
+    range: Range<u64>,
+) -> Result<u32, TransferError> {
+    let malformed = TransferError::MalformedMedia;
+    let (entries, expected) = sample_table(file, range)?;
+    let mut count = 0;
+    visit_boxes(file, entries, control, |_, entry| {
+        // Every SampleEntry starts with six reserved bytes and a one-based
+        // data_reference_index. Only the single local entry is supported.
+        if entry.end - entry.start < 8 {
+            return Err(malformed);
+        }
+        let mut sample_entry = [0; 8];
+        file.read_exact_at(&mut sample_entry, entry.start)
+            .map_err(|_| malformed)?;
+        if sample_entry != [0, 0, 0, 0, 0, 0, 0, 1] {
+            return Err(malformed);
+        }
+        count += 1;
+        Ok(())
+    })?;
+    if count == 0 || count != expected {
+        return Err(malformed);
+    }
+    Ok(count)
+}
+
+fn inspect_sample_to_chunk(
+    file: &File,
+    control: &Control,
+    range: Range<u64>,
+    descriptions: u32,
+) -> Result<(), TransferError> {
+    const ENTRY_BYTES: u64 = 12;
+    let malformed = TransferError::MalformedMedia;
+    let (entries, count) = sample_table(file, range)?;
+    if count == 0 || entries.end - entries.start != u64::from(count) * ENTRY_BYTES {
+        return Err(malformed);
+    }
+    if count > 3_600_000 {
+        return Err(TransferError::UnsupportedMedia);
+    }
+    let mut previous = 0;
+    for index in 0..count {
+        control.check()?;
+        let mut entry = [0; ENTRY_BYTES as usize];
+        file.read_exact_at(&mut entry, entries.start + u64::from(index) * ENTRY_BYTES)
+            .map_err(|_| malformed)?;
+        let chunk = u32::from_be_bytes(entry[..4].try_into().unwrap());
+        let samples = u32::from_be_bytes(entry[4..8].try_into().unwrap());
+        let description = u32::from_be_bytes(entry[8..].try_into().unwrap());
+        if (index == 0 && chunk != 1)
+            || chunk <= previous
+            || samples == 0
+            || !(1..=descriptions).contains(&description)
+        {
+            return Err(malformed);
+        }
+        previous = chunk;
+    }
+    Ok(())
+}
+
+fn sample_table(file: &File, range: Range<u64>) -> Result<(Range<u64>, u32), TransferError> {
+    let malformed = TransferError::MalformedMedia;
+    let mut header = [0; 8];
+    if range.end - range.start < 8 {
+        return Err(malformed);
+    }
+    file.read_exact_at(&mut header, range.start)
+        .map_err(|_| malformed)?;
+    if header[..4] != [0; 4] {
+        return Err(malformed);
+    }
+    let count = u32::from_be_bytes(header[4..].try_into().unwrap());
+    Ok((range.start + 8..range.end, count))
+}
+
+fn visit_boxes(
+    file: &File,
+    range: Range<u64>,
+    control: &Control,
+    mut visit: impl FnMut([u8; 4], Range<u64>) -> Result<(), TransferError>,
+) -> Result<(), TransferError> {
+    let malformed = TransferError::MalformedMedia;
+    let mut at = range.start;
+    for _ in 0..32_768 {
+        control.check()?;
+        if at == range.end {
+            return Ok(());
+        }
+        if range.end - at < 8 {
+            return Err(malformed);
+        }
+        let mut header = [0; 8];
+        file.read_exact_at(&mut header, at).map_err(|_| malformed)?;
+        let kind = header[4..].try_into().unwrap();
+        let size = u32::from_be_bytes(header[..4].try_into().unwrap());
+        let (size, header_len) = match size {
+            0 => (range.end - at, 8),
+            1 if range.end - at >= 16 => {
+                file.read_exact_at(&mut header, at + 8)
+                    .map_err(|_| malformed)?;
+                (u64::from_be_bytes(header), 16)
+            }
+            1 => return Err(malformed),
+            size => (u64::from(size), 8),
+        };
+        if size < header_len || size > range.end - at {
+            return Err(malformed);
+        }
+        visit(kind, at + header_len..at + size)?;
+        at += size;
+    }
+    Err(TransferError::UnsupportedMedia)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::DirBuilderExt, path::Path, sync::mpsc};
+
+    #[test]
+    fn cancellation_and_expiry_wait_for_an_in_flight_read() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        let path = target.join(format!("transfer-read-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let directory = File::open(&path).unwrap();
+        let source = File::create(path.join("source")).unwrap();
+        for error in [TransferError::Cancelled, TransferError::Expired] {
+            let cancellation = Cancellation::default();
+            let expiry = Instant::now()
+                + if error == TransferError::Expired {
+                    Duration::from_millis(350)
+                } else {
+                    Duration::from_secs(5)
+                };
+            let locked = lock_workspace(&directory).unwrap();
+            let candidate = path.join("payload");
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+                .unwrap();
+            fs::remove_file(candidate).unwrap();
+            file.write_at(b"x", 0).unwrap();
+            let info = PayloadInfo {
+                part: Part {
+                    id: PartId { job: 1, ordinal: 0 },
+                    interval: SourceInterval {
+                        start: Duration::ZERO,
+                        end: Duration::from_secs(1),
+                    },
+                },
+                bytes: 1,
+                audio: Audio::VideoOnly,
+                kind: PayloadKind::Reencoded,
+            };
+            let mut payload = Payload::new(
+                file,
+                locked,
+                info,
+                AuthorizedSource::from_caller_lease(&source),
+                Workspace::new(
+                    directory.try_clone().unwrap(),
+                    1,
+                    1,
+                    expiry,
+                    cancellation.clone(),
+                ),
+            )
+            .unwrap();
+
+            let state = Arc::clone(&payload.state);
+            let mut queued = PayloadReader {
+                state: &state,
+                cancellation: &cancellation,
+                expiry,
+                offset: 0,
+            };
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            thread::scope(|scope| {
+                let payload = &mut payload;
+                let active = scope.spawn(move || {
+                    payload.reader().read_with(|file, offset| {
+                        entered_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        if error == TransferError::Expired {
+                            return Err(io::Error::other("synthetic read failure"));
+                        }
+                        file.read_at(&mut [0], offset)
+                    })
+                });
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                if error == TransferError::Cancelled {
+                    cancellation.cancel();
+                } else {
+                    thread::sleep(expiry.saturating_duration_since(Instant::now()));
+                }
+                assert_eq!(queued.read_chunk(&mut [0]), Err(error));
+                assert_eq!(
+                    lock_workspace(&directory).err(),
+                    Some(TransferError::Workspace)
+                );
+                resume_tx.send(()).unwrap();
+                assert_eq!(active.join().unwrap(), Err(error));
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while state.open.lock().unwrap().is_some() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(POLL);
+            }
+            assert!(lock_workspace(&directory).is_ok());
+            assert_eq!(queued.read_chunk(&mut [0]), Err(error));
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+}

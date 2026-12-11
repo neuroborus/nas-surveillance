@@ -58,13 +58,18 @@ crate. With the locked dependencies cached, run it offline with
 
 ### Synthetic media gate
 
-Run `CARGO_NET_OFFLINE=true just check-media` at Runner FINALIZE for capture
-and recorder media changes. It requires FFmpeg and FFprobe on Linux. FFmpeg
-must support lavfi synthetic video and audio sources, `-readrate_initial_burst`,
-libx264 and native AAC encoding, H.264 and AAC decoding, MPEG-TS and ADTS
-streams, and raw grayscale and PCM output. Missing required tools block the
-media gate. The regular workspace gate leaves media cases ignored and requires
-neither tool.
+Run `CARGO_NET_OFFLINE=true just check-media` at Runner FINALIZE for capture,
+recording and video preparation changes. It requires FFmpeg and FFprobe on
+Linux. FFmpeg must support lavfi synthetic video and audio sources,
+`-readrate_initial_burst`, libx264 and native AAC encoding, H.264 and AAC
+decoding, MPEG-TS and ADTS streams, and raw grayscale and PCM output. Missing
+required tools block the media gate. The regular workspace gate leaves media
+cases ignored and requires neither tool.
+
+The transfer suite runs serially after capture and recording. It requires
+FFmpeg and FFprobe 6.1 or later with the `fd` protocol, libx264 and AAC, a
+Linux workspace filesystem that supports `O_TMPFILE`, and `sha256sum` for
+original-byte comparisons.
 
 The media suite drives the public synthetic capture session, probes the exact
 leased streams and decodes each tested video fragment independently. It
@@ -199,6 +204,23 @@ verified that only the portion beyond the boundary adds coverage.
 | Delivery | Command and callback authorization, destination revalidation, playable oversize segmentation with audio, retry and rate-limit handling, interruption and restart |
 | Storage | Retention and space safeguards under controlled pressure, app-owned paths, active recordings and interaction with pending delivery |
 
+The accepted Telegram component passed ten focused tests with a fake HTTP
+transport. They cover polling offsets and response bounds, update context,
+JSON and multipart encoding, file size limits and premature EOF, typed
+receipts, rate limits, and ambiguous sends without automatic resend.
+[Transport contract](ARCHITECTURE.md#hosted-telegram-transport)
+
+## Hosted video preparation
+
+The accepted transfer component passed all 12 synthetic cases in a separate
+offline supervisor run. They cover in-place reuse, strict byte ceilings,
+independently playable archive parts, A/V continuity across copied and
+re-encoded cuts, single-payload clips, audio dropouts and original-byte
+preservation. They also cover invalid MP4 input, regeneration of an
+unconfirmed interval, and cancellation and expiry during preparation or
+payload reads. Runner FINALIZE owns the combined gate for this candidate.
+[Preparation contract](ARCHITECTURE.md#hosted-video-preparation)
+
 ## Acceptance evidence
 
 Each criterion in the [product checklist](product/TECHNICAL_SPECIFICATION.md#11-acceptance-criteria)
@@ -215,9 +237,16 @@ and ALSA capture on Bookworm and Ubuntu Noble. Integration and retest on this
 branch remain pending.
 [Capture component probe](NAS_DISCOVERY.md#capture-component-probe-and-timing-correction)
 
-Service wiring, target calibration, capture and A/V behavior, playable
-recording, Telegram delivery, deployment and resource acceptance remain
-pending. The supervising operator owns target validation and readiness
-reporting through the existing Telegram relay, including full-duration
-rollover, long-run A/V sync and preview timing.
+In a separate, owner-authorized live probe on 2026-12-11, the supervising
+operator verified `BotClient::send_video`. Hosted Telegram accepted a
+544,839-byte synthetic MP4 with five seconds of H.264 video and mono AAC.
+The probe established standalone outbound transport acceptance.
+
+Runtime composition, command handling, storage lease and spool wiring,
+durable delivery, and the hardware retest remain pending. Full-service
+acceptance still includes target calibration, capture and A/V behavior,
+playable recording and delivery, deployment, and resource use. The supervising
+operator owns target validation and readiness reporting through the existing
+Telegram relay, including full-duration rollover, long-run A/V sync and preview
+timing.
 [Initial host observations](NAS_DISCOVERY.md#initial-findings)

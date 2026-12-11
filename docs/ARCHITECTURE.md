@@ -5,9 +5,10 @@
 The Rust library implements offline control and lifecycle transitions,
 supervises Linux media capture, and monitors reduced grayscale frames for
 significant changes while retaining bounded compressed A/V history. SQLite
-persists desired intent, event metadata and media publication. Service
-composition, wiring the recorder to storage, Telegram, deployment and target
-acceptance remain pending.
+persists desired intent, event metadata and media publication. The hosted
+Telegram transport and video preparation are available for integration.
+Service composition, command handling, recorder and delivery wiring,
+deployment and target acceptance remain pending.
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
@@ -20,6 +21,7 @@ acceptance remain pending.
 | Storage | App-owned HDD archive for originals. Prefer an available application SSD for durable state and spool. The factory SSD stays reserved for UGOS. |
 | Interface boundary | The core owns typed control commands/results, media handles and event/notification delivery contracts independent of the interface. Authorized delivery jobs run independently of capture and recording. |
 | Telegram adapter | First required interface. Long polling translates commands and callbacks to typed control operations. Adapter-specific transfer segmentation preserves the local original. |
+| Upload preparation | A transport-facing module checks and prepares playable, byte-bounded video from an authorized local MP4 lease. |
 | Deployment | No published ports or privileged container. Limit device and filesystem grants to the validated requirements, and run as a non-root identity where supported. |
 
 ## Startup configuration
@@ -301,6 +303,64 @@ from coverage and byte queries immediately. Idle monitoring writes no
 archive files. The caller must consume selected leases before eviction or
 capture release.
 
+## Hosted Telegram transport
+
+`telegram::BotClient` uses the startup bot token and validated delivery
+settings. Its blocking reqwest client uses rustls and sends to the fixed
+HTTPS Telegram origin with redirects, proxies and automatic retries disabled.
+Errors are typed and redact URLs, identifiers and message and media contents.
+
+Long polling requests messages and callback queries. The caller supplies
+the offset, poll wait and batch limit, and advances the offset after
+processing or skipping an update. A batch that exceeds the 1 MiB response
+cap can be retried at the same offset with a smaller limit. The transport
+preserves sender and chat context for runtime verification.
+[Bot API getUpdates](https://core.telegram.org/bots/api#getupdates)
+
+The client answers callbacks, sends text and inline buttons, and streams
+multipart JPEG photos and MP4 videos. The caller supplies a stable readable
+file. The client checks its size, rewinds it and streams the verified byte
+count. It rejects empty files and premature EOF. Photos are capped at
+10,000,000 bytes. Videos use `delivery.video_max_bytes`, which is
+45,000,000 bytes in the example and must be below the 50,000,000-byte
+hosted limit. Outbound calls use `delivery.attempt_timeout_seconds`.
+[Bot API sendPhoto](https://core.telegram.org/bots/api#sendphoto) ·
+[Bot API sendVideo](https://core.telegram.org/bots/api#sendvideo)
+
+A confirmed send returns the chat ID and a positive message ID. A zero
+message ID or a lost or unusable send response is ambiguous. A valid 429
+response provides a typed retry delay. The runtime still needs command
+handling, destination verification, backoff and durable receipt
+reconciliation. Exactly-once Telegram delivery cannot be guaranteed.
+[Bot API response parameters](https://core.telegram.org/bots/api#responseparameters)
+
+## Hosted video preparation
+
+`transfer` receives an already authorized, immutable MP4 file lease and a
+private directory reservation. It prepares one payload at a time, borrows
+compliant sources in place and verifies actual file sizes strictly below
+both the configured and hosted limits. Payloads contain H.264 with AAC or
+explicitly report video-only output. Preparation preserves the archive
+original.
+
+For archive splits, the module verifies independently decoded video frames
+and audio coverage over source-relative intervals. It tries keyframe stream
+copy and uses bounded H.264/AAC encoding when needed. Interior audio cuts
+decode before trimming and use fresh AAC priming. Re-encoding fills audio
+gaps with silence and verifies sample bounds. A preview or manual clip
+must fit its entire supplied window in one payload.
+
+FFmpeg and FFprobe use descriptor-only media I/O. Preparation validates
+self-contained, non-fragmented MP4 and creates at most one unnamed
+temporary file in the locked workspace using `O_TMPFILE`. A child
+file-size limit covers writes through muxer close. Cancellation and expiry
+wait for active payload reads before closing the file, and interrupted
+preparation reaps the media child before cleanup.
+
+Storage lease and spool reservation wiring, durable job and part tracking,
+and target throughput under concurrent capture and delivery remain pending.
+[Local transfer tests](TESTING.md#hosted-video-preparation)
+
 ## Replaceable interfaces
 
 Keep Telegram types, Bot API calls and its authorization mapping inside the
@@ -326,7 +386,7 @@ modes and long-run synchronization before fixing deployable defaults.
 | Correlation and recovery | A/V timebase and drift behavior, bounded keyframe interval, playable rollover at the media-time cap and recovery after interruption |
 | Libraries and processes | Required features, supported upstream behavior and impact on the full container |
 | Storage and state | Confirmed HDD/SSD mounts, ownership and isolation, durable queue, retention coordination and cleanup/recovery policy |
-| Telegram delivery | Verified API limits for the chosen endpoint and method, retry/expiration behavior and playable upload segments |
+| Telegram delivery | Runtime destination verification, retry and expiry behavior, receipt reconciliation and playable segment delivery |
 | Deployable defaults | Validated resolution, capture cadence, detector calibration interval, camera and microphone fallback, and [resource measurements](MEASUREMENTS.md) |
 
 Update this page as decisions are verified, retaining the rationale and links to
