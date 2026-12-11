@@ -1,0 +1,283 @@
+//! SQLite persistence for control intent and archive ownership metadata.
+
+use std::{
+    error::Error,
+    fmt, fs, io,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+
+use crate::{
+    config::Settings,
+    orchestrator::{
+        ActorId, DesiredState, EffectOutcome, IntentCompletion, IntentWrite, MediaEffect,
+        Orchestrator, RouteId,
+    },
+};
+
+const LOCK_WAIT: Duration = Duration::from_millis(100);
+const PAGE_SIZE: i64 = 100;
+const APPLICATION_ID: i64 = 0x4E41_5356; // NASV
+const MIGRATIONS: &[&str] = &[r"
+    CREATE TABLE intent (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        armed INTEGER NOT NULL CHECK (armed IN (0, 1))
+    ) STRICT;
+    INSERT INTO intent VALUES (1, 0);
+
+    CREATE TABLE incidents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
+        triggered_at_ms INTEGER NOT NULL CHECK (triggered_at_ms >= 0)
+    ) STRICT;
+    CREATE TABLE event_parts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
+        incident_id INTEGER NOT NULL REFERENCES incidents(id)
+    ) STRICT;
+    CREATE INDEX event_parts_by_incident ON event_parts(incident_id, id);
+"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageError {
+    StatePath,
+    IncompatibleDatabase,
+    Busy,
+    Constraint,
+    Database,
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::StatePath => "cannot use the configured state directory or database path",
+            Self::IncompatibleDatabase => "unrecognized or unsupported state database schema",
+            Self::Busy => "state database is busy",
+            Self::Constraint => "state database rejected a metadata constraint",
+            Self::Database => "state database operation failed",
+        })
+    }
+}
+
+impl Error for StorageError {}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(error: rusqlite::Error) -> Self {
+        // Driver diagnostics may include paths or private database contents.
+        match error.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy,
+            Some(ErrorCode::ConstraintViolation) => Self::Constraint,
+            _ => Self::Database,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IncidentId(i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EventPartId(i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Incident {
+    pub id: IncidentId,
+    /// UTC Unix milliseconds at the trigger.
+    pub triggered_at_ms: i64,
+}
+
+/// A durable allocation of an archive filename. Registration does not imply
+/// the media has been created or is ready for use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventPart {
+    pub id: EventPartId,
+    pub incident: IncidentId,
+}
+
+impl EventPart {
+    /// The allocated relative name beneath the configured archive directory.
+    pub fn archive_name(self) -> PathBuf {
+        PathBuf::from(format!("part-{}.mp4", self.id.0))
+    }
+}
+
+/// One synchronous database connection, owned by the service's storage adapter.
+pub struct Storage {
+    db: Connection,
+}
+
+impl Storage {
+    /// Open the database after configuration validation and before acquisition.
+    pub fn open(settings: &Settings) -> Result<Self, StorageError> {
+        // A trailing slash or dot would make symlink_metadata follow the link.
+        let directory: PathBuf = settings.storage().state_path.components().collect();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|_| StorageError::StatePath)?;
+        if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(StorageError::StatePath);
+        }
+        Self::open_database(&directory.join("surveillance.db"))
+    }
+
+    fn open_database(path: &Path) -> Result<Self, StorageError> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(StorageError::StatePath),
+        }
+        let mut db = Connection::open_with_flags(
+            path,
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(LOCK_WAIT)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        migrate(&mut db)?;
+        Ok(Self { db })
+    }
+
+    pub fn restore_orchestrator<'a>(
+        &self,
+        allowed_origins: &'a [(ActorId, RouteId)],
+    ) -> Result<(Orchestrator<'a>, Option<MediaEffect>), StorageError> {
+        let armed = self
+            .db
+            .query_row("SELECT armed FROM intent WHERE id = 1", [], |row| {
+                row.get::<_, i64>(0)
+            })?;
+        let desired = match armed {
+            0 => DesiredState::Disarmed,
+            1 => DesiredState::Armed,
+            _ => return Err(StorageError::Database),
+        };
+        Ok(Orchestrator::new(desired, allowed_origins))
+    }
+
+    /// Dispatch an intent effect on its originating orchestrator. Publish the
+    /// completion after the transaction ends. The error leaves the core's
+    /// previous intent in effect and clears the pending operation.
+    pub fn apply_intent(
+        &mut self,
+        core: &mut Orchestrator<'_>,
+        write: IntentWrite,
+    ) -> Result<Option<IntentCompletion>, StorageError> {
+        if !core.is_pending_intent(write) {
+            return Ok(None);
+        }
+        let result = self.commit_intent(write.desired());
+        let outcome = if result.is_ok() {
+            EffectOutcome::Succeeded
+        } else {
+            EffectOutcome::Failed
+        };
+        let completion = core.complete_intent(write, outcome);
+        result.map(|()| completion)
+    }
+
+    fn commit_intent(&mut self, desired: DesiredState) -> Result<(), StorageError> {
+        let tx = self.db.transaction()?;
+        let updated = tx.execute(
+            "UPDATE intent SET armed = ? WHERE id = 1",
+            [desired == DesiredState::Armed],
+        )?;
+        if updated != 1 {
+            return Err(StorageError::Database);
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Allocate the incident and its first part together before opening media.
+    pub fn start_incident(&mut self, triggered_at_ms: i64) -> Result<EventPart, StorageError> {
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO incidents (triggered_at_ms) VALUES (?)",
+            [triggered_at_ms],
+        )?;
+        let part = insert_part(&tx, IncidentId(tx.last_insert_rowid()))?;
+        tx.commit()?;
+        Ok(part)
+    }
+
+    pub fn append_part(&mut self, incident: IncidentId) -> Result<EventPart, StorageError> {
+        let tx = self.db.transaction()?;
+        let part = insert_part(&tx, incident)?;
+        tx.commit()?;
+        Ok(part)
+    }
+
+    /// Return up to 100 incidents, most recently allocated first.
+    pub fn recent_incidents(&self) -> Result<Vec<Incident>, StorageError> {
+        let mut query = self
+            .db
+            .prepare("SELECT id, triggered_at_ms FROM incidents ORDER BY id DESC LIMIT ?")?;
+        let rows = query.query_map([PAGE_SIZE], |row| {
+            Ok(Incident {
+                id: IncidentId(row.get(0)?),
+                triggered_at_ms: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Return the next page of up to 100 parts in allocation order.
+    pub fn parts_after(
+        &self,
+        incident: IncidentId,
+        after: Option<EventPartId>,
+    ) -> Result<Vec<EventPart>, StorageError> {
+        let mut query = self.db.prepare(
+            "SELECT id FROM event_parts WHERE incident_id = ? AND id > ? ORDER BY id LIMIT ?",
+        )?;
+        let rows = query.query_map((incident.0, after.map_or(0, |id| id.0), PAGE_SIZE), |row| {
+            Ok(EventPart {
+                id: EventPartId(row.get(0)?),
+                incident,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+fn insert_part(
+    tx: &rusqlite::Transaction<'_>,
+    incident: IncidentId,
+) -> Result<EventPart, StorageError> {
+    tx.execute(
+        "INSERT INTO event_parts (incident_id) VALUES (?)",
+        [incident.0],
+    )?;
+    Ok(EventPart {
+        id: EventPartId(tx.last_insert_rowid()),
+        incident,
+    })
+}
+
+fn migrate(db: &mut Connection) -> Result<(), StorageError> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let application: i64 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let from = usize::try_from(version).map_err(|_| StorageError::IncompatibleDatabase)?;
+    if from > MIGRATIONS.len() {
+        return Err(StorageError::IncompatibleDatabase);
+    }
+    if from == 0 && application == 0 {
+        let occupied: bool =
+            tx.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema)", [], |row| {
+                row.get(0)
+            })?;
+        if occupied {
+            return Err(StorageError::IncompatibleDatabase);
+        }
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    } else if from == 0 || application != APPLICATION_ID {
+        return Err(StorageError::IncompatibleDatabase);
+    }
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(from) {
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", index + 1)?;
+    }
+    Ok(tx.commit()?)
+}

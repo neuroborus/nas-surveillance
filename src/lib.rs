@@ -3,3 +3,4 @@
 pub mod config;
 pub mod detection;
 pub mod orchestrator;
+pub mod storage;

@@ -7,10 +7,11 @@ complete event through Telegram. The bot will control arming and offer
 on-demand photos and clips.
 
 The Rust library implements offline arming, disarming, status,
-and the media session and recording lifecycle. Tests exercise it with fake
-storage and media adapters. The service executable, concrete adapters and
-Compose deployment are pending. Startup settings and secret loading are
-available in the library. See the [configuration instructions](docs/ARCHITECTURE.md#startup-configuration).
+and the media session and recording lifecycle. It includes a SQLite adapter
+for [durable intent and event metadata](docs/ARCHITECTURE.md#durable-state-and-event-metadata).
+The service executable, media and Telegram adapters, and Compose deployment
+are pending. Startup settings and secret loading are available in the
+library. See the [configuration instructions](docs/ARCHITECTURE.md#startup-configuration).
 Initial target discovery is recorded.
 Application performance measurements are pending.
 
@@ -20,6 +21,5 @@ Application performance measurements are pending.
 - [Contributor and agent instructions](AGENTS.md)
 - [Development workflow](docs/DEVELOPMENT.md)
 
-Run `CARGO_NET_OFFLINE=true just check` with the Rust toolchain, Python 3.9 or
-later, and Git. See the [local gates](docs/TESTING.md#local-gates) for individual
-checks.
+Run `CARGO_NET_OFFLINE=true just check` with the
+[local gate prerequisites](docs/TESTING.md#local-gates) installed.

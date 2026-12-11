@@ -4,8 +4,9 @@
 
 The Rust library models offline control and lifecycle
 transitions and detects significant changes in reduced grayscale frames. The
-executable, storage, media and Telegram adapters are pending. Deployment and
-application performance remain unverified.
+executable, media and Telegram adapters are pending. SQLite persists desired
+intent and event metadata. Deployment and application performance remain
+unverified.
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
@@ -63,8 +64,8 @@ The core returns a typed intent write for a state change. It allows one write
 at a time and returns busy for another authorized `ARM` or `DISARM` while the
 write is pending. Status remains available. A matching storage success applies
 the new intent, produces an acknowledgement and returns any media effect due.
-The storage adapter must preserve the previous stored value on failure.
-Durable storage and the runtime that dispatches these effects are pending.
+The SQLite adapter completes this effect after the transaction ends. The
+runtime that schedules the effects is pending.
 
 Media effects carry session and recording operation identifiers. The media
 adapter must clean up partial acquisition or recording-start resources before
@@ -78,10 +79,43 @@ failure keeps the session in teardown until the adapter reports quiescence.
 Completions for other operations have no effect. The core retains the latest
 media failure until a new acquisition.
 
-Device I/O, retry scheduling, output and event metadata, manual capture, media
+Device I/O, retry scheduling, media output, manual capture, media
 lookup and event delivery contracts are pending. Recording operation identifiers
-are local to an orchestrator instance. Durable event identity and playable media
-remain recorder and storage work.
+are local to an orchestrator instance. The recorder will use storage-assigned
+identities for durable events.
+
+## Durable state and event metadata
+
+The SQLite adapter opens `surveillance.db` under the validated state directory.
+Place state and spool on a user application volume and reserve the HDD volume
+for the archive. Keep the UGOS factory SSD outside these paths. Give the
+service a private, writable state directory with trusted parents. The
+adapter requests mode `0700` for directories it creates and rejects a
+symlink at the final state directory or database path. The supervisor still
+verifies volume placement and access on the target.
+
+The adapter links the system SQLite library through rusqlite. The distro
+supplies the library and the service runs without a database server.
+SQLite 3.37 or later is required for strict tables. Foreign
+keys enforce part ownership and full synchronous commits protect acknowledged
+intent. An application identifier and `user_version` guard transactional
+migrations. A fresh database starts disarmed. An incompatible schema or an
+unreadable intent fails startup. Short operations have a 100 ms SQLite lock
+wait, with contention reported for the caller to handle.
+
+The adapter restores committed intent into the existing orchestrator before
+acquisition. A rejected write leaves the previous intent in effect and clears
+the pending operation so an authorized request can retry. The service will
+own the synchronous connection at its storage effect boundary.
+
+One transaction assigns a durable incident ID and its initial part ID.
+Later parts join the same incident. IDs are monotonic within the database and
+history reads return up to 100 rows per call. Each part ID allocates a stable
+`part-<id>.mp4` name relative to the configured archive. Keep the archive and
+its database paired across moves or restores. A metadata row reserves a
+name. Media creation, publication, reconciliation, cleanup and spool
+management belong to the subsequent storage and recording steps. Media
+bytes stay on the filesystem.
 
 ## Offline detection
 
@@ -139,7 +173,7 @@ container pipeline before fixing deployable defaults.
 | Video path | Viable native compression and container compatibility, then measured hardware H.264 and software alternatives where needed |
 | Correlation and recovery | A/V timebase and drift behavior, bounded keyframe interval, playable rollover at the media-time cap and recovery after interruption |
 | Libraries and processes | Required features, supported upstream behavior and impact on the full container |
-| Storage and state | Confirmed HDD/SSD mounts, ownership and isolation, durable state/queue choice, retention coordination and cleanup/recovery policy |
+| Storage and state | Confirmed HDD/SSD mounts, ownership and isolation, durable queue, retention coordination and cleanup/recovery policy |
 | Telegram delivery | Verified API limits for the chosen endpoint and method, retry/expiration behavior and playable upload segments |
 | Deployable defaults | Validated resolution, capture cadence, detector calibration interval, camera and microphone fallback, and [resource measurements](MEASUREMENTS.md) |
 

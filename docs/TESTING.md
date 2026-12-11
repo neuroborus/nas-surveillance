@@ -19,7 +19,9 @@ complex Markdown or YAML separately. When authoring skills, also
 run the platform's general validator when available.
 
 The application gate applies once the crate exists. Run it for changes to
-Rust, the lockfile or app dependencies. `just check-rust` runs the following.
+Rust, the lockfile or app dependencies. Builds require the Rust toolchain,
+pkg-config, and system SQLite 3.37 or later with development files
+(`libsqlite3-dev` on Debian). `just check-rust` runs the following.
 
 ```bash
 cargo fmt --all -- --check
@@ -47,8 +49,17 @@ storage and media adapters. They exercise fail-closed authorization, adapter
 availability, restored intent, delayed and failed intent writes, busy and
 duplicate requests, and partial acquisition cleanup. They also cover recording
 transitions, late completions scoped to their original operations, and teardown
-after finalization or release failure. Durable persistence, retry scheduling,
+after finalization or release failure. Retry scheduling,
 actual media capture and playable output, and delivery require later tests.
+
+The SQLite integration tests use isolated workspace directories. They cover
+schema initialization, refusal of unrelated or future databases, rejection
+of symlinked state directories even with a trailing slash or dot, intent
+acknowledgement and restart, atomic incident and initial-part allocation,
+redacted write failures, bounded lock contention on write and commit, and
+restored event history with stable archive names. These cases exercise
+metadata persistence on the workstation. Media recovery and NAS volume
+placement require separate evidence.
 
 The offline detector tests exercise the public API with generated grayscale
 frames and controlled timestamps. They cover static scenes, small noise and

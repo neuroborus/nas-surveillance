@@ -275,7 +275,7 @@ impl<'a> Orchestrator<'a> {
         write: IntentWrite,
         outcome: EffectOutcome,
     ) -> Option<IntentCompletion> {
-        if self.pending_intent != Some(write) {
+        if !self.is_pending_intent(write) {
             return None;
         }
         self.pending_intent = None;
@@ -292,6 +292,10 @@ impl<'a> Orchestrator<'a> {
             desired: self.desired,
             media,
         })
+    }
+
+    pub(crate) fn is_pending_intent(&self, write: IntentWrite) -> bool {
+        self.pending_intent == Some(write)
     }
 
     /// Start a recording in response to a local trigger while monitoring.
