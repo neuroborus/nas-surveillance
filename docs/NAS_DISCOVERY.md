@@ -137,10 +137,40 @@ released devices and returned scratch use to zero at stop. The disposable
 resources were removed and all six existing services stayed running.
 
 Official minimal Ubuntu 26.04 is preferred where verified. These short
-hardware probes establish component behavior. The supervising operator
-owns the corrected Capture API retest on the assembled revision after Runner
-releases the checkout. Integrated service acceptance remains pending.
+hardware probes establish component behavior.
 [Acceptance evidence](TESTING.md#acceptance-evidence)
+
+### VA-API decode qualification
+
+The supervising operator tested the reviewed VA-API decode component
+`9b7df10257788aff6733e0be4815af9749447c72` built with Rust 1.100.1 in the
+qualified non-root Bookworm FFmpeg 5.1.9 container. It used Intel iHD and
+the scoped V4L2, ALSA PCM/control and render nodes with the non-root identity
+and supplemental groups described above. The root filesystem was read-only
+and the container used private temporary scratch and no network. Capture
+used H.264 at 1080p30 input and 1080p15 output.
+
+The short probe selected `VaapiDecodeEncode` in generation 1 and produced
+150 frames in ten closed GOPs, 183 AAC units and 51 grayscale samples.
+Three video units decoded independently. Over 340.057 seconds of capture,
+the sustained probe produced 5,040 video frames, 5,308 AAC units and 1,585
+grayscale samples. The camera process exited once and recovered after one
+retry to `VaapiDecodeEncode` generation 2 while audio stayed active.
+
+The same optimized source produced 150 video frames, 183 AAC units and
+51 grayscale samples in 12.023 seconds under Ubuntu 26.04 with FFmpeg
+8.0.1. It selected `VaapiDecodeEncode` in generation 1. A temporary wrapper
+supplied the explicit FFmpeg argument value, so this hardware combination
+remains provisional. Both Bookworm probes and the wrapper-assisted run
+returned scratch use to zero at stop. Sampled persistent-device write
+counters stayed flat. The operator released the camera and microphone and
+removed the exact disposable resources. All six existing services stayed
+running. [Resource observations](MEASUREMENTS.md#va-api-capture-component)
+
+After acceptance, the supervising operator owns physical Ubuntu 26.04
+qualification of the exact media assembly SHA with production FFmpeg 8
+settings, no argument wrapper and size-bounded noexec production scratch.
+Full-service acceptance remains pending.
 
 ## Isolated pilot
 

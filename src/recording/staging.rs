@@ -26,29 +26,44 @@ use crate::{
 const MAX_QUEUE_SLOTS: usize = 1024;
 // Covers one hour of AAC at the highest supported rate, plus one GOP per second.
 const MAX_FRAGMENTS: usize = 200_000;
-const SEAL_ALLOWANCE: u64 = 256;
+pub(super) const SEAL_ALLOWANCE: u64 = 256;
 type WriterResult = Result<Option<StageLoss>, StageError>;
 
 /// One exclusive, durably allocated pending-part slot. The caller budgets
 /// concurrent slots and owns the reservation until it reclaims the part.
 /// The existing event directory and its parents must be operator-controlled
 /// and remain in place. Both names are single components within it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PartReservation {
     pub incident_id: u64,
     pub part_id: u64,
     pub event_directory: PathBuf,
     pub staging_name: String,
     pub publication_name: String,
-    /// Logical bytes, including the journal and seal. Filesystem overhead
-    /// belongs to the caller.
+    /// Logical staging bytes, including the journal and seal.
+    /// Filesystem overhead belongs to the caller.
     pub staged_bytes: u64,
-    /// Reserved allowance for the eventual output. Staging uses its own
-    /// allowance and passes this limit to the publication owner.
+    /// Reserved allowance for the output and any publication records that
+    /// spill beyond the staging allowance.
     pub publication_bytes: u64,
     pub fragment_limit: usize,
     /// Number of waiting leases, in addition to the one being copied.
     pub queue_slots: usize,
+}
+
+impl PartReservation {
+    pub(super) fn journal_header(&self, start: i64, trigger: i64, audio: bool) -> String {
+        format!(
+            "part 1 {} {} {start} {trigger} {} {} {} {} {}\n",
+            self.incident_id,
+            self.part_id,
+            u8::from(audio),
+            self.publication_name,
+            self.staged_bytes,
+            self.publication_bytes,
+            self.fragment_limit,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,23 +158,24 @@ impl PartStager {
         trigger: Duration,
         reservation: PartReservation,
     ) -> Result<Self, StageError> {
+        Self::start_with_commit_observer(recording, monitor, trigger, reservation, |_| {})
+    }
+
+    /// Observe durable commits on the staging writer in synthetic fixtures.
+    #[doc(hidden)]
+    pub fn start_with_commit_observer(
+        recording: RecordingId,
+        monitor: &RecordingMonitor,
+        trigger: Duration,
+        reservation: PartReservation,
+        committed: impl FnMut(UnitInfo) + Send + 'static,
+    ) -> Result<Self, StageError> {
         if recording.session() != monitor.session {
             return Err(StageError::WrongSession);
         }
         let start_ns = monitor.pre_roll_window(trigger).start;
         let trigger_ns = ns(trigger);
-        let header = format!(
-            "part 1 {} {} {} {} {} {} {} {} {}\n",
-            reservation.incident_id,
-            reservation.part_id,
-            start_ns,
-            trigger_ns,
-            u8::from(monitor.history.audio),
-            reservation.publication_name,
-            reservation.staged_bytes,
-            reservation.publication_bytes,
-            reservation.fragment_limit,
-        );
+        let header = reservation.journal_header(start_ns, trigger_ns, monitor.history.audio);
         let charged = header.len() as u64 + SEAL_ALLOWANCE;
         validate(&reservation, charged)?;
         let directory = reservation.event_directory.join(&reservation.staging_name);
@@ -182,7 +198,7 @@ impl PartStager {
             let (sender, receiver) = mpsc::sync_channel(reservation.queue_slots);
             let worker = thread::Builder::new()
                 .name("recording-stage".into())
-                .spawn(move || write_fragments(receiver, journal, media))
+                .spawn(move || write_fragments(receiver, journal, media, committed))
                 .map_err(|_| StageError::Worker)?;
             Ok(Self {
                 reservation: Some(reservation),
@@ -389,7 +405,7 @@ impl From<io::Error> for StageError {
     }
 }
 
-fn validate(reservation: &PartReservation, charged: u64) -> Result<(), StageError> {
+pub(super) fn validate_bounds(reservation: &PartReservation) -> Result<(), StageError> {
     let name = |name: &str| {
         !matches!(name, "" | "." | "..")
             && name.len() <= 128
@@ -404,11 +420,43 @@ fn validate(reservation: &PartReservation, charged: u64) -> Result<(), StageErro
         || reservation.staging_name == reservation.publication_name
         || !(1..=MAX_QUEUE_SLOTS).contains(&reservation.queue_slots)
         || !(1..=MAX_FRAGMENTS).contains(&reservation.fragment_limit)
-        || charged > reservation.staged_bytes
         || reservation.publication_bytes == 0
         || !reservation.event_directory.is_absolute()
-        || fs::canonicalize(&reservation.event_directory)? != reservation.event_directory
+        || reservation
+            .event_directory
+            .as_os_str()
+            .as_encoded_bytes()
+            .len()
+            >= 4096
+    {
+        return Err(StageError::InvalidReservation);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_location(reservation: &PartReservation) -> Result<(), StageError> {
+    validate_bounds(reservation)?;
+    if fs::canonicalize(&reservation.event_directory)? != reservation.event_directory
         || !reservation.event_directory.is_dir()
+    {
+        return Err(StageError::InvalidReservation);
+    }
+    Ok(())
+}
+
+pub(super) fn cleanup_name(reservation: &PartReservation) -> String {
+    // '~' is outside the reservation alphabet, including in base journals.
+    format!(".reclaim~{}", reservation.staging_name)
+}
+
+fn validate(reservation: &PartReservation, charged: u64) -> Result<(), StageError> {
+    validate_location(reservation)?;
+    if charged > reservation.staged_bytes
+        || reservation
+            .event_directory
+            .join(cleanup_name(reservation))
+            .symlink_metadata()
+            .is_ok()
     {
         return Err(StageError::InvalidReservation);
     }
@@ -423,7 +471,7 @@ fn validate(reservation: &PartReservation, charged: u64) -> Result<(), StageErro
     }
 }
 
-fn create(path: &Path) -> io::Result<File> {
+pub(super) fn create(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -482,6 +530,7 @@ fn write_fragments(
     receiver: Receiver<Fragment>,
     mut journal: File,
     mut media: File,
+    mut committed: impl FnMut(UnitInfo),
 ) -> WriterResult {
     let mut buffer = [0; 64 * 1024];
     for fragment in receiver {
@@ -501,6 +550,8 @@ fn write_fragments(
         if let Some(reason) = write {
             return Ok(Some(StageLoss { unit: info, reason }));
         }
+        drop(fragment);
+        committed(info);
     }
     Ok(None)
 }

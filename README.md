@@ -12,16 +12,17 @@ for arming, disarming, status and media lifecycle. It uses SQLite for
 and supervises [Linux capture](docs/ARCHITECTURE.md#capture-handoff).
 The library includes a [recording monitor](docs/ARCHITECTURE.md#recording-monitor)
 with bounded A/V history and [incident staging](docs/ARCHITECTURE.md#incident-staging)
-for closed media units. The [hosted Telegram transport](docs/ARCHITECTURE.md#hosted-telegram-transport)
+for closed media units and [recoverable MP4 publication](docs/ARCHITECTURE.md#original-publication)
+for local originals. The [hosted Telegram transport](docs/ARCHITECTURE.md#hosted-telegram-transport)
 and [video preparation](docs/ARCHITECTURE.md#hosted-video-preparation) are
-available for integration. Production recorder and archive publication,
+available for integration. Production recorder and archive worker wiring,
 Telegram command handling and durable delivery, and Compose deployment
 remain pending.
 
-The library includes the V4L2 timing and FFmpeg 8 input fixes. The supervising
-operator's NAS retest of the assembled Capture API and integrated service
-acceptance remain pending.
-[Capture component evidence](docs/NAS_DISCOVERY.md#capture-component-probe-and-timing-correction)
+Capture combines the V4L2 timing and FFmpeg 8 input fixes with VA-API H.264
+decode and encode. The supervising operator's physical Ubuntu 26.04
+qualification of the accepted assembly and full-service acceptance remain
+pending. [Capture component evidence](docs/NAS_DISCOVERY.md#va-api-decode-qualification)
 
 Startup settings and secret loading are available in the library. See the
 [configuration instructions](docs/ARCHITECTURE.md#startup-configuration).

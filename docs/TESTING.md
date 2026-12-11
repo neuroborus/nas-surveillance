@@ -79,6 +79,16 @@ stays latched after a reset.
 The regular workspace tests also cover the unanchored deadline, reset record
 parsing and the exact modern and legacy input arguments using offline probes.
 
+Offline VA-API decode fixtures cover input and encoder selection, FFmpeg
+argument order, the shared timing gate, detector sampling before hardware
+scaling and download, and the unchanged output PTS and GOP policy. A child
+process reports decode rejection with either a partial grayscale frame or a
+frame without a timestamp. The supervisor fixture checks the next reopen
+and subsequent retries for CPU decode with the same VA-API encoder. The
+fixtures cover source-fault and timestamp-reset precedence, bounded
+diagnostic collection with a live child, retry exhaustion and
+generation-scoped path reporting.
+
 The transfer suite runs serially after capture and recording. It requires
 FFmpeg and FFprobe 6.1 or later with the `fd` protocol, libx264 and AAC, a
 Linux workspace filesystem that supports `O_TMPFILE`, and `sha256sum` for
@@ -131,9 +141,40 @@ kept its first committed GOP, reported the dropped interval, and continued
 receiving detector samples. These cases use the existing recorder media
 recipe. [Incident staging](ARCHITECTURE.md#incident-staging)
 
-A normal stop used a single synthetic flash followed by a static scene.
-The fixture observed pending coverage at stabilization, held the endpoint
-fixed and decoded the closing GOP after it arrived.
+Focused original-publication cases with FFmpeg and FFprobe 6.1.1 decoded
+the MP4 at a normal stabilization stop and after camera loss. The normal-stop
+fixture now uses two flashes and checks that one original contains pre-roll,
+continuous footage across the brief quiet interval and the complete-frame
+tail after the second flash. A four-second cap case decodes 60 frames from
+closed GOPs and checks the excluded later interval. A second cap case
+extends the last video sample by one track tick while preserving the movie
+header and packet timestamps. The verified tail forces an earlier GOP.
+A focused A/V case with FFmpeg and FFprobe 6.1.1 compared decoded frame
+timestamps and untrimmed PCM against a delayed audio start, a finite first
+run, a source reopen and generated tone onsets. It checked the reported gap
+and verified that both decoded stream tails fit the selected timeline.
+The 13 fps video ends with a 6,924-tick sample, one tick longer than
+FFprobe 6.1.1 reports for that packet.
+Priming and partly playable AAC units were excluded at packet boundaries.
+The writer saturation test pauses the staging writer after its first
+video commit and fills the handoff while capture advances. It checks the
+missing video tail and decodes the committed prefix. It holds the
+publication probe open while capture, retriggering and disarm proceed.
+
+A subprocess test terminates the real writer during a fragment write and
+terminates the publication worker again during MP4 output. Replay recovers
+the one committed GOP under the same media ID, reports the uncommitted
+interval and unknown end, and decodes 15 frames. The case retries at the
+validated temporary boundary, checks that a mismatched cut prevents a rename,
+and resumes cleanup after staging detachment.
+[Original publication](ARCHITECTURE.md#original-publication)
+
+The supervisor ran all 11 synthetic recording tests from the reviewed
+publication component `c2e4bae` in the official Ubuntu 26.04 container with
+FFmpeg 8.0.1 and FFprobe. All passed in 52.14 seconds. The read-only,
+network-disabled, non-root test container used a dedicated executable test
+tmpfs for the generated FFprobe shims. Production scratch remains noexec.
+This receipt covers the recording component.
 
 ## Behavioral coverage
 
@@ -184,8 +225,8 @@ failure produced a fresh notice after the first was drained. Recovery arrived
 after a confirmed write. A second recording started and sealed during a stalled
 publication handoff, stayed in the fake backlog, and reached publication after
 disarm. A focused capture unit test exercised revocation and
-scratch accounting during an in-flight read. Playable recording, production
-composition and live delivery require later validation.
+scratch accounting during an in-flight read. Production composition,
+full-service recording and live delivery require later validation.
 
 The coordinator regressions also cover a capacity rejection without a start
 failure, retry at the original detector timestamp when capacity returns, and
@@ -262,8 +303,22 @@ verified that only the portion beyond the boundary adds coverage.
 An interrupted-write regression revoked a fragment during copying and
 observed an unmatched intent and partial bytes after the last complete
 commit. An injected journal sync failure left the full commit line
-readable and the part unsealed. MP4 recovery and playback after a process
-interruption require the publication step.
+readable and the part unsealed. A deterministic cap case counts the full
+3,600-second window, excludes an AAC packet whose coded tail would cross
+the cap, and verifies an earlier cut when a leading audio offset prevents
+the final GOP from fitting. A fresh worker recovers a reservation rejected
+when the publication queue is full.
+An offline regression recovers a legacy reservation at the base staging
+minimum with a one-byte output allowance. It injects a directory sync
+error after the terminal outcome rename and verifies that retry requires
+a successful sync. Acknowledgement reclaims that staging directory and
+preserves a neighboring legacy reservation.
+Other offline regressions check that a retry leaves a validated temporary
+in staging when the outcome directory sync fails, and that recovery can
+reclaim a reservation interrupted before its header was complete while
+preserving a journal with possible media.
+The probe budget regression covers an hour at the maximum video bitrate
+and verifies that the probe cannot extend the overall job deadline.
 
 | Area | Evidence to collect as features land |
 | --- | --- |
@@ -288,7 +343,23 @@ independently playable archive parts, A/V continuity across copied and
 re-encoded cuts, single-payload clips, audio dropouts and original-byte
 preservation. They also cover invalid MP4 input, regeneration of an
 unconfirmed interval, and cancellation and expiry during preparation or
-payload reads. Runner FINALIZE owns the combined gate for this candidate.
+payload reads.
+
+On Ubuntu 26.04 with FFmpeg 8.0.1, the earlier suite passed 11 of 12 cases.
+The AAC fixture produced audible tone through the intended dropout. The
+reviewed revision uses 1,024-sample frames at 48 kHz, trims the tone to
+79,872 samples and shifts timestamps by 43,008 samples starting at sample
+24,576. The test verifies 78 decoded source frames, a single gap from
+sample 24,576 to 67,584 and an endpoint at sample 122,880 before transfer.
+It still checks both audible sections, silence inside the gap, exact clip
+video timestamps and the 640–1,280 ms video-only archive interval.
+
+The supervisor reran the reviewed fixture component `fa95f6c` on the
+official Ubuntu 26.04 image with FFmpeg 8.0.1. All 12 transfer tests passed
+in 47.32 seconds in a non-root, read-only, network-disabled container with
+private writable fixture scratch. The historical standalone recipe was
+`just check-transfer`. The current combined gate is `just check-media`,
+owned by Native Worker FINALIZE for the assembled candidate.
 [Preparation contract](ARCHITECTURE.md#hosted-video-preparation)
 
 ## Acceptance evidence
@@ -306,21 +377,25 @@ Ubuntu 24.04. Its initial Ubuntu 26.04 run failed V4L2 startup because FFmpeg 8
 rejected the legacy decoder flag. A wrapper-assisted hardware probe succeeded
 with the explicit argument value, and the exact reviewed FFmpeg correction
 later passed component capture on Ubuntu 26.04 and 24.04 without the wrapper.
-The supervising operator's corrected Capture API retest on the assembled
-revision remains pending after Runner releases the checkout.
-[FFmpeg compatibility evidence](NAS_DISCOVERY.md#ffmpeg-input-option-compatibility)
+The reviewed VA-API decode component passed a short and a sustained
+Bookworm probe. Its wrapper-assisted Ubuntu 26.04 hardware result remains
+provisional. After acceptance, the supervising operator qualifies the exact
+assembled SHA on physical Ubuntu 26.04 using production FFmpeg 8 settings
+with no argument wrapper. Record the SHA, runtime, selected path, recovery,
+resource observations and cleanup.
+[VA-API decode qualification](NAS_DISCOVERY.md#va-api-decode-qualification)
 
 In a separate, owner-authorized live probe on 2026-12-11, the supervising
 operator verified `BotClient::send_video`. Hosted Telegram accepted a
 544,839-byte synthetic MP4 with five seconds of H.264 video and mono AAC.
 The probe established standalone outbound transport acceptance.
 
-Production recorder and archive publication, Telegram command handling,
-storage lease and spool wiring, durable delivery, and the hardware retest
-remain pending. Full-service
-acceptance still includes target calibration, capture and A/V behavior,
-playable recording and delivery, deployment, and resource use. The supervising
-operator owns target validation and readiness reporting through the existing
-Telegram relay, including full-duration rollover, long-run A/V sync and preview
+Production recorder and archive worker composition, Telegram command
+handling, storage lease and spool wiring, durable delivery, and the hardware
+retest remain pending. Full-service acceptance still includes target
+calibration, capture and A/V behavior, playable recording and delivery,
+deployment, and resource use. The supervising operator owns target validation
+and readiness reporting through the existing Telegram relay, including
+full-duration rollover, long-run A/V sync and five-second automatic preview
 timing.
 [Initial host observations](NAS_DISCOVERY.md#initial-findings)

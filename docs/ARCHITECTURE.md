@@ -4,10 +4,11 @@
 
 The Rust library coordinates typed control, SQLite intent, supervised capture
 and grayscale detection. It provides bounded A/V history, incident staging,
-the hosted Telegram transport and video preparation. Offline service tests
-exercise the coordinator with fake sources and ports and real SQLite.
-Production recorder, archive publication, Telegram command and delivery
-wiring, deployment and target acceptance remain pending.
+recoverable MP4 publication, the hosted Telegram transport and video
+preparation. Offline service tests exercise the coordinator with fake sources
+and ports and real SQLite. Production recorder and archive worker
+composition, Telegram command and delivery wiring, deployment and target
+acceptance remain pending.
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
@@ -156,9 +157,9 @@ durable owner while publication is stalled. The publication worker polls that
 backlog one part at a time, including on restart and after
 disarm. Its port retries an unsuccessful handoff and retires a part only
 after taking durable responsibility for it by identity. The offline fixtures
-exercise this contract through a shared fake backlog. The durable recorder
-and publication adapters remain integration work. Actual transfers run
-downstream of this boundary.
+exercise this contract through a shared fake backlog. Wiring the durable
+recorder and publication adapters to these ports remains integration work.
+Actual transfers run downstream of this boundary.
 
 Startup, shutdown, failure, recovery and pressure notices coalesce by kind
 and configured destination until the transport takes them. The latest
@@ -197,6 +198,9 @@ Later parts join the same incident. IDs are monotonic within the database and
 history reads return up to 100 rows per call. Each part ID allocates a stable
 `part-<id>.mp4` name relative to the configured archive. Keep the archive and
 its database paired across moves or restores. Media bytes stay on the filesystem.
+[Original publication](#original-publication) reconciles and reclaims
+caller-reserved staging. Production composition still needs to connect
+reservation discovery, metadata and delivery obligations to that worker.
 
 ### Media reservations and publication
 
@@ -291,14 +295,23 @@ detector activity through the session lifecycle. Target calibration remains pend
 
 A `camera::Capture` starts a supervised session. V4L2 acquires the configured
 input mode, initially H.264 at 1920 × 1080 and 30 fps. A common decoded stream
-feeds the grayscale sampler and the H.264 encoder, initially at 15 fps. Auto
-tries VA-API with a render node and falls back to software when FFmpeg
-identifies a hardware initialization or encoding failure. A source outage
-reopens with the same encoder. Explicit modes keep their selected encoder.
-The path uses CPU decode and shares those decoded frames with the detector.
-It uploads encoder frames to VA-API when selected. Full hardware decode and
-scaling need equivalent timing, grayscale sampling and fallback. The
-native-copy probes have unresolved timestamp, framing and cut-safety issues.
+feeds the grayscale sampler and the H.264 encoder, initially at 15 fps. Real
+V4L2 H.264 uses VA-API decode when VA-API encoding and a render node are
+selected. Encoder frames stay on hardware surfaces. The detector branch
+selects frames by timestamp before scaling in VA-API and downloads only the
+detector-sized samples for grayscale conversion.
+
+A verified VA-API decode setup rejection uses the next bounded reopen with
+CPU decode and the same VA-API encoder. Subsequent reopens in the session
+retain CPU decode. V4L2 MJPEG uses CPU decode. Auto selects software with
+no configured render node and falls back to software on a verified VA-API
+device initialization or encoder failure. Explicit modes keep their selected
+encoder. Source and timestamp faults take precedence over decode rejection.
+Decode rejection uses the existing process-loss event, and
+`CaptureSession::effective_video_path` exposes the verified decode and
+encode path once the current camera generation is running.
+Native copy remains unqualified for timestamps, framing and closed cuts.
+[Device evidence](NAS_DISCOVERY.md#va-api-decode-qualification)
 
 Before grayscale sampling or frame-rate conversion, a 90 kHz V4L2 timing gate
 discards zero, missing and implausible absolute timestamps during bounded
@@ -345,7 +358,7 @@ running. A consumer reads only the most recent unread grayscale sample.
 
 Production capture uses anonymous files in an existing service-owned
 `0700` tmpfs directory, held exclusively for the session. Provision it on a
-size-bounded tmpfs with swapping disabled for zero idle HDD video writes.
+size-bounded noexec tmpfs with swapping disabled for zero idle HDD video writes.
 Capture charges page-rounded use while units are open, queued or leased.
 The video queue uses the configured segment count. The audio queue uses that many segments'
 worth of AAC access units, rounded up per segment. Capture drops new units
@@ -356,7 +369,8 @@ that finishes after revocation returns a revoked error. Stop revokes leases,
 reaps source workers and releases scratch before the capture owner allows
 another session. Exhausted startup applies the same cleanup after
 both source workers release their resources. The synthetic entry point uses
-anonymous kernel tmpfs files under the same budgets.
+anonymous kernel tmpfs files under the same budgets. Scratch charges use
+an atomic reservation shared by the audio and video workers.
 [Workstation gate](TESTING.md#synthetic-media-gate)
 
 ## Recording monitor
@@ -430,8 +444,72 @@ durably records the endpoint and any staging failure. If a journal commit
 write or sync has an uncertain outcome, the part stays unsealed for recovery.
 Per-track committed coverage against the selected window exposes missing media,
 including footage evicted or revoked in capture. Whole fragments can
-straddle selection boundaries. MP4 muxing, interrupted-part replay,
-publication and archive reclamation are subsequent steps.
+straddle selection boundaries. The durable seal and the destination in the
+journal header make a stopped part pending for publication.
+
+## Original publication
+
+The caller retains exclusive reservations and queues sealed parts with
+`OriginalPublisher`. On restart, the caller supplies the same reservations
+to recovery before enqueueing interrupted parts. Replay accepts matching
+commits with complete byte ranges. An unmatched intent identifies the first
+interrupted range, and an unsealed recording carries an unknown end beyond
+its known window. An interrupted initialization with no committed media
+can resolve to a terminal outcome with an empty known window. The recovery
+intent persists the window and cap under the same stable incident and
+part IDs. Queue saturation leaves work discoverable through the caller's
+durable reservation list. One worker handles publication and
+acknowledgement outside the capture loop.
+
+The original writer copies staged H.264 and AAC into fragmented MP4.
+Video cadence and safe cuts come from the verified closed GOP metadata and
+the timestamps of its PES access units. AAC timestamps map to the capture
+sample clock. MP4 uses an initial edit for a leading track offset and
+fragment decode times for gaps. The writer emits complete playable AAC
+access units so decoders that output all coded samples stay within the
+timeline. It omits priming, padded units and units that straddle the
+selected end. A padded or clipped boundary can leave less than one access
+unit of additional missing audio. The report includes those intervals,
+other per-track gaps and video-only degradation when audio was expected
+and no AAC was usable.
+
+A whole decode unit can start before the requested pre-roll boundary. The
+cap counts from the earliest included media through the later playable
+stream tail. A normal stop can trim a GOP to complete frames. A cap cut
+uses the latest verified GOP end that fits and constrains the AAC tail to
+complete packets within the remaining sample ticks. The writer can fall
+back to an earlier GOP when the output byte allowance or the measured span
+requires it. If no playable prefix fits, it persists a terminal outcome.
+The worker bounds media buffers, output bytes, probe output and job time.
+The probe budget grows with the temporary file size and stays within the
+overall job deadline. The worker kills and reaps a timed-out FFprobe.
+
+Replay budgets the intent and outcome records against unused staging bytes
+first and charges any remainder to the output reservation. The staging
+writer retains its original journal and seal allowance. A retry syncs the
+staging directory before reporting an existing terminal outcome.
+
+The worker syncs a destination-local temporary and checks each track's
+codec and presentation timestamps with FFprobe. It reads exact sample
+durations from MP4 fragment tables, skipping media payloads during that
+pass. The combined timing check handles fractional frame cadences and
+enforces the cap in track ticks. The worker persists the file identity,
+validated endpoint and cut, then renames the file into the event
+directory. It syncs the affected directories before reporting readiness.
+A retry checks the recorded selection against replayed staging and syncs
+the outcome before installing a validated temporary.
+The caller commits its own metadata and delivery obligations, releases
+any staging references, and acknowledges the outcome. The worker detaches
+the staging directory durably before reclaiming it. Cleanup can resume
+after a restart. Detached directories use a namespace outside the
+reservation name alphabet, so older reservations keep their original
+names. Same-incident successor handoff and preview publication are
+subsequent steps.
+
+Production archive worker composition and full-duration rollover remain
+pending. Hosted transfer preparation currently accepts non-fragmented MP4.
+The delivery integration must account for the original's fragmented layout.
+[Publication coverage](TESTING.md#synthetic-media-gate)
 
 ## Hosted Telegram transport
 
@@ -508,9 +586,11 @@ Use [NAS discovery](NAS_DISCOVERY.md) to record capabilities and conflicts befor
 implementation. Short isolated probes established feasible VA-API encoding and
 ALSA capture. Official minimal Ubuntu 26.04 is preferred where verified.
 The reviewed FFmpeg correction passed isolated capture on Ubuntu 26.04 and
-24.04. Qualification of the assembled Capture API, stable device modes,
-long-run synchronization and the full service remains pending.
-[FFmpeg compatibility evidence](NAS_DISCOVERY.md#ffmpeg-input-option-compatibility)
+24.04. The VA-API decode component passed short and sustained Bookworm
+probes. Physical qualification of the accepted assembly on Ubuntu 26.04
+with production FFmpeg 8 settings and no argument wrapper is pending, as
+are stable device-mode, long-run synchronization and full-service acceptance.
+[VA-API decode qualification](NAS_DISCOVERY.md#va-api-decode-qualification)
 
 | Decision | Evidence needed |
 | --- | --- |

@@ -12,6 +12,13 @@ use crate::{
     orchestrator::SessionId,
 };
 
+mod mp4;
+mod publication;
+pub use publication::{
+    OriginalPublisher, Publication, PublicationError, PublicationLoss, PublicationReport,
+    PublicationTicket,
+};
+
 mod staging;
 pub use staging::{
     PartReservation, PartStager, SealedPart, StageError, StageLoss, StageLossReason,

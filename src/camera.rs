@@ -169,6 +169,26 @@ pub struct CaptureStatus {
     pub scratch_used: u64,
 }
 
+/// Processing path verified by the running camera generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoPath {
+    /// Software decode and encode.
+    Software,
+    /// Software decode and VA-API encode.
+    VaapiEncode,
+    /// VA-API decode and encode.
+    VaapiDecodeEncode,
+}
+
+impl VideoPath {
+    fn encoder(self) -> VideoEncoder {
+        match self {
+            Self::Software => VideoEncoder::Software,
+            Self::VaapiEncode | Self::VaapiDecodeEncode => VideoEncoder::Vaapi,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gap {
     SourceInterrupted,
@@ -391,8 +411,10 @@ pub struct SyntheticInput {
     pub audio: SyntheticTrack,
     pub vaapi: SyntheticVaapi,
     pub audio_clock_ppm: i32,
-    /// Use one sustained flash followed by a static scene for stop tests.
+    /// Use a sustained flash followed by a static scene for stop tests.
     pub single_video_flash: bool,
+    /// Start a second flash 550 ms long in the single-flash fixture.
+    pub second_video_flash_at: Option<Duration>,
     /// Perturb cut detection during the initial video generation.
     pub video_cuts: SyntheticVideoCuts,
 }
@@ -427,6 +449,11 @@ impl<'a> Capture<'a> {
         input: SyntheticInput,
     ) -> Result<CaptureSession, CaptureError> {
         if !(-5_000..=5_000).contains(&input.audio_clock_ppm)
+            || input.second_video_flash_at.is_some_and(|start| {
+                !input.single_video_flash
+                    || start <= Duration::from_millis(1550)
+                    || start >= Duration::from_secs(3600)
+            })
             || [input.video.first_run, input.audio.first_run]
                 .into_iter()
                 .flatten()
@@ -457,12 +484,7 @@ impl<'a> Capture<'a> {
             .then_some(storage.scratch_path.as_path());
         let scratch = Arc::new(Scratch::new(root, storage.scratch_bytes)?);
         self.active = Arc::downgrade(&scratch);
-        let encoder = match recording.encoder {
-            Encoder::Software => VideoEncoder::Software,
-            Encoder::Vaapi => VideoEncoder::Vaapi,
-            Encoder::Auto if recording.render_device.is_some() => VideoEncoder::Vaapi,
-            Encoder::Auto => VideoEncoder::Software,
-        };
+        let encoder = selected_encoder(&recording.encoder, recording.render_device.is_some());
 
         let shared = Arc::new(Shared {
             epoch: Instant::now(),
@@ -508,6 +530,7 @@ impl<'a> Capture<'a> {
                 encoder,
                 render_device: recording.render_device.clone(),
                 fallback: matches!(recording.encoder, Encoder::Auto),
+                cpu_decode_only: false,
                 gop: recording.segment_seconds * camera.output_fps,
                 bitrate: recording.bitrate_kbps,
             }),
@@ -606,6 +629,17 @@ impl CaptureSession {
                 .as_ref()
                 .map_or(0, |scratch| scratch.used.load(Ordering::Acquire)),
         }
+    }
+
+    /// Return the generation and path once camera ingress, video output and
+    /// grayscale are verified. Synthetic input reports its actual software path.
+    pub fn effective_video_path(&self) -> Option<(u64, VideoPath)> {
+        let state = self.shared.lock();
+        let camera = state.tracks[Source::Camera.index()];
+        if self.shared.cancelled.load(Ordering::Acquire) || camera.state != TrackState::Running {
+            return None;
+        }
+        state.video_path.map(|path| (camera.generation, path))
     }
 
     /// Take the latest unread detector frame, if available.
@@ -747,6 +781,7 @@ struct State {
     tracks: [TrackStatus; 2],
     first_video_ready_at: Option<Duration>,
     encoder: VideoEncoder,
+    video_path: Option<VideoPath>,
     events: VecDeque<CaptureEvent>,
     gray: Option<GraySample>,
     last_gray: Option<Duration>,
@@ -779,6 +814,7 @@ impl State {
             tracks: [starting, microphone],
             first_video_ready_at: None,
             encoder,
+            video_path: None,
             events: VecDeque::new(),
             gray: None,
             last_gray: None,
@@ -1060,14 +1096,39 @@ impl Drop for Draft {
     }
 }
 
+fn selected_encoder(mode: &Encoder, has_render_device: bool) -> VideoEncoder {
+    match mode {
+        Encoder::Software => VideoEncoder::Software,
+        Encoder::Vaapi => VideoEncoder::Vaapi,
+        Encoder::Auto if has_render_device => VideoEncoder::Vaapi,
+        Encoder::Auto => VideoEncoder::Software,
+    }
+}
+
 struct VideoConfig {
     camera: CameraSettings,
     detector: DetectorConfig,
     encoder: VideoEncoder,
     render_device: Option<PathBuf>,
     fallback: bool,
+    cpu_decode_only: bool,
     gop: u32,
     bitrate: u32,
+}
+
+impl VideoConfig {
+    fn path(&self, synthetic: bool) -> VideoPath {
+        if synthetic || self.encoder == VideoEncoder::Software {
+            VideoPath::Software
+        } else if matches!(self.camera.input_format, InputFormat::H264)
+            && self.render_device.is_some()
+            && !self.cpu_decode_only
+        {
+            VideoPath::VaapiDecodeEncode
+        } else {
+            VideoPath::VaapiEncode
+        }
+    }
 }
 
 fn video_cadence(camera: &CameraSettings) -> (Duration, Duration) {
@@ -1104,6 +1165,18 @@ struct Worker {
     timing_fixture: Option<tests::TimingFixture>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptFailure {
+    Source(SourceFailure),
+    DecodeRejected,
+}
+
+impl From<SourceFailure> for AttemptFailure {
+    fn from(failure: SourceFailure) -> Self {
+        Self::Source(failure)
+    }
+}
+
 impl Worker {
     fn supervise(mut self) {
         let source = self.config.source();
@@ -1126,9 +1199,11 @@ impl Worker {
             }
             let mut attempt = Attempt::new(&self, generation, reopen);
             let mut child = None;
-            let failure = match attempt.capture(&mut child) {
+            let outcome = attempt.capture(&mut child);
+            let failure = match outcome {
                 Ok(()) => SourceFailure::EndOfInput,
-                Err(failure) => failure,
+                Err(AttemptFailure::Source(failure)) => failure,
+                Err(AttemptFailure::DecodeRejected) => SourceFailure::ProcessExit,
             };
             if self.cancelled() {
                 return;
@@ -1166,6 +1241,7 @@ impl Worker {
                 );
                 if source == Source::Camera {
                     state.gray = None;
+                    state.video_path = None;
                 }
                 if exhausted {
                     if source == Source::Camera {
@@ -1176,17 +1252,20 @@ impl Worker {
                         }
                     }
                     state.event(source, at, EventKind::RetryExhausted);
-                } else if let TrackConfig::Video(config) = &mut self.config
-                    && config.fallback
-                    && config.encoder == VideoEncoder::Vaapi
-                    && matches!(
-                        failure,
-                        SourceFailure::EncoderUnavailable | SourceFailure::EncoderFailed
-                    )
-                {
-                    config.encoder = VideoEncoder::Software;
-                    state.encoder = config.encoder;
-                    state.event(source, at, EventKind::EncoderFallback(failure));
+                } else if let TrackConfig::Video(config) = &mut self.config {
+                    if outcome == Err(AttemptFailure::DecodeRejected) {
+                        config.cpu_decode_only = true;
+                    } else if config.fallback
+                        && config.encoder == VideoEncoder::Vaapi
+                        && matches!(
+                            failure,
+                            SourceFailure::EncoderUnavailable | SourceFailure::EncoderFailed
+                        )
+                    {
+                        config.encoder = VideoEncoder::Software;
+                        state.encoder = config.encoder;
+                        state.event(source, at, EventKind::EncoderFallback(failure));
+                    }
                 }
             }
             if exhausted {
@@ -1228,6 +1307,7 @@ struct Attempt<'a> {
     output: Option<Instant>,
     boundary: Option<Instant>,
     injected_encoder_failure: bool,
+    video_path: Option<VideoPath>,
     gray: bool,
     ready: bool,
 }
@@ -1244,12 +1324,13 @@ impl<'a> Attempt<'a> {
             output: None,
             boundary: None,
             injected_encoder_failure: false,
+            video_path: None,
             gray: false,
             ready: false,
         }
     }
 
-    fn capture(&mut self, process: &mut Option<ReapedChild>) -> Result<(), SourceFailure> {
+    fn capture(&mut self, process: &mut Option<ReapedChild>) -> Result<(), AttemptFailure> {
         let synthetic = self.worker.synthetic;
         if let Some(input) = synthetic {
             let track = match self.source {
@@ -1257,7 +1338,7 @@ impl<'a> Attempt<'a> {
                 Source::Microphone => input.audio,
             };
             if self.reopen != 0 && track.fail_reopens {
-                return Err(SourceFailure::Unavailable);
+                return Err(SourceFailure::Unavailable.into());
             }
             if self.generation == 1 {
                 self.worker.wait_until(
@@ -1265,7 +1346,7 @@ impl<'a> Attempt<'a> {
                         .min(Instant::now() + track.start_delay.min(self.worker.timeout)),
                 );
                 if Instant::now() >= self.deadline {
-                    return Err(SourceFailure::Timeout);
+                    return Err(SourceFailure::Timeout.into());
                 }
             }
         }
@@ -1275,6 +1356,13 @@ impl<'a> Attempt<'a> {
         self.check_deadline()?;
 
         let mut command = encoding::ffmpeg();
+        #[cfg(test)]
+        if matches!(
+            self.worker.timing_fixture,
+            Some(tests::TimingFixture::Decode { .. })
+        ) {
+            command = Command::new("false"); // Emulate the legacy capability probe.
+        }
         let mut gray = None;
         let mut gray_writer = None;
         let mut processor = match &self.worker.config {
@@ -1283,6 +1371,9 @@ impl<'a> Attempt<'a> {
                 read.set_nonblocking(true)
                     .map_err(|_| SourceFailure::Unavailable)?;
                 let fd = write.as_raw_fd();
+                self.video_path = Some(self.video_command(&mut command, config, fd)?);
+                #[cfg(test)]
+                tests::decode_fixture(self, &mut command, fd);
                 // SAFETY: the writer remains open until spawn completes. The
                 // child only invokes fcntl between fork and exec.
                 unsafe {
@@ -1293,7 +1384,6 @@ impl<'a> Attempt<'a> {
                         Ok(())
                     });
                 }
-                self.video_command(&mut command, config, fd)?;
                 gray = Some(GrayPipe::new(read, config.detector));
                 gray_writer = Some(write);
                 let cuts = synthetic
@@ -1324,26 +1414,45 @@ impl<'a> Attempt<'a> {
         set_nonblocking(&stderr).map_err(|_| SourceFailure::Unavailable)?;
 
         let mut pipes = Pipes::new(stdout, stderr, gray);
+        let mut diagnostic_deadline = None;
         loop {
             if self.worker.cancelled() {
                 return Ok(());
             }
-            self.check_deadline()?;
+            if diagnostic_deadline.is_none() {
+                self.check_deadline()?;
+            }
             let active = pipes.drain(self, &mut processor)?;
-            self.update_ready();
+            if pipes.gray.as_ref().is_some_and(GrayPipe::invalid) {
+                // Give stderr time to explain the failed pipe, even if video
+                // keeps flowing. Never extend the existing watchdog.
+                let deadline = *diagnostic_deadline
+                    .get_or_insert_with(|| Instant::now() + self.worker.timeout);
+                if pipes.stderr_eof || Instant::now() >= deadline || self.check_deadline().is_err()
+                {
+                    return Err(pipes.failure.unwrap_or(SourceFailure::InvalidOutput.into()));
+                }
+            } else {
+                self.update_ready();
+            }
             if pipes.finished()
                 && let Some(status) = child.0.try_wait().map_err(|_| SourceFailure::ProcessExit)?
             {
-                if !status.success() {
-                    return Err(pipes.failure.unwrap_or(SourceFailure::ProcessExit));
+                if !status.success()
+                    && let Some(failure) = pipes.failure
+                {
+                    return Err(failure);
                 }
-                if pipes.packets.is_partial() {
-                    return Err(SourceFailure::InvalidOutput);
+                if status.success() && pipes.packets.is_partial() {
+                    return Err(SourceFailure::InvalidOutput.into());
+                }
+                if !status.success() {
+                    return Err(SourceFailure::ProcessExit.into());
                 }
                 if self.injected_encoder_failure {
-                    return Err(SourceFailure::EncoderFailed);
+                    return Err(SourceFailure::EncoderFailed.into());
                 }
-                return processor.finish(self);
+                return processor.finish(self).map_err(AttemptFailure::from);
             }
             if !active {
                 pipes.poll()?;
@@ -1412,6 +1521,7 @@ impl<'a> Attempt<'a> {
         state.tracks[self.source.index()].state = TrackState::Running;
         if self.source == Source::Camera {
             state.first_video_ready_at.get_or_insert(at);
+            state.video_path = self.video_path;
         }
         let kind = if self.reopen > 0 {
             EventKind::Recovered
@@ -1485,17 +1595,18 @@ impl<'a> Attempt<'a> {
         command: &mut Command,
         config: &VideoConfig,
         gray_fd: RawFd,
-    ) -> Result<(), SourceFailure> {
+    ) -> Result<VideoPath, SourceFailure> {
         #[cfg(test)]
         if matches!(
             self.worker.timing_fixture,
             Some(tests::TimingFixture::Video)
         ) {
-            return tests::video_fixture(self, command, config, gray_fd);
+            tests::video_fixture(self, command, config, gray_fd)?;
+            return Ok(VideoPath::Software);
         }
 
         let camera = &config.camera;
-        let mut actual_encoder = config.encoder;
+        let path = config.path(self.worker.synthetic.is_some());
         let mut miss_first_cut = false;
         let timing = if let Some(input) = self.worker.synthetic {
             let mut length = if self.generation == 1 {
@@ -1520,9 +1631,14 @@ impl<'a> Attempt<'a> {
                     }
                 }
             }
-            actual_encoder = VideoEncoder::Software;
             let start = self.elapsed();
-            let flash = if input.single_video_flash {
+            let flash = if let Some(second) = input.second_video_flash_at {
+                let second = second.as_secs_f64();
+                format!(
+                    "between(t,1,1.55)+between(t,{second:.9},{:.9})",
+                    second + 0.55
+                )
+            } else if input.single_video_flash {
                 "between(t,1,1.55)".to_owned()
             } else {
                 format!("lt(mod(t+{:.9},1),0.24)", start.as_secs_f64())
@@ -1548,12 +1664,15 @@ impl<'a> Attempt<'a> {
                 ticks(start, CLOCK)
             )
         } else {
-            if actual_encoder == VideoEncoder::Vaapi {
+            if path.encoder() == VideoEncoder::Vaapi {
                 let device = config
                     .render_device
                     .as_deref()
                     .ok_or(SourceFailure::EncoderUnavailable)?;
                 encoding::render_device(command, device);
+            }
+            if path == VideoPath::VaapiDecodeEncode {
+                encoding::vaapi_decode(command);
             }
             let input_format = match camera.input_format {
                 InputFormat::H264 => "h264",
@@ -1588,41 +1707,49 @@ impl<'a> Attempt<'a> {
             );
             format!("[0:v]settb=1/{CLOCK}[clock];{gate}")
         };
-        Self::video_outputs(
-            command,
-            config,
-            gray_fd,
-            actual_encoder,
-            miss_first_cut,
-            &timing,
-        );
-        Ok(())
+        Self::video_outputs(command, config, gray_fd, path, miss_first_cut, &timing);
+        Ok(path)
     }
 
     fn video_outputs(
         command: &mut Command,
         config: &VideoConfig,
         gray_fd: RawFd,
-        encoder: VideoEncoder,
+        path: VideoPath,
         miss_first_cut: bool,
         timing: &str,
     ) {
         let detector = config.detector;
         let period =
             (detector.min_sample_period.as_nanos() * CLOCK as u128).div_ceil(1_000_000_000);
-        let upload = match encoder {
-            VideoEncoder::Software => "format=yuv420p",
-            VideoEncoder::Vaapi => "format=nv12,hwupload@capture",
+        let encode_format = match path {
+            VideoPath::Software => ",format=yuv420p",
+            VideoPath::VaapiEncode => ",format=nv12,hwupload@capture",
+            VideoPath::VaapiDecodeEncode => "",
+        };
+        let scale = if path == VideoPath::VaapiDecodeEncode {
+            format!(
+                "scale_vaapi=w={}:h={}:format=nv12,hwdownload,format=nv12",
+                detector.width, detector.height
+            )
+        } else {
+            format!("scale={}:{}:flags=area", detector.width, detector.height)
         };
         let filters = format!(
             "{timing}[accepted]showinfo@ingress=checksum=0,split[encode][sample];\
-             [encode]fps=fps={}:round=up,{upload}[video];\
+             [encode]fps=fps={}:round=up{encode_format}[video];\
              [sample]select='isnan(prev_selected_pts)+gte(pts-prev_selected_pts,{period})',\
-             scale={}:{}:flags=area,format=gray,showinfo@gray=checksum=0[gray]",
-            config.camera.output_fps, detector.width, detector.height
+             {scale},format=gray,showinfo@gray=checksum=0[gray]",
+            config.camera.output_fps
         );
         command.args(["-filter_complex", &filters, "-map", "[video]"]);
-        encoding::video_encoder(command, encoder, config.bitrate, config.gop, miss_first_cut);
+        encoding::video_encoder(
+            command,
+            path.encoder(),
+            config.bitrate,
+            config.gop,
+            miss_first_cut,
+        );
         encoding::transport_output(command);
         command.args([
             "-map",
@@ -1748,6 +1875,7 @@ struct GrayPipe {
     timestamps: VecDeque<Duration>,
     detector: DetectorConfig,
     eof: bool,
+    unmatched: bool,
 }
 
 impl GrayPipe {
@@ -1758,16 +1886,25 @@ impl GrayPipe {
             timestamps: VecDeque::new(),
             detector,
             eof: false,
+            unmatched: false,
         }
     }
 
     fn timestamp(&mut self, pts: i64) -> Result<(), SourceFailure> {
+        if self.eof {
+            self.unmatched = true;
+            return Ok(());
+        }
         if self.timestamps.len() == 64 {
             return Err(SourceFailure::InvalidOutput);
         }
         let timestamp = Duration::from_nanos(nanos(pts, CLOCK).max(0) as u64);
         self.timestamps.push_back(timestamp);
         Ok(())
+    }
+
+    fn invalid(&self) -> bool {
+        self.unmatched || (self.eof && (self.frame.is_partial() || !self.timestamps.is_empty()))
     }
 
     fn drain(
@@ -1787,17 +1924,17 @@ impl GrayPipe {
             };
             active = true;
             if count == 0 {
-                if self.frame.is_partial() || !self.timestamps.is_empty() {
-                    return Err(SourceFailure::InvalidOutput);
-                }
+                // On child failure a partial frame is expected. Let stderr
+                // reach EOF before deciding whether framing was the cause.
                 self.eof = true;
                 break;
             }
             if let Some(frame) = self.frame.accept(count) {
-                let timestamp = self
-                    .timestamps
-                    .pop_front()
-                    .ok_or(SourceFailure::InvalidOutput)?;
+                let Some(timestamp) = self.timestamps.pop_front() else {
+                    // This read is only possible after stderr EOF.
+                    self.unmatched = true;
+                    break;
+                };
                 attempt
                     .worker
                     .shared
@@ -1818,7 +1955,7 @@ struct Pipes {
     stderr_eof: bool,
     line: Vec<u8>,
     oversized: bool,
-    failure: Option<SourceFailure>,
+    failure: Option<AttemptFailure>,
 }
 
 impl Pipes {
@@ -1848,6 +1985,20 @@ impl Pipes {
         let mut active = self.drain_stderr(attempt, processor)?;
         if let Some(gray) = &mut self.gray {
             active |= gray.drain(attempt, self.stderr_eof)?;
+            if gray.invalid() {
+                // Keep stdout writable so the child can emit its terminal
+                // diagnostics. Media after a framing failure is discarded.
+                let mut bytes = [0; TS_SIZE * 128];
+                if !self.stderr_eof
+                    && !self.stdout_eof
+                    && let Some(count) = optional_read(&mut self.stdout, &mut bytes)
+                        .map_err(|_| SourceFailure::InvalidOutput)?
+                {
+                    self.stdout_eof = count == 0;
+                    active = true;
+                }
+                return Ok(active);
+            }
         }
         for _ in 0..128 {
             if self.stdout_eof {
@@ -1897,7 +2048,11 @@ impl Pipes {
         if count == 0 {
             self.stderr_eof = true;
         }
-        for &byte in &bytes[..count] {
+        for byte in bytes[..count]
+            .iter()
+            .copied()
+            .chain((count == 0 && !self.line.is_empty()).then_some(b'\n'))
+        {
             match byte {
                 b'\n' => {
                     if !self.oversized
@@ -1955,18 +2110,13 @@ impl Pipes {
                                 return Err(SourceFailure::InvalidOutput);
                             };
                             output.pcm(pts, samples)?;
-                        } else if (line.starts_with("[video4linux2,v4l2 ")
-                            || line.starts_with("[alsa "))
-                            && (line.contains("Input/output error") || line.contains("Cannot open"))
-                        {
-                            self.failure = Some(SourceFailure::Unavailable);
-                        } else if attempt.worker.synthetic.is_none()
-                            && let TrackConfig::Video(config) = &attempt.worker.config
-                            && config.encoder == VideoEncoder::Vaapi
-                            && self.failure != Some(SourceFailure::Unavailable)
-                            && let Some(failure) = vaapi_failure(line)
-                        {
-                            self.failure = Some(failure);
+                        } else {
+                            let path = if attempt.worker.synthetic.is_none() {
+                                attempt.video_path
+                            } else {
+                                None
+                            };
+                            self.failure = terminal_diagnostic(line, path, self.failure);
                         }
                     }
                     self.oversized = false;
@@ -2011,6 +2161,51 @@ impl Pipes {
         }
         Ok(())
     }
+}
+
+fn terminal_diagnostic(
+    line: &str,
+    path: Option<VideoPath>,
+    previous: Option<AttemptFailure>,
+) -> Option<AttemptFailure> {
+    let source_fault = (line.starts_with("[video4linux2,v4l2 ")
+        && (line.contains("Input/output error")
+            || line.contains("Cannot open")
+            || line.contains("] ioctl(VIDIOC_DQBUF):")
+            || line.contains("] ioctl(VIDIOC_STREAMON):")))
+        || (line.starts_with("[alsa ")
+            && (line.contains("Input/output error")
+                || line.contains("Cannot open")
+                || line.contains("cannot open audio device")));
+    if source_fault {
+        return Some(SourceFailure::Unavailable.into());
+    }
+    if previous == Some(SourceFailure::Unavailable.into()) {
+        return previous;
+    }
+    if path == Some(VideoPath::VaapiDecodeEncode) && vaapi_decode_rejected(line) {
+        return Some(AttemptFailure::DecodeRejected);
+    }
+    if previous != Some(AttemptFailure::DecodeRejected)
+        && path.is_some_and(|path| path.encoder() == VideoEncoder::Vaapi)
+        && let Some(failure) = vaapi_failure(line)
+    {
+        return Some(failure.into());
+    }
+    previous
+}
+
+fn vaapi_decode_rejected(line: &str) -> bool {
+    // Match setup failures specific to H.264 VA-API decode. Slice errors and
+    // per-picture failures can also come from damaged camera packets.
+    const NO_DEVICE: &str =
+        "No device available for decoder: device type vaapi needed for codec h264.";
+    let Some((context, message)) = line.split_once("] ") else {
+        return line == NO_DEVICE;
+    };
+    (context.starts_with("[h264 ")
+        && message == "Failed setup for format vaapi: hwaccel initialisation returned error.")
+        || (context.starts_with("[vist#") && message == NO_DEVICE)
 }
 
 fn vaapi_failure(line: &str) -> Option<SourceFailure> {
@@ -2453,7 +2648,7 @@ impl AudioOutput {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::{ffi::OsString, sync::mpsc};
 
     use super::*;
 
@@ -2497,6 +2692,73 @@ mod tests {
     pub(super) enum TimingFixture {
         Video,
         Audio(Duration),
+        Decode {
+            tail: &'static str,
+            gray_fault: GrayFault,
+            launches: mpsc::Sender<Launch>,
+        },
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) enum GrayFault {
+        Partial,
+        Unmatched,
+        PartialWhileRunning,
+    }
+
+    pub(super) struct Launch {
+        generation: u64,
+        reopen: u8,
+        at: Duration,
+        args: Vec<OsString>,
+    }
+
+    const DECODE_REJECTION: &str =
+        "[h264 @ 0x1234] Failed setup for format vaapi: hwaccel initialisation returned error.";
+    const SOURCE_FAULT: &str =
+        "[video4linux2,v4l2 @ 0x1234] ioctl(VIDIOC_DQBUF): Input/output error";
+    const TIMESTAMP_RESET: &str = "[showinfo@reset @ 0x1234] n: 0 pts: NOPTS";
+
+    pub(super) fn decode_fixture(attempt: &Attempt<'_>, command: &mut Command, gray_fd: RawFd) {
+        let Some(TimingFixture::Decode {
+            tail,
+            gray_fault,
+            launches,
+        }) = &attempt.worker.timing_fixture
+        else {
+            return;
+        };
+        launches
+            .send(Launch {
+                generation: attempt.generation,
+                reopen: attempt.reopen,
+                at: attempt.elapsed(),
+                args: command.get_args().map(OsString::from).collect(),
+            })
+            .unwrap();
+        *command = Command::new("bash");
+        let script = match (attempt.generation, gray_fault) {
+            (1, GrayFault::Unmatched) => format!(
+                "printf '%s\\n' \"$1\" >&2\nprintf '%s' \"$2\" >&2\nexec 2>&-\n\
+                 printf '%2304s' x >&{gray_fd}\nexit 1"
+            ),
+            (1, GrayFault::Partial | GrayFault::PartialWhileRunning) => {
+                let finish = if matches!(gray_fault, GrayFault::PartialWhileRunning) {
+                    "exec sleep 3"
+                } else {
+                    "exit 1"
+                };
+                // Close grayscale before publishing the diagnostic. A second
+                // stderr write can supersede the earlier decode rejection.
+                format!(
+                    "printf '%s\\n' '[showinfo@gray @ 0x1234] n: 0 pts: 18000' >&2\n\
+                     printf x >&{gray_fd}\nexec {gray_fd}>&-\nsleep 0.05\n\
+                     printf '%s\\n' \"$1\" >&2\nsleep 0.05\nprintf '%s' \"$2\" >&2\n{finish}"
+                )
+            }
+            _ => "exit 1".to_owned(),
+        };
+        command.args(["-c", &script, "decode-fixture", DECODE_REJECTION, tail]);
     }
 
     const FIRST_VIDEO_PTS: [i64; 2] = [10_170, 153_270];
@@ -2531,7 +2793,7 @@ mod tests {
             command,
             config,
             gray_fd,
-            VideoEncoder::Software,
+            VideoPath::Software,
             false,
             &timing,
         );
@@ -2834,6 +3096,7 @@ mod tests {
             encoder: VideoEncoder::Software,
             render_device: None,
             fallback: false,
+            cpu_decode_only: false,
             gop: 15,
             bitrate: 300,
         };
@@ -2854,6 +3117,341 @@ mod tests {
             segment_limit: 1024 * 1024,
             timing_fixture: Some(TimingFixture::Video),
         }
+    }
+
+    #[test]
+    fn vaapi_decode_selection_follows_input_and_encoder() {
+        let mut worker = fixture_worker();
+        let TrackConfig::Video(config) = &mut worker.config else {
+            unreachable!();
+        };
+        for (requested, render, input, synthetic, expected) in [
+            (
+                Encoder::Auto,
+                true,
+                InputFormat::H264,
+                false,
+                VideoPath::VaapiDecodeEncode,
+            ),
+            (
+                Encoder::Vaapi,
+                true,
+                InputFormat::H264,
+                false,
+                VideoPath::VaapiDecodeEncode,
+            ),
+            (
+                Encoder::Auto,
+                true,
+                InputFormat::Mjpeg,
+                false,
+                VideoPath::VaapiEncode,
+            ),
+            (
+                Encoder::Vaapi,
+                true,
+                InputFormat::Mjpeg,
+                false,
+                VideoPath::VaapiEncode,
+            ),
+            (
+                Encoder::Software,
+                true,
+                InputFormat::H264,
+                false,
+                VideoPath::Software,
+            ),
+            (
+                Encoder::Auto,
+                false,
+                InputFormat::H264,
+                false,
+                VideoPath::Software,
+            ),
+            (
+                Encoder::Auto,
+                true,
+                InputFormat::H264,
+                true,
+                VideoPath::Software,
+            ),
+        ] {
+            config.encoder = selected_encoder(&requested, render);
+            config.render_device = render.then(|| "/unused/render".into());
+            config.camera.input_format = input;
+            assert_eq!(config.path(synthetic), expected);
+        }
+    }
+
+    fn arguments(args: &[OsString]) -> Vec<&str> {
+        args.iter().map(|arg| arg.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn vaapi_decode_arguments_preserve_timing_and_scale_only_samples() {
+        let mut worker = fixture_worker();
+        worker.timing_fixture = None;
+        let TrackConfig::Video(config) = &mut worker.config else {
+            unreachable!();
+        };
+        config.encoder = VideoEncoder::Vaapi;
+        config.render_device = Some("/unused/render".into());
+        let TrackConfig::Video(config) = &worker.config else {
+            unreachable!();
+        };
+        let mut attempt = Attempt::new(&worker, 1, 0);
+        let mut command = Command::new("true");
+        assert_eq!(
+            attempt.video_command(&mut command, config, 9),
+            Ok(VideoPath::VaapiDecodeEncode)
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            &args[..args
+                .iter()
+                .position(|&arg| arg == "-filter_complex")
+                .unwrap()],
+            [
+                "-init_hw_device",
+                "vaapi=capture:/unused/render",
+                "-filter_hw_device",
+                "capture",
+                "-hwaccel",
+                "vaapi",
+                "-hwaccel_device",
+                "capture",
+                "-hwaccel_output_format",
+                "vaapi",
+                "-drop_changed",
+                "1",
+                "-probesize",
+                "1048576",
+                "-analyzeduration",
+                "1000000",
+                "-threads",
+                "2",
+                "-f",
+                "v4l2",
+                "-timestamps",
+                "abs",
+                "-input_format",
+                "h264",
+                "-video_size",
+                "160x90",
+                "-framerate",
+                "30",
+                "-i",
+                "/unused",
+            ]
+        );
+        let graph = args
+            .windows(2)
+            .find(|pair| pair[0] == "-filter_complex")
+            .unwrap()[1];
+        let origin = graph
+            .split_once("[anchored]setpts=PTS-")
+            .unwrap()
+            .1
+            .split_once("[accepted]")
+            .unwrap()
+            .0;
+        let expected = format!(
+            "[0:v]settb=1/90000[clock];{}\
+             [accepted]showinfo@ingress=checksum=0,split[encode][sample];\
+             [encode]fps=fps=15:round=up[video];\
+             [sample]select='isnan(prev_selected_pts)+gte(pts-prev_selected_pts,18000)',\
+             scale_vaapi=w=64:h=36:format=nv12,hwdownload,format=nv12,format=gray,showinfo@gray=checksum=0[gray]",
+            v4l2_timing(origin.parse().unwrap(), 30, Duration::from_secs(2))
+        );
+        assert_eq!(graph, expected);
+        for flags in [
+            ["-map", "[video]", "-c:v", "h264_vaapi"].as_slice(),
+            ["-idr_interval", "0", "-async_depth", "1"].as_slice(),
+            ["-aud", "1", "-bf", "0", "-g", "15"].as_slice(),
+            ["-fps_mode", "passthrough"].as_slice(),
+            ["-mpegts_copyts", "1", "-avoid_negative_ts", "disabled"].as_slice(),
+            ["-f", "rawvideo", "pipe:9"].as_slice(),
+        ] {
+            assert!(
+                args.windows(flags.len()).any(|pair| pair == flags),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vaapi_decode_invalid_gray_resolves_terminal_diagnostics_before_reopen() {
+        use GrayFault::{Partial, Unmatched};
+        for (gray_fault, tail, expected, downgraded, auto) in [
+            (Partial, "", SourceFailure::ProcessExit, true, true),
+            (Partial, "", SourceFailure::ProcessExit, true, false),
+            (
+                Partial,
+                SOURCE_FAULT,
+                SourceFailure::Unavailable,
+                false,
+                true,
+            ),
+            (
+                Partial,
+                TIMESTAMP_RESET,
+                SourceFailure::TimestampReset,
+                false,
+                true,
+            ),
+            (Unmatched, "", SourceFailure::ProcessExit, true, true),
+            (
+                Unmatched,
+                SOURCE_FAULT,
+                SourceFailure::Unavailable,
+                false,
+                true,
+            ),
+        ] {
+            let mut worker = fixture_worker();
+            let TrackConfig::Video(config) = &mut worker.config else {
+                unreachable!();
+            };
+            config.encoder = VideoEncoder::Vaapi;
+            config.render_device = Some("/unused/render".into());
+            config.fallback = auto;
+            worker.shared.lock().encoder = config.encoder;
+            let (send, receive) = mpsc::channel();
+            worker.timing_fixture = Some(TimingFixture::Decode {
+                tail,
+                gray_fault,
+                launches: send,
+            });
+            let mut session = CaptureSession {
+                shared: Arc::clone(&worker.shared),
+                workers: Vec::new(),
+                video_publication_wait: Duration::ZERO,
+            };
+            session.spawn(worker).unwrap();
+            let mut events = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while session.status().camera.state != TrackState::Exhausted {
+                while let Some(event) = session.take_event() {
+                    events.push(event);
+                }
+                assert!(Instant::now() < deadline, "{events:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+            while let Some(event) = session.take_event() {
+                events.push(event);
+            }
+            // Repeated ProcessExit is coalesced if the observer misses the
+            // first notification, so its occurrences still count all losses.
+            let losses: u64 = events
+                .iter()
+                .filter_map(|event| {
+                    (event.kind == EventKind::Lost(expected)).then_some(event.occurrences)
+                })
+                .sum();
+            assert_eq!(losses, if downgraded { 4 } else { 1 }, "{events:?}");
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.kind == EventKind::RetryExhausted)
+            );
+            assert_eq!(session.status().camera.generation, 4);
+            assert_eq!(session.status().encoder, VideoEncoder::Vaapi);
+            assert_eq!(session.effective_video_path(), None);
+            session.stop().unwrap();
+            assert_eq!(session.status().scratch_used, 0);
+            let launches: Vec<_> = receive.try_iter().collect();
+            assert_eq!(launches.len(), 4);
+            for (index, launch) in launches.iter().enumerate() {
+                assert_eq!(launch.generation, index as u64 + 1);
+                assert_eq!(usize::from(launch.reopen), index);
+                let args = arguments(&launch.args);
+                assert!(args.windows(2).any(|pair| pair == ["-c:v", "h264_vaapi"]));
+                assert_eq!(args.contains(&"-hwaccel"), index == 0 || !downgraded);
+                let graph = args
+                    .windows(2)
+                    .find(|pair| pair[0] == "-filter_complex")
+                    .unwrap()[1];
+                assert_eq!(graph.contains("hwupload@capture"), index != 0 && downgraded);
+                if index > 0 {
+                    assert!(
+                        launch.at - launches[index - 1].at
+                            >= Duration::from_millis(REOPEN_BACKOFF_MS[index - 1])
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vaapi_decode_partial_gray_expires_while_running_with_open_pipes() {
+        let mut worker = fixture_worker();
+        worker.timeout = Duration::from_millis(300);
+        let TrackConfig::Video(config) = &mut worker.config else {
+            unreachable!();
+        };
+        config.encoder = VideoEncoder::Vaapi;
+        config.render_device = Some("/unused/render".into());
+        let (send, _receive) = mpsc::channel();
+        worker.timing_fixture = Some(TimingFixture::Decode {
+            tail: "",
+            gray_fault: GrayFault::PartialWhileRunning,
+            launches: send,
+        });
+        let mut attempt = Attempt::new(&worker, 1, 0);
+        // Begin at the running state. The live child keeps stdout and stderr
+        // open long past the watchdog after closing a partial grayscale frame.
+        attempt
+            .video_ingress(ticks(attempt.elapsed(), CLOCK), 30)
+            .unwrap();
+        attempt.output = Some(Instant::now());
+        attempt.boundary = attempt.output;
+        attempt.gray = true;
+        attempt.update_ready();
+        assert_eq!(worker.shared.lock().tracks[0].state, TrackState::Running);
+
+        let mut child = None;
+        assert_eq!(
+            attempt.capture(&mut child),
+            Err(AttemptFailure::DecodeRejected)
+        );
+        assert!(child.as_mut().unwrap().0.try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn vaapi_decode_effective_path_requires_ready_current_generation() {
+        let worker = fixture_worker();
+        let session = CaptureSession {
+            shared: Arc::clone(&worker.shared),
+            workers: Vec::new(),
+            video_publication_wait: Duration::ZERO,
+        };
+        for (generation, path) in [
+            (1, VideoPath::VaapiDecodeEncode),
+            (2, VideoPath::VaapiEncode),
+        ] {
+            {
+                let mut state = worker.shared.lock();
+                state.tracks[0].generation = generation;
+                state.tracks[0].state = TrackState::Reopening;
+            }
+            let mut attempt = Attempt::new(&worker, generation, generation as u8 - 1);
+            attempt.video_path = Some(path);
+            attempt
+                .video_ingress(ticks(attempt.elapsed(), CLOCK), 30)
+                .unwrap();
+            attempt.output = Some(Instant::now());
+            attempt.boundary = attempt.output;
+            attempt.update_ready();
+            assert_eq!(session.effective_video_path(), None);
+            attempt.gray = true;
+            attempt.update_ready();
+            assert_eq!(session.effective_video_path(), Some((generation, path)));
+        }
+        worker.shared.cancelled.store(true, Ordering::Release);
+        assert_eq!(session.effective_video_path(), None);
     }
 
     #[test]
@@ -3038,5 +3636,51 @@ mod tests {
         ] {
             assert_eq!(vaapi_failure(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn vaapi_decode_diagnostics_require_specific_h264_setup_rejection() {
+        let path = Some(VideoPath::VaapiDecodeEncode);
+        for line in [
+            DECODE_REJECTION,
+            "No device available for decoder: device type vaapi needed for codec h264.",
+            "[vist#0:0/h264 @ 0x1234] No device available for decoder: device type vaapi needed for codec h264.",
+        ] {
+            assert_eq!(
+                terminal_diagnostic(line, path, None),
+                Some(AttemptFailure::DecodeRejected)
+            );
+            assert_eq!(
+                terminal_diagnostic(line, Some(VideoPath::VaapiEncode), None),
+                None
+            );
+            assert_eq!(
+                terminal_diagnostic(line, Some(VideoPath::Software), None),
+                None
+            );
+        }
+        for line in [
+            "[h264 @ 0x1234] hardware accelerator failed to decode picture",
+            "[h264 @ 0x1234] error while decoding MB 42 21, bytestream -5",
+            "[mjpeg @ 0x1234] Failed setup for format vaapi: hwaccel initialisation returned error.",
+            "[h264 @ 0x1234] Failed setup for format cuda: hwaccel initialisation returned error.",
+            "Error while decoding stream #0:0: Invalid data found when processing input",
+            "No device available for decoder: device type vaapi needed for codec mjpeg.",
+            "Error reinitializing filters!",
+        ] {
+            assert_eq!(terminal_diagnostic(line, path, None), None, "{line}");
+        }
+        assert_eq!(
+            terminal_diagnostic("Unknown encoder 'h264_vaapi'", path, None),
+            Some(SourceFailure::EncoderUnavailable.into())
+        );
+        assert_eq!(
+            terminal_diagnostic(
+                DECODE_REJECTION,
+                path,
+                Some(SourceFailure::Unavailable.into())
+            ),
+            Some(SourceFailure::Unavailable.into())
+        );
     }
 }

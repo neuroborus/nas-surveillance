@@ -1041,7 +1041,7 @@ fn audio_dropout_keeps_alignment_and_reports_video_only_intervals() {
             "-i",
             "sine=frequency=210:sample_rate=48000",
             "-af",
-            "aselect=lt(t\\,0.50)+gte(t\\,1.40)",
+            r"atrim=end_sample=79872,asetnsamples=n=1024:p=0,asetpts=PTS+if(gte(N\,24576)\,43008\,0)",
             "-t",
             "2.56",
             "-c:v",
@@ -1052,6 +1052,38 @@ fn audio_dropout_keeps_alignment_and_reports_video_only_intervals() {
             "1000000",
         ])
         .arg(&path));
+    assert_eq!(presented_audio_samples(&path), 122_880);
+    let frames = run(Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_frames",
+            "-show_entries",
+            "frame=best_effort_timestamp,nb_samples",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&path));
+    let frames = std::str::from_utf8(&frames.stdout).unwrap();
+    assert_eq!(frames.lines().count(), 78);
+    let mut end = 0;
+    let mut gaps = Vec::new();
+    for frame in frames.lines() {
+        let (start, samples) = frame.split_once(',').unwrap();
+        let start = start.parse::<usize>().unwrap();
+        let samples = samples.parse::<usize>().unwrap();
+        assert!(start >= end, "overlapping source audio at sample {start}");
+        if start > end {
+            gaps.push(end..start);
+        }
+        end = start + samples;
+    }
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0], 24_576..67_584);
+    assert_eq!(end, 122_880);
+
     let source = File::open(&path).unwrap();
     let config = settings(MIN_CEILING, 30);
     let request = Request::Clip { job: JOB };

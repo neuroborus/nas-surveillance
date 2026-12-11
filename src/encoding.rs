@@ -115,6 +115,17 @@ pub(crate) fn render_device(command: &mut Command, device: &Path) {
         .args(["-filter_hw_device", "capture"]);
 }
 
+pub(crate) fn vaapi_decode(command: &mut Command) {
+    command.args([
+        "-hwaccel",
+        "vaapi",
+        "-hwaccel_device",
+        "capture",
+        "-hwaccel_output_format",
+        "vaapi",
+    ]);
+}
+
 pub(crate) fn transport_output(command: &mut Command) {
     command.args([
         "-streamid",
