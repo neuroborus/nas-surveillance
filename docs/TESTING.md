@@ -514,8 +514,9 @@ and verifies that the probe cannot extend the overall job deadline.
 
 ### Telegram polling
 
-The focused development run `CARGO_NET_OFFLINE=true cargo test --locked --lib telegram::`
-passed all 23 Telegram tests on Rust 1.100.1.
+At the polling import, the focused development run
+`CARGO_NET_OFFLINE=true cargo test --locked --lib telegram::` passed all 23
+Telegram transport and polling tests on Rust 1.100.1.
 
 The hosted transport fixtures use synthetic requests and an in-process fake
 HTTP client. They cover polling offsets and response bounds, update context,
@@ -531,6 +532,26 @@ acknowledgement queue saturation and shutdown. Two cases run the session
 through fake HTTP and verify whole-batch rejection for a malformed wire update
 and the full rate-limit delay from poll return.
 [Control input contract](ARCHITECTURE.md#telegram-control-input)
+
+### Telegram service binding
+
+The focused development run `CARGO_NET_OFFLINE=true cargo test --locked --lib telegram`
+passed all 30 tests on Rust 1.100.1, including seven service-backed cases.
+Those cases use synthetic Bot API updates, fake ports and a fake manual media
+builder. They exercise all eight actions through the typed service boundary,
+exact-pair authorization, revocation before execution and during an authorized
+intent write, and suppression of replies and acknowledgements at handoff.
+
+The fixtures check Busy retry at the same offset, refusal after service
+ingress stops, requester and acknowledgement limits, and cursor advancement
+after acknowledgement overflow. They verify status replies while a clip build
+is stalled, 100-row pagination, notice eligibility for currently verified
+delivery-only routes, forged selectors and requester-bound media delivery.
+The notice fixture checks that startup and health notices stay queued and
+become available when a configured route is verified.
+The media cases check expiry at delivery start and retry of the same captured
+payload.
+[Adapter contract](ARCHITECTURE.md#telegram-control-input)
 
 ## Hosted video preparation
 
@@ -595,7 +616,7 @@ operator verified `BotClient::send_video`. Hosted Telegram accepted a
 The probe established standalone outbound transport acceptance.
 
 The production entry point, recorder and archive worker composition,
-Telegram command and reply bridge, polling startup and live storage and
+polling startup, hosted reply and media delivery, and live storage and
 delivery adapter wiring remain pending. Full-service acceptance still includes
 target calibration, capture and A/V behavior, playable recording and delivery,
 deployment, and resource use. The supervising operator owns target validation

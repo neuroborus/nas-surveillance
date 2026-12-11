@@ -6,12 +6,12 @@ The Rust library coordinates typed control, SQLite intent, supervised capture
 and grayscale detection. It provides authorized event lookup and media
 handoff, manual photos and clips, bounded A/V history, incident staging,
 recoverable MP4 publication, the hosted Telegram transport, private command
-and callback polling, and video preparation. One SQLite store coordinates
-archive retention and durable automatic delivery through a transport-neutral
-scheduler. Offline service and storage tests use real SQLite with fake sources
-and adapters. The production entry point, recorder and archive worker
-composition, Telegram command and reply bridge, polling startup, live delivery
-wiring, deployment and target acceptance remain pending.
+and callback polling with a typed service adapter, and video preparation.
+One SQLite store coordinates archive retention and durable automatic delivery
+through a transport-neutral scheduler. Offline service and storage tests use
+real SQLite with fake sources and adapters. The production entry point,
+recorder and archive worker composition, polling startup, hosted reply and
+media delivery wiring, deployment and target acceptance remain pending.
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries
@@ -811,9 +811,9 @@ hosted limit. Outbound calls use `delivery.attempt_timeout_seconds`.
 
 A confirmed send returns the chat ID and a positive message ID. A zero
 message ID or a lost or unusable send response is ambiguous. A valid 429
-response provides a typed retry delay. The runtime still needs command
-handling and live destination verification and must connect the transport
-to the durable scheduler. Exactly-once Telegram delivery cannot be guaranteed.
+response provides a typed retry delay. The runtime still needs live
+destination verification and must connect the transport to the durable
+scheduler. Exactly-once Telegram delivery cannot be guaranteed.
 [Bot API response parameters](https://core.telegram.org/bots/api#responseparameters)
 
 ### Telegram control input
@@ -822,9 +822,12 @@ to the durable scheduler. Exactly-once Telegram delivery cannot be guaranteed.
 eight typed actions. Slash commands require a full leading command entity
 and any bot username suffix must match the configured trusted username.
 The decoder uses the sender and actual private chat as the core actor and
-route, taking callback chat context from the accessible message. The caller
-supplies nonblocking ingress. Binding that ingress to the service's exact-pair
-policy and starting live polling remain pending.
+route, taking callback chat context from the accessible message.
+`telegram::service::Adapter` binds all eight actions to the coordinator's
+exact-pair policy and revocation state. Arm, disarm and status use typed
+control tickets. `/events` requests recent history. Snapshot and clip request
+manual capture. `/start` builds the control keyboard and `/help` lists the
+available commands.
 
 The caller schedules `PollSession`, which processes at most one batch per
 step. Each hosted poll waits up to five seconds with a ten-second HTTP
@@ -837,13 +840,38 @@ offset. An oversized response at limit one, an invalid response or a terminal
 error stops the session with a typed fault. Shutdown stops further polls and
 dispatches once observed.
 
-Accepted callback IDs go to a bounded downstream queue. A full or disconnected
-queue drops the acknowledgement and increments the session's drop counter.
+The adapter reserves one of 32 requester slots before dispatch. Busy ingress
+retains the current offset and leaves the slot free. Stopped service ingress
+consumes the update as a refusal. Outbound handoff scans ready tickets
+independently of polling, so a pending clip does not delay a ready status
+reply. Recent history holds its slot through the last page. Pages carry up to
+100 rows in total and split on row boundaries within the 4,096-character text
+limit.
+
+The coordinator checks authorization before executing queued commands. An
+authorized intent write already underway settles normally and a successful
+commit dispatches its lifecycle effect. The adapter verifies the routed
+result and rechecks the requester at each reply, page and media handoff.
+Accepted callbacks use a separate 32-entry acknowledgement queue with the
+callback ID and requester pair. A full or disconnected queue drops the
+acknowledgement and increments the session's drop counter. Handoff discards
+acknowledgements for revoked requesters.
+
+Health and event notices use spare outbound capacity and require a configured
+delivery route with current private-chat verification supplied by the
+trusted caller. Health notices for routes awaiting verification stay queued
+and continue to coalesce. Handoff rotates among verified destinations with
+pending health notices. Successful manual capture hands off the requester
+and a typed media descriptor. The consumer uses that pair and opaque handle
+with `BeginDelivery`, reads through the revocable reader and reports the
+attempt through `Report`. The service retains expiry and confirmed-retry rules.
+
 The downstream consumer owns outbound calls. Telegram confirms earlier IDs
 when it receives a higher polling offset. The in-memory cursor suppresses
 older IDs during the session. A restarted session may see unconfirmed updates
 again.
-[Offline coverage](TESTING.md#telegram-polling)
+[Polling fixtures](TESTING.md#telegram-polling) ·
+[Service binding fixtures](TESTING.md#telegram-service-binding)
 
 ## Hosted video preparation
 

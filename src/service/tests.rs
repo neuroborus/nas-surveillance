@@ -1317,14 +1317,15 @@ fn coalesced_health_notices_follow_latest_transition_order() {
     signals.notify(recovery, 1);
     let latest = Notice::TrackFailed(Source::Camera, SourceFailure::ProcessExit);
     signals.notify(latest, 1);
+    let verified = [RouteId(1), RouteId(2)];
     for expected in [(recovery, 1), (latest, 2)] {
-        for destination in [RouteId(1), RouteId(2)] {
-            let notification = signals.take_notification().unwrap();
+        for destination in verified {
+            let notification = signals.take_notification(Some(&verified)).unwrap();
             assert_eq!(notification.destination, destination);
             assert_eq!((notification.notice, notification.occurrences), expected);
         }
     }
-    assert!(signals.take_notification().is_none());
+    assert!(signals.take_notification(Some(&verified)).is_none());
 }
 
 #[test]
@@ -2715,4 +2716,643 @@ fn manual_timely_collection_survives_late_coordinator_poll() {
         Ok(ManualReply::Captured(_))
     ));
     service.shutdown().unwrap();
+}
+
+mod telegram {
+    use serde_json::json;
+
+    use super::*;
+    use crate::telegram::{
+        Error, Update,
+        control::{PollSource, Step},
+        service::{ACKNOWLEDGEMENT_CAPACITY, Adapter, Outbound, REQUESTER_CAPACITY, Text},
+    };
+
+    #[derive(Default)]
+    struct Poller {
+        updates: Vec<Update>,
+        offsets: Vec<i64>,
+    }
+
+    impl Poller {
+        fn batch(updates: impl IntoIterator<Item = Update>) -> Self {
+            Self {
+                updates: updates.into_iter().collect(),
+                ..Self::default()
+            }
+        }
+
+        fn step(&mut self, adapter: &mut Adapter) -> Step {
+            adapter.step(self, Instant::now, || false)
+        }
+    }
+
+    impl PollSource for Poller {
+        fn poll(&mut self, offset: i64, _: u32, limit: usize) -> Result<Vec<Update>, Error> {
+            self.offsets.push(offset);
+            assert!(self.updates.len() <= limit);
+            Ok(std::mem::take(&mut self.updates))
+        }
+    }
+
+    fn update(id: i64, origin: ControlOrigin, action: &str, callback: bool) -> Update {
+        let chat = json!({"id": origin.route.unwrap().0, "type": "private"});
+        let sender = origin.actor.map(|actor| json!({"id": actor.0}));
+        let body = if callback {
+            json!({
+                "update_id": id,
+                "callback_query": {
+                    "id": format!("query-{id}"), "from": sender, "data": action,
+                    "message": {"message_id": 41, "date": 100, "chat": chat, "from": {"id": 99}}
+                }
+            })
+        } else {
+            json!({
+                "update_id": id,
+                "message": {
+                    "message_id": 41, "date": 100, "chat": chat, "from": sender,
+                    "text": format!("/{action}"),
+                    "entities": [{"type": "bot_command", "offset": 0, "length": action.len() + 1}]
+                }
+            })
+        };
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn text(outbound: Outbound) -> Text {
+        let Outbound::Text(text) = outbound else {
+            panic!("expected a text intent");
+        };
+        text
+    }
+
+    fn next_text(adapter: &mut Adapter) -> Text {
+        text(eventually(|| adapter.take_outbound(&[])))
+    }
+
+    #[test]
+    fn private_actions_use_exact_pairs_and_revalidate_local_replies() {
+        let fixture = Fixture::new();
+        let recorder = TestRecorder::default();
+        let effects = recorder.effects.clone();
+        let (service, transport, _) = launch(&fixture, recorder, TestPublication::default(), None);
+        let mut adapter = Adapter::new(service.control(), 1, None).unwrap();
+        let crossed = ControlOrigin {
+            actor: ALICE.actor,
+            route: BOB.route,
+        };
+        let unknown = ControlOrigin {
+            actor: None,
+            route: ALICE.route,
+        };
+        let mut source = Poller::batch([
+            update(1, crossed, "arm", true),
+            update(2, unknown, "snapshot", false),
+            update(3, ALICE, "events:41", true),
+            update(4, ALICE, "start", true),
+            update(5, BOB, "help", false),
+        ]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert_eq!(adapter.offset(), 6);
+        let start = next_text(&mut adapter);
+        assert_eq!(start.destination, ALICE.route.unwrap());
+        assert_eq!(
+            start.keyboard().unwrap().map(|button| button.callback_data),
+            [
+                "start", "arm", "disarm", "status", "snapshot", "clip", "events", "help"
+            ]
+        );
+        let help = next_text(&mut adapter);
+        assert_eq!(help.destination, BOB.route.unwrap());
+        assert!(help.keyboard().is_none());
+        for command in [
+            "start", "arm", "disarm", "status", "snapshot", "clip", "events", "help",
+        ] {
+            assert!(help.text.contains(&format!("/{command}")));
+        }
+        let ack = adapter.take_acknowledgement().unwrap();
+        assert_eq!(ack.id, "query-4");
+        assert_eq!(ack.requester, ALICE);
+        assert!(adapter.take_acknowledgement().is_none());
+        assert!(adapter.take_outbound(&[]).is_none());
+        assert_eq!(transport.state().lifecycle.desired, DesiredState::Disarmed);
+        assert_eq!(effects.count("open"), 0);
+
+        let mut source = Poller::batch([
+            update(6, ALICE, "start", true),
+            update(7, BOB, "help", true),
+        ]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert!(transport.0.revoke_requester(ALICE));
+        assert!(transport.0.revoke_requester(BOB));
+        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_acknowledgement().is_none());
+        let mut source = Poller::batch([update(8, ALICE, "arm", true)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert_eq!(adapter.offset(), 9);
+        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_acknowledgement().is_none());
+        service.shutdown().unwrap();
+        assert_eq!(effects.count("open"), 0);
+    }
+
+    #[test]
+    fn revocation_before_coordinator_execution_prevents_effects_and_busy_retries_same_offset() {
+        let fixture = Fixture::new();
+        Storage::open(&fixture.settings())
+            .unwrap()
+            .commit_intent(DesiredState::Armed)
+            .unwrap();
+        let (service, transport, sessions) = launch(
+            &fixture,
+            TestRecorder::default(),
+            TestPublication::default(),
+            None,
+        );
+        let camera = sessions.recv_timeout(WAIT).unwrap();
+        camera.gray(100, 1, 0, true);
+        transport.actual(ActualState::Armed);
+        let (release, gate) = mpsc::channel();
+        camera.state.lock().unwrap().empty_unit_gate = Some(gate);
+        eventually(|| {
+            camera
+                .state
+                .lock()
+                .unwrap()
+                .empty_unit_gate
+                .is_none()
+                .then_some(())
+        });
+
+        let held: Vec<_> = (0..INGRESS)
+            .map(|_| transport.ticket(BOB, Command::Status))
+            .collect();
+        let mut adapter = Adapter::new(service.control(), 1, None).unwrap();
+        let mut source = Poller::batch([update(1, ALICE, "disarm", true)]);
+        for _ in 0..REQUESTER_CAPACITY + 1 {
+            assert_eq!(source.step(&mut adapter), Step::Backpressure);
+            assert_eq!(adapter.offset(), 1);
+        }
+        assert!(adapter.take_acknowledgement().is_none());
+        release.send(()).unwrap();
+        for ticket in held {
+            ticket.wait(WAIT).unwrap();
+        }
+
+        // Hold the coordinator again with a vacant ingress so it accepts the
+        // request into the mailbox before the exact pair is revoked.
+        let (release, gate) = mpsc::channel();
+        camera.state.lock().unwrap().empty_unit_gate = Some(gate);
+        eventually(|| {
+            camera
+                .state
+                .lock()
+                .unwrap()
+                .empty_unit_gate
+                .is_none()
+                .then_some(())
+        });
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert_eq!(source.offsets, [1]);
+        assert_eq!(adapter.offset(), 2);
+        assert!(transport.0.revoke_requester(ALICE));
+        release.send(()).unwrap();
+        assert_eq!(transport.state().lifecycle.desired, DesiredState::Armed);
+        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_acknowledgement().is_none());
+        assert_eq!(camera.effects.count("stop"), 0);
+        service.shutdown().unwrap();
+
+        // A disconnected ingress permanently refuses these updates without
+        // exhausting requester space or producing acknowledgements.
+        let mut source = Poller::batch((2..=40).map(|id| update(id, BOB, "status", true)));
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert_eq!(adapter.offset(), 41);
+        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_acknowledgement().is_none());
+    }
+
+    #[test]
+    fn revocation_during_authorized_write_suppresses_handoff_but_settles_intent() {
+        let fixture = Fixture::new();
+        let (entered, writing) = mpsc::channel();
+        let (allow, gate) = mpsc::channel();
+        let (opened, sessions) = mpsc::channel();
+        let service = Service::start_with(
+            fixture.settings(),
+            TestRecorder::default(),
+            TestPublication::default(),
+            move |_, _, _| {
+                let source = TestSource::new(Effects::default(), None);
+                opened.send(source.clone()).unwrap();
+                Ok(Box::new(source))
+            },
+            move |storage, write| {
+                entered.send(write.desired()).unwrap();
+                gate.recv_timeout(WAIT).unwrap();
+                storage.commit_intent(write.desired())
+            },
+        )
+        .unwrap();
+        let transport = Transport(service.control());
+        let mut adapter = Adapter::new(service.control(), 1, None).unwrap();
+        let mut source = Poller::batch([update(1, ALICE, "arm", true)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert_eq!(writing.recv_timeout(WAIT).unwrap(), DesiredState::Armed);
+        assert_eq!(transport.state().lifecycle.desired, DesiredState::Disarmed);
+        assert!(transport.0.revoke_requester(ALICE));
+        allow.send(()).unwrap();
+        let camera = sessions.recv_timeout(WAIT).unwrap();
+        camera.gray(100, 1, 0, true);
+        assert_eq!(
+            transport.actual(ActualState::Armed).lifecycle.desired,
+            DesiredState::Armed
+        );
+        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_acknowledgement().is_none());
+        assert!(writing.try_recv().is_err());
+        assert!(sessions.try_recv().is_err());
+        service.shutdown().unwrap();
+        assert_eq!(
+            Storage::open(&fixture.settings())
+                .unwrap()
+                .restore_intent()
+                .unwrap(),
+            DesiredState::Armed
+        );
+    }
+
+    #[test]
+    fn requester_and_acknowledgement_limits_preserve_offsets_and_prioritize_replies() {
+        let fixture = Fixture::new();
+        let (service, _, _) = launch(
+            &fixture,
+            TestRecorder::default(),
+            TestPublication::default(),
+            None,
+        );
+        let mut adapter = Adapter::new(service.control(), 0, None).unwrap();
+        let full = i64::try_from(REQUESTER_CAPACITY).unwrap();
+        let mut source = Poller::batch((0..=full).map(|id| update(id, ALICE, "start", true)));
+        assert_eq!(source.step(&mut adapter), Step::Backpressure);
+        assert_eq!(adapter.offset(), full);
+        assert_eq!(adapter.dropped_acknowledgements(), 0);
+        assert!(
+            text(adapter.take_outbound(&[ALICE.route.unwrap()]).unwrap())
+                .keyboard()
+                .is_some()
+        );
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert_eq!(adapter.offset(), full + 1);
+        assert_eq!(source.offsets, [0]);
+        assert_eq!(adapter.dropped_acknowledgements(), 1);
+        for id in 0..ACKNOWLEDGEMENT_CAPACITY {
+            assert_eq!(
+                adapter.take_acknowledgement().unwrap().id,
+                format!("query-{id}")
+            );
+        }
+        assert!(adapter.take_acknowledgement().is_none());
+        source.updates = vec![update(full, ALICE, "start", true)];
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert_eq!(source.offsets, [0, full + 1]);
+        for _ in 0..REQUESTER_CAPACITY {
+            assert!(
+                text(adapter.take_outbound(&[ALICE.route.unwrap()]).unwrap())
+                    .keyboard()
+                    .is_some()
+            );
+        }
+        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_acknowledgement().is_none());
+        service.shutdown().unwrap();
+    }
+    #[test]
+    fn status_events_and_notices_use_typed_fields_and_private_delivery_routes() {
+        let fixture = Fixture::new();
+        let delivery_only = RouteId(2003);
+        let unverified = RouteId(2004);
+        let verified_unconfigured = RouteId(2005);
+        let settings = fixture.settings_with_routes("2003, 2004");
+        let mut storage = Storage::open(&settings).unwrap();
+        let events: Vec<_> = (0..105)
+            .map(|index| seed_incident(&mut storage, 1_700_000_000_000 + index))
+            .collect();
+        let latest = *events.last().unwrap();
+        let publication = EventPublication::new(&fixture);
+        let effects = publication.effects.clone();
+        let published = Arc::clone(&publication.state);
+        {
+            let mut state = published.lock().unwrap();
+            state.availability.insert(
+                latest.id,
+                EventAvailability {
+                    preview_revision: Some(1),
+                    recording: Some(FinalizedRecording {
+                        total_duration: Duration::from_millis(8_500),
+                        revision: Some(2),
+                    }),
+                },
+            );
+            state.readiness.push_back(ReadyEvent {
+                incident: latest,
+                kind: EventMediaKind::Recording,
+            });
+        }
+        let service = Service::start_with(
+            settings,
+            TestRecorder::default(),
+            publication,
+            |_, _, _| Ok(Box::new(TestSource::new(Effects::default(), None))),
+            |storage, write| storage.commit_intent(write.desired()),
+        )
+        .unwrap();
+        let control = service.control();
+        let mut adapter = Adapter::new(control.clone(), 1, None).unwrap();
+
+        // Wait until the published event has reached both configured queues.
+        eventually(|| {
+            let notices = control.signals.notices.lock().unwrap();
+            notices
+                .iter()
+                .all(|destination| !destination.events.is_empty())
+                .then_some(())
+        });
+        for _ in 0..4 {
+            assert!(adapter.take_outbound(&[verified_unconfigured]).is_none());
+        }
+        control
+            .signals
+            .notify(Notice::Pressure(Pressure::RecorderInput), 2);
+        control.signals.notify(
+            Notice::TrackFailed(Source::Microphone, SourceFailure::ProcessExit),
+            1,
+        );
+        let verified = [delivery_only, verified_unconfigured];
+        let mut found = Vec::new();
+        for _ in 0..8 {
+            if let Some(intent) = adapter.take_outbound(&verified) {
+                let notice = text(intent);
+                assert_eq!(notice.destination, delivery_only);
+                found.push(notice.text);
+            }
+        }
+        assert_eq!(found.len(), 4);
+        assert_eq!(found[0], "Surveillance service started (1 occurrences)");
+        assert!(
+            found
+                .iter()
+                .any(|entry| entry == "Recorder input queue is full (2 occurrences)")
+        );
+        assert!(
+            found
+                .iter()
+                .any(|entry| entry == "Microphone became unavailable (1 occurrences)")
+        );
+        assert!(found.iter().any(|entry| entry.starts_with(
+            "Event recording finalized
+"
+        )
+            && entry.contains("preview available | original available | duration 8.500 s")));
+        let newly_verified = [delivery_only, unverified];
+        for expected in &found {
+            let notice = text(adapter.take_outbound(&newly_verified).unwrap());
+            assert_eq!(notice.destination, unverified);
+            assert_eq!(&notice.text, expected);
+        }
+        assert!(adapter.take_outbound(&newly_verified).is_none());
+        assert_eq!(effects.count("open_event"), 0);
+
+        let delivery_sender = ControlOrigin {
+            actor: ALICE.actor,
+            route: Some(delivery_only),
+        };
+        let mut source = Poller::batch([
+            update(1, delivery_sender, "arm", true),
+            update(2, BOB, "status", false),
+        ]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        let status = next_text(&mut adapter);
+        assert_eq!(status.destination, BOB.route.unwrap());
+        for field in [
+            "Desired state: disarmed",
+            "Actual state: disarmed",
+            "Camera: stopped",
+            "Microphone: stopped",
+            "Recording: idle",
+            "Free space: unknown",
+            "Pending deliveries: unknown",
+            "Last event: Event",
+            "Uptime:",
+        ] {
+            assert!(status.text.contains(field), "{}", status.text);
+        }
+        assert!(status.text.contains(&latest.triggered_at_ms.to_string()));
+        assert!(adapter.take_acknowledgement().is_none());
+
+        let mut source = Poller::batch([update(3, ALICE, "events", true)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        let first = next_text(&mut adapter);
+        let mut pages = vec![first.text];
+        pages.extend(
+            std::iter::from_fn(|| adapter.take_outbound(&[])).map(|intent| text(intent).text),
+        );
+        assert!(pages.len() > 1);
+        let mut rows = Vec::new();
+        for page in &pages {
+            assert!(page.is_ascii() && page.len() <= 4096);
+            let mut lines = page.lines();
+            assert_eq!(lines.next(), Some("Recent events"));
+            rows.extend(lines);
+        }
+        assert_eq!(rows.len(), 100);
+        for (row, event) in rows.iter().zip(events.iter().rev()) {
+            assert!(row.starts_with(&format!(
+                "Event {} at {} ",
+                event.id.get(),
+                event.triggered_at_ms
+            )));
+            assert!(row.contains(if event.id == latest.id {
+                "preview available | original available | duration 8.500 s"
+            } else {
+                "preview unavailable | original unavailable | duration unknown"
+            }));
+        }
+        assert_eq!(adapter.take_acknowledgement().unwrap().requester, ALICE);
+        let mut source = Poller::batch([update(4, ALICE, "events", true)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert!(next_text(&mut adapter).text.starts_with("Recent events"));
+        assert!(control.revoke_requester(ALICE));
+        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_acknowledgement().is_none());
+        assert_eq!(effects.count("open_event"), 0);
+        service.shutdown().unwrap();
+    }
+
+    fn queue_video(source: &TestSource, scratch: &crate::camera::CaptureSession, seconds: u64) {
+        eventually(|| {
+            source
+                .state
+                .lock()
+                .unwrap()
+                .manual_units
+                .is_empty()
+                .then_some(())
+        });
+        source
+            .state
+            .lock()
+            .unwrap()
+            .manual_units
+            .push_back(manual_video(scratch, 1, seconds));
+    }
+
+    #[test]
+    fn stalled_clip_keeps_status_responsive_and_media_survives_saturation_and_retry() {
+        let fixture = Fixture::new();
+        let scratch = manual_scratch(&fixture);
+        let (unblock, gate) = mpsc::channel();
+        let (service, transport, sessions, windows) =
+            launch_manual(fixture.settings(), None, Some(gate));
+        let mut adapter = Adapter::new(service.control(), 1, None).unwrap();
+        let mut source = Poller::batch([update(1, ALICE, "clip", true)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        let camera = sessions.recv_timeout(WAIT).unwrap();
+        for second in 0..5 {
+            queue_video(&camera, &scratch, second);
+        }
+        assert_eq!(windows.recv_timeout(WAIT).unwrap(), (0, 75));
+
+        transport.wait_state(|status| {
+            status.publication
+                == PublicationStatus {
+                    archive_free_bytes: Some(5_000_000_000),
+                    pending_deliveries: Some(4),
+                }
+        });
+        let mut source = Poller::batch([update(2, BOB, "status", false)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        let status = next_text(&mut adapter);
+        assert_eq!(status.destination, BOB.route.unwrap());
+        assert!(status.text.contains("Desired state: disarmed"));
+        assert!(
+            status.text.contains("Free space: 5000000000 bytes"),
+            "{}",
+            status.text
+        );
+        assert!(status.text.contains("Pending deliveries: 4"));
+        assert!(adapter.take_outbound(&[]).is_none());
+
+        let end = 2 + i64::try_from(REQUESTER_CAPACITY).unwrap();
+        let mut source = Poller::batch((3..=end).map(|id| update(id, BOB, "help", false)));
+        assert_eq!(source.step(&mut adapter), Step::Backpressure);
+        assert_eq!(adapter.offset(), end);
+        unblock.send(()).unwrap();
+        let mut helps = 0;
+        let (requester, media) = loop {
+            match eventually(|| adapter.take_outbound(&[])) {
+                Outbound::Manual { requester, media } => break (requester, media),
+                Outbound::Text(reply) => {
+                    assert_eq!(reply.destination, BOB.route.unwrap());
+                    assert!(reply.text.starts_with("Available commands"));
+                    helps += 1;
+                }
+            }
+        };
+        assert_eq!(requester, ALICE);
+        assert_eq!(media.kind, ManualKind::Clip);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert_eq!(source.offsets, [3]);
+        assert_eq!(adapter.offset(), end + 1);
+        helps += std::iter::from_fn(|| adapter.take_outbound(&[])).count();
+        assert_eq!(helps, REQUESTER_CAPACITY);
+        assert_eq!(adapter.take_acknowledgement().unwrap().requester, ALICE);
+        assert!(adapter.take_acknowledgement().is_none());
+
+        let begin = ManualCommand::BeginDelivery(media.handle);
+        assert!(matches!(
+            manual_call(&transport, BOB, begin),
+            Err(ManualError::StaleHandle)
+        ));
+        let mut previous = None;
+        for outcome in [
+            DeliveryOutcome::RetryableFailure,
+            DeliveryOutcome::Delivered,
+        ] {
+            let ManualReply::Delivery {
+                attempt,
+                reader,
+                media: payload,
+            } = manual_call(&transport, requester, begin).unwrap()
+            else {
+                panic!("expected requester-bound delivery");
+            };
+            assert_eq!(payload, media);
+            assert_ne!(previous, Some(attempt));
+            previous = Some(attempt);
+            let mut bytes = [0; 14];
+            assert_eq!(reader.read_at(0, &mut bytes).unwrap(), bytes.len());
+            assert_eq!(&bytes, b"manual fixture");
+            assert!(matches!(
+                manual_call(&transport, requester, ManualCommand::Report(attempt, outcome)),
+                Ok(ManualReply::DeliveryReported(result)) if result == outcome
+            ));
+            assert!(reader.is_cancelled());
+        }
+        assert!(matches!(
+            manual_call(&transport, requester, begin),
+            Err(ManualError::StaleHandle)
+        ));
+
+        let mut source = Poller::batch([update(end + 1, ALICE, "arm", false)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert!(next_text(&mut adapter).text.contains("set to armed"));
+        let _camera = sessions.recv_timeout(WAIT).unwrap();
+        let mut source = Poller::batch([update(end + 2, ALICE, "disarm", false)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert!(next_text(&mut adapter).text.contains("set to disarmed"));
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn snapshot_handoff_obeys_revocation_and_expiry_at_begin_delivery() {
+        let fixture = Fixture::new();
+        let scratch = manual_scratch(&fixture);
+        let (service, transport, sessions, windows) =
+            launch_manual(fixture.settings_with_delivery("2001, 2002", 1), None, None);
+        let mut adapter = Adapter::new(service.control(), 1, None).unwrap();
+        let mut source = Poller::batch([update(1, ALICE, "snapshot", true)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        let camera = sessions.recv_timeout(WAIT).unwrap();
+        queue_video(&camera, &scratch, 0);
+        assert_eq!(windows.recv_timeout(WAIT).unwrap(), (0, 1));
+        let Outbound::Manual { requester, media } = eventually(|| adapter.take_outbound(&[]))
+        else {
+            panic!("expected snapshot");
+        };
+        let begin = ManualCommand::BeginDelivery(media.handle);
+        let Ok(ManualReply::Opened(reader)) =
+            manual_call(&transport, requester, ManualCommand::Open(media.handle))
+        else {
+            panic!("expected snapshot reader");
+        };
+        eventually(|| reader.released().then_some(()));
+        assert!(matches!(
+            manual_call(&transport, requester, begin),
+            Err(ManualError::StaleHandle)
+        ));
+
+        let mut source = Poller::batch([update(2, BOB, "snapshot", true)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        let camera = sessions.recv_timeout(WAIT).unwrap();
+        queue_video(&camera, &scratch, 1);
+        assert_eq!(windows.recv_timeout(WAIT).unwrap(), (0, 1));
+        // Keep the successful capture in its reservation until revocation.
+        eventually(|| adapter.has_ready_capture(BOB).then_some(()));
+        assert!(transport.0.revoke_requester(BOB));
+        assert!(adapter.take_outbound(&[]).is_none());
+        assert_eq!(adapter.take_acknowledgement().unwrap().requester, ALICE);
+        assert!(adapter.take_acknowledgement().is_none());
+        service.shutdown().unwrap();
+    }
 }

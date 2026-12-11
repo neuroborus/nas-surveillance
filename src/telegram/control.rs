@@ -180,6 +180,12 @@ pub enum Step {
     Fault(Error),
 }
 
+/// A callback acknowledgement bound to the exact origin of its accepted action.
+pub struct Acknowledgement {
+    pub requester: ControlOrigin,
+    pub id: String,
+}
+
 /// Owns one batch and an in-memory cursor. The next poll confirms earlier IDs
 /// with Telegram. Interruptions can replay actions whose offsets were unconfirmed.
 pub struct PollSession {
@@ -230,7 +236,7 @@ impl PollSession {
         now: impl Fn() -> Instant,
         stopping: impl Fn() -> bool,
         mut dispatch: impl FnMut(ControlOrigin, Action) -> Dispatch,
-        acknowledgements: &SyncSender<String>,
+        acknowledgements: &SyncSender<Acknowledgement>,
     ) -> Step {
         if let Some(result) = self.finished {
             return result;
@@ -283,7 +289,12 @@ impl PollSession {
                     return self.finish(Step::Stopped);
                 }
                 match dispatch(control.origin, control.action) {
-                    Dispatch::Accepted => acknowledgement = control.callback_id.map(str::to_owned),
+                    Dispatch::Accepted => {
+                        acknowledgement = control.callback_id.map(|id| Acknowledgement {
+                            requester: control.origin,
+                            id: id.to_owned(),
+                        });
+                    }
                     Dispatch::Refused => {}
                     Dispatch::Backpressure => return Step::Backpressure,
                 }
@@ -588,7 +599,9 @@ mod tests {
         );
         assert_eq!(session.offset(), 17);
         assert_eq!(source.calls, [(10, POLL_WAIT_SECONDS, MAX_UPDATES)]);
-        assert_eq!(rx.try_recv().unwrap(), "query-15");
+        let acknowledgement = rx.try_recv().unwrap();
+        assert_eq!(acknowledgement.id, "query-15");
+        assert_eq!(acknowledgement.requester, origin(11, 22));
 
         assert_eq!(
             session.step(
@@ -680,7 +693,9 @@ mod tests {
             ),
             Step::Ready
         );
-        assert_eq!(rx.try_recv().unwrap(), "query-1");
+        let acknowledgement = rx.try_recv().unwrap();
+        assert_eq!(acknowledgement.id, "query-1");
+        assert_eq!(acknowledgement.requester, origin(11, 22));
         assert!(rx.try_recv().is_err());
         assert_eq!(session.dropped_acknowledgements(), 1);
         assert_eq!(session.offset(), 3);

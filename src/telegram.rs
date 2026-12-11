@@ -3,6 +3,7 @@
 //! Core policy owns authorization, delivery policy, and receipt reconciliation.
 
 pub mod control;
+pub mod service;
 
 use std::{
     fmt,

@@ -134,7 +134,10 @@ impl MediaStorage {
         origin: ControlOrigin,
         after: Option<MediaJobId>,
     ) -> Result<Vec<(MediaJobId, RouteId, DeliveryStatus)>, MediaError> {
-        authorize_origin(&self.control_origins, origin).map_err(|_| MediaError::Unavailable)?;
+        authorize_origin(origin, |actor, route| {
+            self.control_origins.contains(&(actor, route))
+        })
+        .map_err(|_| MediaError::Unavailable)?;
         let mut query = self.storage.db.prepare(
             "SELECT id, route FROM media_jobs WHERE id > ? AND kind != 'legacy_spool'
              ORDER BY id LIMIT ?",
@@ -161,7 +164,10 @@ impl MediaStorage {
         incident: IncidentId,
         route: RouteId,
     ) -> Result<Option<PreviewFailure>, MediaError> {
-        authorize_origin(&self.control_origins, origin).map_err(|_| MediaError::Unavailable)?;
+        authorize_origin(origin, |actor, route| {
+            self.control_origins.contains(&(actor, route))
+        })
+        .map_err(|_| MediaError::Unavailable)?;
         Ok(self
             .storage
             .db

@@ -42,7 +42,7 @@ use crate::{
         ActualState, AdapterAvailability, Command, ControlOrigin, ControlResult, Denial,
         DesiredState, EffectOutcome, IntentCompletion, IntentWrite, MediaCompletion, MediaEffect,
         MediaFailure, Orchestrator, RecordingId, RecordingWriteError, RetryId, RouteId, SessionId,
-        Status,
+        Status, authorize_origin,
     },
     storage::{Incident, IncidentId, Storage, StorageError},
 };
@@ -259,6 +259,13 @@ struct DestinationNotices {
 }
 
 impl Signals {
+    fn authorize_requester(&self, origin: ControlOrigin) -> Result<(), Denial> {
+        authorize_origin(origin, |_, _| {
+            self.revocation(origin)
+                .is_some_and(|flag| !flag.load(Ordering::Acquire))
+        })
+    }
+
     fn revocation(&self, origin: ControlOrigin) -> Option<&Arc<AtomicBool>> {
         self.requester_revocations
             .iter()
@@ -312,11 +319,12 @@ impl Signals {
         }
     }
 
-    fn take_notification(&self) -> Option<Notification> {
+    fn take_notification(&self, verified_private: Option<&[RouteId]>) -> Option<Notification> {
         let mut notices = self.notices.lock().unwrap();
-        let index = notices
-            .iter()
-            .position(|destination| !destination.pending.is_empty())?;
+        let index = notices.iter().position(|destination| {
+            !destination.pending.is_empty()
+                && verified_private.is_none_or(|routes| routes.contains(&destination.route))
+        })?;
         let mut destination = notices.remove(index)?;
         let result = destination.pending.pop_front();
         notices.push_back(destination);
@@ -428,6 +436,11 @@ impl Control {
         Admission::Busy
     }
 
+    /// Check the exact verified pair against the coordinator's current policy.
+    pub fn authorize_requester(&self, origin: ControlOrigin) -> Result<(), Denial> {
+        self.signals.authorize_requester(origin)
+    }
+
     /// Revoke a configured pair for this service lifetime. A trusted adapter
     /// calls this when its verification is withdrawn. Revocation has no queue.
     pub fn revoke_requester(&self, origin: ControlOrigin) -> bool {
@@ -445,7 +458,13 @@ impl Control {
     }
 
     pub fn take_notification(&self) -> Option<Notification> {
-        self.signals.take_notification()
+        self.signals.take_notification(None)
+    }
+
+    /// Take a health notice for a configured route the caller currently verifies.
+    /// Notices for other routes stay queued.
+    pub fn take_verified_notification(&self, verified_private: &[RouteId]) -> Option<Notification> {
+        self.signals.take_notification(Some(verified_private))
     }
 
     pub fn request_shutdown(&self) {
@@ -810,15 +829,7 @@ impl Coordinator<'_> {
     }
 
     fn authorize_requester(&self, origin: ControlOrigin) -> Result<(), Denial> {
-        self.core.authorize(origin)?;
-        if self
-            .signals
-            .revocation(origin)
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
-            return Err(Denial::Unauthorized);
-        }
-        Ok(())
+        self.signals.authorize_requester(origin)
     }
 
     fn request(&mut self, command: Command, request: ReplyPort<Reply>) {

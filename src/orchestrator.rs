@@ -612,7 +612,9 @@ impl<'a> Orchestrator<'a> {
     }
 
     pub(crate) fn authorize(&self, origin: ControlOrigin) -> Result<(), Denial> {
-        authorize_origin(self.allowed_origins, origin)
+        authorize_origin(origin, |actor, route| {
+            self.allowed_origins.contains(&(actor, route))
+        })
     }
 
     fn next_operation(&mut self) -> u64 {
@@ -732,8 +734,8 @@ impl<'a> Orchestrator<'a> {
 }
 
 pub(crate) fn authorize_origin(
-    allowed_origins: &[(ActorId, RouteId)],
     origin: ControlOrigin,
+    allowed: impl FnOnce(ActorId, RouteId) -> bool,
 ) -> Result<(), Denial> {
     let actor = origin.actor.ok_or(Denial::MissingActor)?;
     if actor.0 == 0 {
@@ -743,7 +745,7 @@ pub(crate) fn authorize_origin(
     if route.0 == 0 {
         return Err(Denial::InvalidRoute);
     }
-    if allowed_origins.contains(&(actor, route)) {
+    if allowed(actor, route) {
         Ok(())
     } else {
         Err(Denial::Unauthorized)
