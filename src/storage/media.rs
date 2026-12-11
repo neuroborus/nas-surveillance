@@ -1,6 +1,6 @@
 //! Owned media reservations, publication, upload leases and retention.
 
-use super::{EventPart, IncidentId, Storage, StorageError};
+use super::{EventPart, IncidentId, Storage, StorageError, database_name};
 use crate::{
     config::Settings,
     delivery::DeliverySignal,
@@ -723,7 +723,7 @@ impl MediaStorage {
         if archive.key == spool.key || [archive.key, spool.key].contains(&state_id) {
             return Err(MediaError::File);
         }
-        let database = state.join("surveillance.db");
+        let database = state.join(database_name());
         let mut store = Self {
             storage,
             archive,

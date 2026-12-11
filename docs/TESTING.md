@@ -188,6 +188,19 @@ Configuration tests cover the example and default-deny actor/route policy,
 malformed and unknown TOML, invalid media and resource bounds, and redacted
 token and secret-file handling. They use synthetic identifiers and tokens.
 
+Storage preflight fixtures exercise shared-volume siblings, missing and
+wrong-type directories, intermediate and final symlinks, and replacement
+between inspection and startup handoff. Synthetic device/inode chains cover
+duplicate role identities and visible bind-mounted ancestor overlap.
+Database fixtures cover absence, a valid regular entry, symlinks, a directory
+and a hard-link alias. Failure cases compare the fixture entries and file
+bytes before and after rejection, including both names of the hard-linked
+database, and detect any new sidecars. The non-root fixtures exercise a
+searchable parent that the worker cannot list, a database the worker can read
+but cannot write, and an access recheck on a reopened directory with the same
+identity.
+[Startup preflight contract](ARCHITECTURE.md#read-only-storage-preflight)
+
 The offline lifecycle tests drive the library through typed commands and fake
 storage and media adapters. They exercise fail-closed authorization, adapter
 availability, restored intent, delayed and failed intent writes, busy and
@@ -614,6 +627,13 @@ In a separate, owner-authorized live probe on 2026-12-11, the supervising
 operator verified `BotClient::send_video`. Hosted Telegram accepted a
 544,839-byte synthetic MP4 with five seconds of H.264 video and mono AAC.
 The probe established standalone outbound transport acceptance.
+
+The supervising operator's wrong-mount and unwritable-mount acceptance
+remains pending until Runner releases the checkout and the assembled entry
+point is available. Verify the actual host bind sources and their
+disjointness, including a descendant mounted directly at a separate role
+path. Verify rejection of unwritable mounts under the non-root deployment
+identity. The container preflight sees only its visible ancestor chains.
 
 The production entry point, recorder and archive worker composition,
 polling startup, hosted reply and media delivery, and live storage and

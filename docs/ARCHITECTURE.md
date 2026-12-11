@@ -50,15 +50,41 @@ and errors. Rotate or replace the credential through the deployment mechanism.
 settings before service composition. Serde and TOML handle typed parsing and
 reject unknown keys. Linux open flags from libc reject final symlinks and
 avoid blocking on pipes if the entry changes during open. The example uses
-the advertised 1080p30 input and 1080p15 output. Device selection, physical
-volume identity and permissions still need checks where I/O is opened. Use
-disjoint application paths for HDD archive, application-volume state/spool
-and tmpfs scratch. The loader checks path structure and configured budget
-relationships. Storage checks media reservations against writable filesystem
-space before issuing or growing grants. Capture enforces the scratch budget
-for leased history, queued units and open media. Spool budgets cover preview
-source fragments and one capped transfer payload per configured archive slot
-plus the preview slot.
+the advertised 1080p30 input and 1080p15 output. Device selection still needs
+checks at acquisition. Use disjoint application paths for HDD archive,
+application-volume state/spool and tmpfs scratch. The loader checks path
+structure and configured budget relationships. Storage checks media
+reservations against writable filesystem space before issuing or growing
+grants. Capture enforces the scratch budget for leased history, queued units
+and open media. Spool budgets cover preview source fragments and one capped
+transfer payload per configured archive slot plus the preview slot.
+
+### Read-only storage preflight
+
+The future entry point will pass settings from `StartupConfig::load` to
+`StoragePreflight::check`. Offline config validation ends there. Normal
+startup runs preflight before opening the service, migrating or recovering
+storage, acquiring devices or contacting external services.
+
+Preflight walks archive, state, spool and scratch from the Linux root with
+descriptor-relative, no-follow directory opens. It requires search access
+on ancestors and read, write and search access on the role directories.
+The kernel and container policy must support descriptor-based `faccessat2`,
+which checks effective credentials, supplementary groups and mount access.
+Roles must have distinct device/inode identities outside one another's
+visible ancestor chains. Distinct siblings can share a volume.
+
+An existing `surveillance.db` in the checked state directory must be a regular,
+single-link file with effective read and write access. Preflight returns
+typed errors with only role and failure information and creates no entries.
+Normal startup will use the checked handles for descriptor-relative storage.
+Before using a reopened descriptor, verify its identity and recheck access
+on that descriptor. A read-only mount can expose the same directory identity.
+
+A descendant bind-mounted at another role path can hide its source ancestry
+from the walk. Once the entry point is assembled, the supervising operator
+will verify disjoint bind sources and mount writability as the deployed
+non-root identity during [host acceptance](TESTING.md#acceptance-evidence).
 
 ## Offline lifecycle
 

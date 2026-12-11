@@ -19,12 +19,15 @@ use crate::{
 };
 
 mod media;
+mod preflight;
 pub(crate) use media::{AdmissionPass, FileCandidate, Maintenance, PendingSource};
 pub use media::{
     ExpiryNotice, MediaError, MediaId, MediaJobId, MediaStorage, MediaWriter, PreviewRecovery,
     RecoveryFailure, RecoveryTransition, UploadLease, WriteGrant,
 };
+pub use preflight::{PreflightError, PreflightFailure, StoragePreflight, StorageRole};
 
+const DATABASE_NAME: &std::ffi::CStr = c"surveillance.db";
 const LOCK_WAIT: Duration = Duration::from_millis(100);
 const PAGE_SIZE: i64 = 100;
 const APPLICATION_ID: i64 = 0x4E41_5356; // NASV
@@ -143,7 +146,7 @@ impl Storage {
             return Err(StorageError::StatePath);
         }
         Ok(Self {
-            db: Self::open_database(&directory.join("surveillance.db"))?,
+            db: Self::open_database(&directory.join(database_name()))?,
             delivery_routes: settings.delivery_routes().to_vec(),
         })
     }
@@ -283,6 +286,11 @@ impl Storage {
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+}
+
+fn database_name() -> &'static std::ffi::OsStr {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(DATABASE_NAME.to_bytes())
 }
 
 fn insert_part(
