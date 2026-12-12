@@ -148,18 +148,19 @@ and verified that both decoded stream tails fit the selected timeline.
 The 13 fps video ends with a 6,924-tick sample, one tick longer than
 FFprobe 6.1.1 reports for that packet.
 Priming and partly playable AAC units were excluded at packet boundaries.
-The writer saturation test pauses the staging writer after its first
-video commit and fills the handoff while capture advances. It checks the
-missing video tail and decodes the committed prefix. It holds the
-publication probe open while capture, retriggering and disarm proceed.
+The saturation test pauses the staging writer after its first video commit and
+fills the handoff as capture advances. It checks the missing video tail and decodes
+the committed prefix. Capture, retriggering and disarm proceed with the probe open.
 
 A subprocess test terminates the real writer during a fragment write and
 terminates the publication worker again during MP4 output. Replay recovers
 the one committed GOP under the same media ID, reports the uncommitted
-interval and unknown end, and decodes 15 frames. The case retries at the
-validated temporary boundary, checks that a mismatched cut prevents a rename,
-and resumes cleanup after staging detachment.
+interval and unknown end, and decodes 15 frames. It retries at the validated
+temporary, rejects a mismatched cut and resumes cleanup after detachment.
 [Original publication](ARCHITECTURE.md#original-publication)
+
+Offline preview range fixtures verify held unnamed journals, checkpoint byte
+bounds, frame-aligned crops and AAC ownership across the committed cut.
 
 The supervisor ran all 11 synthetic recording tests from the reviewed
 publication component `c2e4bae` in the official Ubuntu 26.04 container with

@@ -2885,7 +2885,7 @@ mod tests {
         );
     }
 
-    fn test_directory() -> PathBuf {
+    pub(super) fn test_directory() -> PathBuf {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!(

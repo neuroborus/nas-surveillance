@@ -23,12 +23,21 @@ pub(super) fn reader(file: &File) -> io::Result<File> {
 }
 
 pub(super) fn unnamed(directory: &File) -> io::Result<File> {
+    unnamed_file(directory, libc::O_EXCL)
+}
+
+#[cfg(test)]
+pub(super) fn assembly_file(directory: &File) -> io::Result<File> {
+    unnamed_file(directory, 0)
+}
+
+fn unnamed_file(directory: &File, flags: i32) -> io::Result<File> {
     // SAFETY: the live directory fd and NUL-terminated relative path are borrowed.
     let fd = unsafe {
         libc::openat(
             directory.as_raw_fd(),
             c".".as_ptr(),
-            libc::O_TMPFILE | libc::O_EXCL | libc::O_CLOEXEC | libc::O_RDWR,
+            libc::O_TMPFILE | flags | libc::O_CLOEXEC | libc::O_RDWR,
             0o600 as libc::mode_t,
         )
     };

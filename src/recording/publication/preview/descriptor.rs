@@ -361,6 +361,193 @@ fn read_fragments(
     Ok(prefix.fragments)
 }
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+struct Contribution {
+    source: Range<u64>,
+    journal: Range<u64>,
+    coverage: Range<i64>,
+    records: Vec<u8>,
+}
+
+/// Selects media ranges by parsing the journal of a guarded archive checkpoint.
+#[cfg(test)]
+struct Assembly {
+    units: Vec<(usize, super::super::Fragment, Range<u64>)>,
+    awaiting_handoff: std::collections::HashSet<(bool, u64, i64, i64)>,
+    no_prefix_parts: std::collections::HashSet<usize>,
+}
+
+#[cfg(test)]
+impl Assembly {
+    fn new() -> Self {
+        Self {
+            units: Vec::new(),
+            awaiting_handoff: Default::default(),
+            no_prefix_parts: Default::default(),
+        }
+    }
+
+    fn add(
+        &mut self,
+        part: usize,
+        checkpoint: (&File, (u64, u64)),
+        generation: u64,
+        window: Range<i64>,
+        ownership: (Option<i64>, bool),
+        check: &impl Fn() -> io::Result<()>,
+    ) -> Result<(), PrepareError> {
+        use super::super::{Fragment, read_line};
+        let (mut cut, transferred) = ownership;
+        // A checked no-prefix handoff owned no published units. Prefer the
+        // successor's checked copy, keeping any otherwise recoverable units.
+        if cut == Some(0) {
+            self.no_prefix_parts.insert(part);
+            cut = None;
+        }
+        let (journal, ends) = checkpoint;
+        let reader = File::open(alias(journal))?;
+        let mut reader = BufReader::new(reader.take(ends.1));
+        let mut line = String::new();
+        if !read_line(&mut reader, &mut line)? || !line.starts_with("part 1 ") {
+            return Err(PublicationError::InvalidJournal.into());
+        }
+        let mut offset = 0;
+        let mut position = line.len() as u64;
+        while read_line(&mut reader, &mut line)? {
+            check()?;
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next() != Some("intent") {
+                return Err(PublicationError::InvalidJournal.into());
+            }
+            let fragment = Fragment::intent(&mut fields)?;
+            let record_start = position;
+            position += line.len() as u64;
+            if fragment.offset != offset
+                || !read_line(&mut reader, &mut line)?
+                || line.trim_end() != format!("commit {offset}")
+            {
+                return Err(PublicationError::InvalidJournal.into());
+            }
+            position += line.len() as u64;
+            offset = offset
+                .checked_add(fragment.bytes)
+                .filter(|end| *end <= ends.0)
+                .ok_or(PublicationError::InvalidJournal)?;
+            let owned = cut.is_none_or(|cut| {
+                if let super::super::Format::Video { fps, .. } = fragment.format {
+                    !super::super::mp4::gop_at_or_after(fragment.start, fps, cut)
+                } else {
+                    fragment.end <= cut
+                }
+            });
+            let preroll = if fragment.video() {
+                0
+            } else {
+                // The AAC decoder uses one previous packet at the window edge.
+                2 * crate::encoding::AAC_SAMPLES * SECOND / 16_000
+            };
+            if (!fragment.video() || fragment.generation == generation)
+                && fragment.start < window.end
+                && fragment.end > window.start - preroll
+            {
+                if !owned {
+                    if !transferred
+                        && (fragment.video()
+                            || matches!(
+                                fragment.format,
+                                super::super::Format::Audio {
+                                    priming: 0,
+                                    padding: 0,
+                                    ..
+                                }
+                            ))
+                    {
+                        if self.awaiting_handoff.len() == 2 * FRAGMENTS {
+                            return Err(PrepareError::Failed(PreviewFailure::PreparationLimit));
+                        }
+                        self.awaiting_handoff.insert(fragment.key());
+                    }
+                    continue;
+                }
+                if self.units.len() == 2 * FRAGMENTS {
+                    return Err(PrepareError::Failed(PreviewFailure::PreparationLimit));
+                }
+                self.units.push((part, fragment, record_start..position));
+            }
+        }
+        if (offset, position) != ends {
+            return Err(PublicationError::InvalidJournal.into());
+        }
+        Ok(())
+    }
+
+    fn bounds(&mut self, window: Range<i64>) -> Result<((u64, u64), i64), PrepareError> {
+        use super::super::mp4::PreviewVideo;
+        self.units.sort_by_key(|(part, unit, _)| {
+            (
+                unit.start,
+                self.no_prefix_parts.contains(part),
+                *part,
+                unit.offset,
+            )
+        });
+        let mut seen = std::collections::HashSet::new();
+        self.units.retain(|(_, unit, _)| seen.insert(unit.key()));
+        if !self.awaiting_handoff.is_subset(&seen) {
+            return Err(PrepareError::Failed(PreviewFailure::IncompleteWindow));
+        }
+        let fragments: Vec<_> = self.units.iter().map(|(_, unit, _)| unit.clone()).collect();
+        let coverage = PreviewVideo::select(&fragments, &window)
+            .filter(|video| video.first_ns < video.source.end_ns)
+            .map(|video| video.source.end_ns.min(window.end))
+            .ok_or(PrepareError::Failed(PreviewFailure::NoPlayablePrefix))?;
+        let mut ends = (0, 0);
+        for (_, unit, _) in &self.units {
+            let intent = unit.rebase_intent(ends.0);
+            ends.1 += (intent.len() + format!("commit {}\n", ends.0).len()) as u64;
+            ends.0 += unit.bytes;
+        }
+        Ok((ends, coverage))
+    }
+
+    fn contributions(&self, count: usize) -> Vec<Option<Contribution>> {
+        let mut result: Vec<Option<Contribution>> = (0..count).map(|_| None).collect();
+        for (part, unit, journal) in &self.units {
+            let source = unit.offset..unit.offset + unit.bytes;
+            let coverage = unit.start..unit.end;
+            let contribution = result[*part].get_or_insert_with(|| Contribution {
+                source: source.clone(),
+                journal: journal.clone(),
+                coverage: coverage.clone(),
+                records: Vec::new(),
+            });
+            contribution.source.start = contribution.source.start.min(source.start);
+            contribution.source.end = contribution.source.end.max(source.end);
+            contribution.journal.start = contribution.journal.start.min(journal.start);
+            contribution.journal.end = contribution.journal.end.max(journal.end);
+            contribution.coverage.start = contribution.coverage.start.min(coverage.start);
+            contribution.coverage.end = contribution.coverage.end.max(coverage.end);
+            for bound in [
+                source.start,
+                source.end,
+                journal.start,
+                journal.end,
+                unit.generation,
+            ] {
+                contribution.records.extend_from_slice(&bound.to_le_bytes());
+            }
+            contribution
+                .records
+                .extend_from_slice(&coverage.start.to_le_bytes());
+            contribution
+                .records
+                .extend_from_slice(&coverage.end.to_le_bytes());
+        }
+        result
+    }
+}
+
 /// Verify the selector can cover the submitted window from this journal prefix.
 pub(crate) fn check_coverage(
     request: Request,
@@ -383,4 +570,177 @@ pub(crate) fn check_coverage(
         return Err(PrepareError::Failed(PreviewFailure::IncompleteWindow));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod assembly_tests {
+    use std::io::Write;
+
+    use super::super::{super::tests::test_directory, workspace::assembly_file};
+    use super::*;
+
+    const HEADER: &str = "part 1 fixture\n";
+
+    fn stage(directory: &File, records: &[&str]) -> (File, (u64, u64)) {
+        let file = assembly_file(directory).unwrap();
+        let mut writer = &file;
+        writer.write_all(HEADER.as_bytes()).unwrap();
+        for (offset, record) in records.iter().enumerate() {
+            writeln!(writer, "intent {offset} 1 1 {record}").unwrap();
+            writeln!(writer, "commit {offset}").unwrap();
+        }
+        let ends = (records.len() as u64, file.metadata().unwrap().len());
+        (file, ends)
+    }
+
+    #[test]
+    fn held_checkpoint_bounds_selection_and_aligns_the_crop() {
+        let path = test_directory();
+        let directory = File::open(&path).unwrap();
+        let first = "0 0 2000000000 0 0 h264-idr 160 90 2 4";
+        let next = "2000000000 2000000000 2000000000 0 0 h264-idr 160 90 2 4";
+        let (mut journal, ends) = stage(&directory, &[first, next]);
+        let cursor = journal.stream_position().unwrap();
+        assert_eq!(journal.metadata().unwrap().nlink(), 0);
+        std::fs::remove_dir(path).unwrap();
+        writeln!(journal, "uncommitted suffix").unwrap();
+        let writer_end = journal.stream_position().unwrap();
+        assert_eq!(cursor, ends.1);
+
+        let window = 600_000_000..1_750_000_000;
+        let mut assembly = Assembly::new();
+        assembly
+            .add(
+                0,
+                (&journal, ends),
+                1,
+                window.clone(),
+                (None, false),
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(journal.stream_position().unwrap(), writer_end);
+        let record_bytes = format!("intent 0 1 1 {first}\ncommit 0\n").len() as u64;
+        assert_eq!(
+            assembly.bounds(window.clone()).unwrap(),
+            ((1, record_bytes), window.end)
+        );
+        let claims = assembly.contributions(1);
+        let claim = claims[0].as_ref().unwrap();
+        assert_eq!(claim.source, 0..1);
+        assert_eq!(
+            claim.journal,
+            HEADER.len() as u64..HEADER.len() as u64 + record_bytes
+        );
+        assert_eq!(claim.coverage, 0..2 * SECOND);
+
+        // The next frame is at one second, outside this shorter crop.
+        assert!(matches!(
+            assembly.bounds(window.start..900_000_000),
+            Err(PrepareError::Failed(PreviewFailure::NoPlayablePrefix))
+        ));
+        // Even the out-of-window GOP must fit the declared source extent.
+        assert!(matches!(
+            Assembly::new().add(
+                0,
+                (&journal, (1, ends.1)),
+                1,
+                window.clone(),
+                (None, false),
+                &|| Ok(())
+            ),
+            Err(PrepareError::Retry(PublicationError::InvalidJournal))
+        ));
+
+        let add_with_late_boundary = || {
+            Assembly::new().add(
+                0,
+                (&journal, (ends.0, ends.1 + 1)),
+                1,
+                window.clone(),
+                (None, false),
+                &|| Ok(()),
+            )
+        };
+        // The declared boundary cuts through the suffix.
+        assert!(matches!(
+            add_with_late_boundary(),
+            Err(PrepareError::Retry(PublicationError::InvalidJournal))
+        ));
+        // After truncation, the declared boundary is past EOF.
+        journal.set_len(ends.1).unwrap();
+        assert!(matches!(
+            add_with_late_boundary(),
+            Err(PrepareError::Retry(PublicationError::InvalidJournal))
+        ));
+    }
+
+    #[test]
+    fn committed_cut_assigns_a_straddling_aac_packet_to_the_successor() {
+        let path = test_directory();
+        let directory = File::open(&path).unwrap();
+        let before = "0 0 1000000000 0 0 h264-idr 160 90 1 1";
+        let packet = "980000000 980000000 64000000 0 0 aac-lc 16000 1024 0 0";
+        let after = "1000000000 1000000000 1000000000 0 0 h264-idr 160 90 1 1";
+        let parent = stage(&directory, &[before, packet, after]);
+        let successor = stage(&directory, &[packet, after]);
+        let window = 0..2 * SECOND;
+        let mut assembly = Assembly::new();
+        assembly
+            .add(
+                0,
+                (&parent.0, parent.1),
+                1,
+                window.clone(),
+                (Some(SECOND), false),
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert!(matches!(
+            assembly.bounds(window.clone()),
+            Err(PrepareError::Failed(PreviewFailure::IncompleteWindow))
+        ));
+        assembly
+            .add(
+                1,
+                (&successor.0, successor.1),
+                1,
+                window.clone(),
+                (None, false),
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(assembly.bounds(window).unwrap().1, 2 * SECOND);
+        let claims = assembly.contributions(2);
+        assert_eq!(claims[0].as_ref().unwrap().source, 0..1);
+        assert_eq!(claims[1].as_ref().unwrap().source, 0..2);
+
+        let window = 0..2 * SECOND;
+        let mut recovered = Assembly::new();
+        recovered
+            .add(
+                0,
+                (&parent.0, parent.1),
+                1,
+                window.clone(),
+                (Some(0), true),
+                &|| Ok(()),
+            )
+            .unwrap();
+        recovered
+            .add(
+                1,
+                (&successor.0, successor.1),
+                1,
+                window.clone(),
+                (None, false),
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(recovered.bounds(window).unwrap().1, 2 * SECOND);
+        let claims = recovered.contributions(2);
+        assert_eq!(claims[0].as_ref().unwrap().source, 0..1);
+        assert_eq!(claims[1].as_ref().unwrap().source, 0..2);
+        std::fs::remove_dir(path).unwrap();
+    }
 }
