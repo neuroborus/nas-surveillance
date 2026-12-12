@@ -17,7 +17,7 @@ mod publication;
 pub(crate) use publication::resolve_archive;
 pub use publication::{
     ArchivePublication, ArchivePublicationError, OriginalPublisher, Publication, PublicationError,
-    PublicationLoss, PublicationReport, PublicationTicket, publish_archive,
+    PublicationLoss, PublicationReport, PublicationTicket, preview_engine, publish_archive,
 };
 
 mod staging;

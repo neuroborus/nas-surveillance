@@ -8,7 +8,7 @@ use crate::{
     delivery::{
         DeliveryFailure, DeliveryNotice, DeliverySignal, DeliveryStatus, NoticeKind, PreviewFailure,
     },
-    orchestrator::{ControlOrigin, RouteId, authorize_origin},
+    orchestrator::{ActorId, ControlOrigin, RouteId, authorize_origin},
     storage::IncidentId,
 };
 use rusqlite::OptionalExtension;
@@ -24,7 +24,10 @@ use std::{
             fs::{MetadataExt, OpenOptionsExt},
         },
     },
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -112,19 +115,31 @@ impl MediaStorage {
         &mut self,
         settings: &Settings,
     ) -> Result<(), MediaError> {
-        self.commit_delivery_routes(settings.delivery_routes())?;
-        self.control_origins = settings.control_origins().to_vec();
-        Ok(())
+        self.commit_authorization(settings.delivery_routes(), Some(settings.control_origins()))
     }
 
     pub(super) fn commit_delivery_routes(&mut self, routes: &[RouteId]) -> Result<(), MediaError> {
-        self.save_delivery_routes(routes)?;
+        self.commit_authorization(routes, None)
+    }
+
+    fn commit_authorization(
+        &mut self,
+        routes: &[RouteId],
+        control_origins: Option<&[(ActorId, RouteId)]>,
+    ) -> Result<(), MediaError> {
+        let writer = self.save_delivery_routes(routes)?;
         self.storage.delivery_routes = routes.to_vec();
+        if let Some(origins) = control_origins {
+            self.control_origins = origins.to_vec();
+        }
         self.delivery_jobs = Default::default();
         self.delivery_intent_cursor = (0, i64::MIN);
         self.delivery_expiry = None;
         self.delivery_pass_expiry = None;
         self.live_delivery_policy.publish(routes);
+        if let Some(writer) = writer {
+            writer.store(true, Ordering::Release);
+        }
         if let Some(signal) = self.delivery_signal.upgrade() {
             signal.revoke(&self.storage.delivery_routes);
             signal.wake();
@@ -136,7 +151,10 @@ impl MediaStorage {
         self.live_delivery_policy.clone()
     }
 
-    pub(super) fn save_delivery_routes(&mut self, routes: &[RouteId]) -> Result<(), MediaError> {
+    fn save_delivery_routes(
+        &mut self,
+        routes: &[RouteId],
+    ) -> Result<Option<Arc<AtomicBool>>, MediaError> {
         let allowed = route_list(routes);
         let tx = self.storage.db.transaction()?;
         // IDs are monotonic. Persist the high-water marks before accepting a
@@ -161,7 +179,10 @@ impl MediaStorage {
                 [route.0 as i64],
             )?;
         }
-        Ok(tx.commit()?)
+        // Decide from the new durable routes, but cancel only after commit.
+        let writer = Self::terminal_preview_writer(&tx, self.owned_preview_writer.as_ref(), 0)?;
+        tx.commit()?;
+        Ok(writer)
     }
 
     /// Page through automatic job status from a verified control origin.
@@ -301,7 +322,7 @@ impl MediaStorage {
              SELECT p.id, p.retry_at_ms, p.route,
                     p.id <= ?7 AND p.route IN ({}) AND p.id NOT IN ({}) AND EXISTS (
                         SELECT 1 FROM ready_media_jobs r JOIN media_jobs j USING (id)
-                        WHERE r.id = p.id AND r.closed_ms > ?6 AND j.attempt_count < ?8
+                        WHERE r.id = p.id AND r.media IS NOT ?10 AND coalesce(r.owned_expires_ms > ?9, r.closed_ms > ?6) AND j.attempt_count < ?8
                           AND NOT EXISTS (
                               SELECT 1 FROM delivery_attempts a WHERE a.job = r.id AND a.outcome IS NULL
                           )
@@ -334,6 +355,8 @@ impl MediaStorage {
             self.delivery_age_cutoff(now),
             pass.through_id,
             self.delivery.max_attempts,
+            now,
+            self.settling_owned_preview().map(|id| id.0),
         ))?;
         let mut selected = Vec::new();
         let mut seen = 0;
@@ -382,7 +405,7 @@ impl MediaStorage {
              SELECT p.retry_at_ms, p.route FROM page p
              WHERE EXISTS (
                  SELECT 1 FROM ready_media_jobs r JOIN media_jobs j USING (id)
-                 WHERE r.id = p.id AND r.closed_ms > ?4 AND j.attempt_count < ?5
+                 WHERE r.id = p.id AND coalesce(r.owned_expires_ms > ?2, r.closed_ms > ?4) AND j.attempt_count < ?5
                    AND NOT EXISTS (
                        SELECT 1 FROM delivery_attempts a WHERE a.job = r.id AND a.outcome IS NULL
                    )
@@ -441,7 +464,7 @@ impl MediaStorage {
     ) -> Result<(bool, Vec<FileCandidate>), MediaError> {
         let (more, files) = match category {
             Maintenance::Jobs => (self.reconcile_job_page(now)?, Vec::new()),
-            Maintenance::Intents => (self.reconcile_intent_page()?, Vec::new()),
+            Maintenance::Intents => (self.reconcile_intent_page(now)?, Vec::new()),
             Maintenance::Attempts => (self.replay_attempt_page(now)?, Vec::new()),
             Maintenance::Publications => {
                 let (ids, more) = self.publication_page()?;
@@ -462,6 +485,7 @@ impl MediaStorage {
                 )
             }
             Maintenance::Previews => {
+                self.quiesce_terminal_preview(now)?;
                 let (page, more) = self.preview_page()?;
                 (
                     more,
@@ -501,14 +525,11 @@ impl MediaStorage {
             FileCandidate::Publication(id) => (
                 id,
                 RecoveryTransition::Publication,
-                self.require_idle_writer(id)
-                    .and_then(|()| self.get(id, "publishing"))
-                    .and_then(|media| {
-                        if self.publication_deferred(id, media.automatic_preview, media.handoff) {
-                            return Err(MediaError::Unavailable);
-                        }
-                        Ok(self.select_file_transition(media, RecoveryTransition::Publication))
-                    }),
+                self.select_publication_replay(
+                    id,
+                    super::owned_preview::PreviewClock::new(now),
+                    false,
+                ),
             ),
             FileCandidate::Preview(id, phase) => {
                 let transition = if phase == "ready" {
@@ -527,7 +548,7 @@ impl MediaStorage {
             FileCandidate::Retirement(id, start) => (
                 id,
                 RecoveryTransition::Retirement,
-                self.select_retirement_file(id, now, start),
+                self.select_maintenance_retirement(id, now, start),
             ),
         };
         match selected {
@@ -554,7 +575,7 @@ impl MediaStorage {
         }
     }
 
-    fn reconcile_intent_page(&mut self) -> Result<bool, MediaError> {
+    fn reconcile_intent_page(&mut self, now: i64) -> Result<bool, MediaError> {
         let routes = route_list(&self.storage.delivery_routes);
         let tx = self.storage.db.transaction()?;
         let through = if self.delivery_intent_cursor.0 == 0 {
@@ -569,11 +590,14 @@ impl MediaStorage {
                 "SELECT incident, route, route NOT IN ({routes}) OR EXISTS (
                      SELECT 1 FROM delivery_route_policy p WHERE p.route = preview_intents.route
                        AND incident <= p.revoked_incident
+                 ), EXISTS (
+                     SELECT 1 FROM owned_preview_requests r WHERE r.incident = preview_intents.incident
+                       AND r.expires_ms <= ?5
                  )
                  FROM preview_intents INDEXED BY delivery_unbound_intents
                  WHERE job IS NULL AND failure IS NULL AND route_revoked = 0
-                   AND (incident, route) > (?, ?) AND incident <= ?
-                 ORDER BY incident, route LIMIT ?"
+                   AND (incident, route) > (?1, ?2) AND incident <= ?3
+                 ORDER BY incident, route LIMIT ?4"
             ))?;
             query
                 .query_map(
@@ -582,21 +606,29 @@ impl MediaStorage {
                         self.delivery_intent_cursor.1,
                         through,
                         BATCH,
+                        now,
                     ),
                     |row| {
                         Ok((
                             row.get::<_, i64>(0)?,
                             row.get::<_, i64>(1)?,
                             row.get::<_, bool>(2)?,
+                            row.get::<_, bool>(3)?,
                         ))
                     },
                 )?
                 .collect::<Result<Vec<_>, _>>()?
         };
-        for &(incident, route, revoked) in &intents {
+        for &(incident, route, revoked, expired) in &intents {
             if revoked {
                 tx.execute(
                     "UPDATE preview_intents SET route_revoked = 1, notice_pending = 1
+                     WHERE incident = ? AND route = ?",
+                    (incident, route),
+                )?;
+            } else if expired {
+                tx.execute(
+                    "UPDATE preview_intents SET failure = 'unrecoverable', notice_pending = 1
                      WHERE incident = ? AND route = ?",
                     (incident, route),
                 )?;
@@ -607,13 +639,12 @@ impl MediaStorage {
         self.delivery_intent_cursor = intents
             .last()
             .filter(|_| intents.len() == BATCH as usize)
-            .map_or((0, i64::MIN), |&(incident, route, _)| (incident, route));
+            .map_or((0, i64::MIN), |&(incident, route, _, _)| (incident, route));
         Ok(self.delivery_intent_cursor.0 != 0)
     }
 
     fn reconcile_job_page(&mut self, now: i64) -> Result<bool, MediaError> {
         let routes = route_list(&self.storage.delivery_routes);
-        let cutoff = self.delivery_age_cutoff(now);
         let tx = self.storage.db.transaction()?;
         let mut sweep = self.delivery_jobs;
         let jobs = sweep.page(
@@ -631,16 +662,20 @@ impl MediaStorage {
                  ), CASE
                     WHEN j.media IS NULL THEN 'missing'
                     WHEN m.phase = 'deleting' OR m.preview_deleting = 1 THEN 'retired'
-                 END, m.closed_ms, j.kind = 'archive'
-                 FROM page j LEFT JOIN media m ON m.id = j.media ORDER BY j.id"
+                 END, m.closed_ms, j.kind = 'archive',
+                 CASE WHEN m.owned_preview = 1 THEN coalesce(r.expires_ms, 9223372036854775807) END
+                 FROM page j LEFT JOIN media m ON m.id = j.media
+                 LEFT JOIN owned_preview_requests r ON r.incident = m.spool_incident ORDER BY j.id"
             ),
-            |row| Ok((row.get::<_, bool>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, bool>(4)?)),
+            |row| Ok((row.get::<_, bool>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, bool>(4)?, row.get::<_, Option<i64>>(5)?)),
         )?;
         let mut next_expiry = self.delivery_pass_expiry;
-        for (job, (revoked, missing, closed_ms, archive)) in jobs {
+        for (job, (revoked, missing, closed_ms, archive, owned_expiry)) in jobs {
+            let expires_at = owned_expiry
+                .or_else(|| closed_ms.map(|closed| closed.saturating_add(self.retention_ms)));
             let expiry = missing.as_deref().or_else(|| {
-                closed_ms
-                    .filter(|&closed| closed <= cutoff)
+                expires_at
+                    .filter(|&expiry| expiry <= now)
                     .map(|_| "retention")
             });
             // Archive expiry respects live leases. A preview stays pending
@@ -665,10 +700,7 @@ impl MediaStorage {
                     (expiry, failure, notice, job),
                 )?;
             } else {
-                next_expiry = earlier(
-                    next_expiry,
-                    closed_ms.map(|closed| closed.saturating_add(self.retention_ms)),
-                );
+                next_expiry = earlier(next_expiry, expires_at.filter(|&expiry| expiry != i64::MAX));
             }
         }
         tx.commit()?;
@@ -683,7 +715,7 @@ impl MediaStorage {
     #[cfg(test)]
     pub(crate) fn reconcile_delivery(&mut self, now: i64) -> Result<bool, MediaError> {
         let jobs = self.reconcile_job_page(now)?;
-        let intents = self.reconcile_intent_page()?;
+        let intents = self.reconcile_intent_page(now)?;
         let attempts = self.replay_attempt_page(now)?;
         Ok(jobs || intents || attempts)
     }

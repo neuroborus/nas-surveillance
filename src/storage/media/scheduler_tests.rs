@@ -30,7 +30,7 @@ use std::{
 const WATCHDOG: Duration = Duration::from_secs(8);
 const RETENTION: i64 = 30 * 86_400_000;
 
-enum Step {
+pub(super) enum Step {
     StallPreparation,
     CheckSourceCancellation,
     BeforeExternalIo(Receiver<()>),
@@ -219,7 +219,7 @@ impl DeliveryAdapter for Synthetic {
         }
         let mut bytes = [0; 4];
         dispatch.read_exact(&mut bytes).unwrap();
-        assert!(matches!(&bytes, b"full" | b"prev"));
+        assert!(matches!(&bytes, b"full" | b"prev" | b"clip"));
         accepted()
     }
 
@@ -291,7 +291,7 @@ fn preview(store: &mut MediaStorage, part: EventPart, now: i64) -> MediaId {
     media
 }
 
-struct Harness {
+pub(super) struct Harness {
     store: Arc<Mutex<MediaStorage>>,
     scheduler: DeliveryLoop<Synthetic>,
     events: Receiver<Event>,
@@ -312,7 +312,7 @@ impl Harness {
         Self::build(Arc::new(Mutex::new(store)), now, script, verified)
     }
 
-    fn with_store(
+    pub(super) fn with_store(
         store: Arc<Mutex<MediaStorage>>,
         now: i64,
         script: HashMap<MediaJobId, VecDeque<Step>>,
@@ -352,7 +352,7 @@ impl Harness {
         self.scheduler.handle().wake();
     }
 
-    fn drive(&mut self, mut done: impl FnMut(&MediaStorage) -> bool) {
+    pub(super) fn drive(&mut self, mut done: impl FnMut(&MediaStorage) -> bool) {
         let limit = Instant::now() + WATCHDOG;
         loop {
             self.scheduler.tick().unwrap();
@@ -367,7 +367,7 @@ impl Harness {
         }
     }
 
-    fn next_send(&self) -> (TransferPartId, RouteId) {
+    pub(super) fn next_send(&self) -> (TransferPartId, RouteId) {
         loop {
             match self.events.recv_timeout(WATCHDOG).unwrap() {
                 Event::Send(part, route) => return (part, route),
@@ -777,13 +777,14 @@ fn writer_maintenance_leaves_a_live_handoff_reservation_openable() {
     assert!(!more);
     assert!(files.is_empty());
     producer
-        .run_maintenance_files(files, now, || false)
+        .run_maintenance_files(files, now, &|| Ok(now), || false)
         .unwrap();
     // A stale candidate also has to pass the owner's cutoff at selection.
     producer
         .run_maintenance_files(
             vec![super::FileCandidate::Writer(reservation.media)],
             now,
+            &|| Ok(now),
             || false,
         )
         .unwrap();
@@ -2833,6 +2834,176 @@ fn expiry_suppresses_retention_notices_for_revoked_routes_in_every_order() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn owned_preview_route_replacement_rolls_back_if_writer_status_cannot_be_read() {
+    use super::owned_preview::tests::request;
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = Fixture::new();
+    let mut store = MediaStorage::open(&fixture.settings("delivery_routes = [2001]")).unwrap();
+    let replacement = Settings::parse(
+        &fixture
+            .settings_text("delivery_routes = [2002]")
+            .replace("actor = 1001, route = 2001", "actor = 1002, route = 2002"),
+    )
+    .unwrap();
+    let part = store.start_owned_preview_incident(request()).unwrap();
+    let writer = Arc::new(AtomicBool::new(false));
+    store.owned_preview_writer = Some((part.incident, Arc::downgrade(&writer)));
+    let policy = store.delivery_route_policy();
+    let db = &store.storage.db;
+    // Keep the policy tables writable while making the writer query fail.
+    db.execute_batch("ALTER TABLE owned_preview_requests RENAME TO unavailable_requests")
+        .unwrap();
+
+    assert!(store.replace_delivery_authorization(&replacement).is_err());
+    assert!(policy.allows(ROUTE));
+    assert!(!policy.allows(OTHER));
+    assert_eq!(store.control_origins, [(ActorId(1001), ROUTE)]);
+    assert!(!writer.load(Ordering::Acquire));
+
+    let db = &store.storage.db;
+    let allowed: i64 = db
+        .query_row(
+            "SELECT route FROM delivery_route_policy WHERE allowed = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(allowed, ROUTE.0 as i64);
+    db.execute_batch("ALTER TABLE unavailable_requests RENAME TO owned_preview_requests")
+        .unwrap();
+    store.replace_delivery_authorization(&replacement).unwrap();
+    assert!(!policy.allows(ROUTE));
+    assert!(policy.allows(OTHER));
+    assert_eq!(store.control_origins, [(ActorId(1002), OTHER)]);
+    assert!(writer.load(Ordering::Acquire));
+}
+
+#[test]
+fn owned_preview_publication_samples_expiry_under_the_owner_lock() {
+    use super::{
+        FileCandidate,
+        owned_preview::tests::{
+            accept_fixture_preview, open_at_minimum, register_fixture_input, request,
+        },
+        producer::Owner,
+    };
+    use std::cell::Cell;
+
+    let fixture = Fixture::new();
+    let (_, mut store) = open_at_minimum(&fixture);
+    let request = request();
+    let part = store.start_owned_preview_incident(request).unwrap();
+    store
+        .close_owned_preview(part.incident, request.epoch, request.end_ns)
+        .unwrap();
+    register_fixture_input(&mut store, part);
+    let expires = 15_137 + RETENTION;
+    let file = accept_fixture_preview(&mut store, part, expires - 60_000);
+    let id = file.media.id;
+    drop(file);
+    let storage = Mutex::new(store);
+    let owner = storage.lock().unwrap();
+    let (enter, wait) = mpsc::channel();
+
+    thread::scope(|scope| {
+        let selecting = scope.spawn(|| {
+            let time = Cell::new(expires - 60_000);
+            let before_lock = Cell::new(true);
+            Owner::Shared(&storage)
+                .run_maintenance_files(
+                    vec![FileCandidate::Publication(id)],
+                    time.get(),
+                    &|| Ok(time.get()),
+                    &|| {
+                        if before_lock.replace(false) {
+                            enter.send(()).unwrap();
+                        } else {
+                            // Model time crossing expiry while waiting for the owner.
+                            time.set(expires);
+                        }
+                        false
+                    },
+                )
+                .unwrap();
+        });
+        wait.recv_timeout(WATCHDOG).unwrap();
+        drop(owner);
+        selecting.join().unwrap();
+    });
+    let store = storage.into_inner().unwrap();
+    assert!(store.get(id, "publishing").is_ok());
+}
+
+#[test]
+fn owned_preview_file_batch_resamples_clock_after_earlier_publication() {
+    use super::owned_preview::tests::{
+        accept_fixture_preview, open_at_minimum, register_fixture_input, request,
+    };
+    use std::{fs, os::unix::fs::MetadataExt};
+    type Gate = (u64, Sender<()>, Receiver<()>);
+    static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
+
+    let fixture = Fixture::new();
+    let (settings, store) = open_at_minimum(&fixture);
+    drop(store);
+    let mut store = MediaStorage::open_with_identity(&settings, |file, metadata| {
+        let gate = {
+            let mut gates = GATES.lock().unwrap();
+            gates
+                .iter()
+                .position(|(inode, ..)| *inode == metadata.ino())
+                .map(|index| gates.remove(index))
+        };
+        if let Some((_, entered, resume)) = gate {
+            entered.send(()).unwrap();
+            resume.recv_timeout(WATCHDOG).unwrap();
+        }
+        super::observe_identity(file, metadata)
+    })
+    .unwrap();
+    let now = 20_000;
+    let legacy = |store: &mut MediaStorage| {
+        let id = store.begin_spool(None).unwrap();
+        store
+            .grow(id, 4, 0)
+            .unwrap()
+            .source
+            .write_all(b"clip")
+            .unwrap();
+        store.prepare_publication(id, now, &[ROUTE]).unwrap();
+        let inode = fs::metadata(store.source_path(&store.get(id, "publishing").unwrap()))
+            .unwrap()
+            .ino();
+        let (entered, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        GATES.lock().unwrap().push((inode, entered, resume));
+        (wait, release)
+    };
+    let (first, release_first) = legacy(&mut store);
+    let declaration = request();
+    let part = store.start_owned_preview_incident(declaration).unwrap();
+    store
+        .close_owned_preview(part.incident, declaration.epoch, declaration.end_ns)
+        .unwrap();
+    register_fixture_input(&mut store, part);
+    let preview = accept_fixture_preview(&mut store, part, now);
+    let id = preview.media.id;
+    drop(preview);
+    let (last, release_last) = legacy(&mut store);
+
+    let mut harness = Harness::new(store, now, HashMap::new());
+    harness.drive(|_| first.try_recv().is_ok());
+    harness.advance(15_137 + RETENTION);
+    release_first.send(()).unwrap();
+    // The later item proves this batch passed the preview while database
+    // reconciliation was idle.
+    last.recv_timeout(WATCHDOG).unwrap();
+    assert!(harness.store.lock().unwrap().get(id, "publishing").is_ok());
+    release_last.send(()).unwrap();
 }
 
 #[test]

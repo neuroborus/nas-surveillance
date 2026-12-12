@@ -105,6 +105,16 @@ pub enum IntentCompletion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId(u64);
 
+impl SessionId {
+    pub(crate) fn persisted(self) -> i64 {
+        self.0.cast_signed()
+    }
+
+    pub(crate) fn restore(value: i64) -> Self {
+        Self(value.cast_unsigned())
+    }
+}
+
 /// Opaque identifier for the single retry timer following a failed session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RetryId(SessionId);

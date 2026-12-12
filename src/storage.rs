@@ -28,10 +28,11 @@ pub(crate) use media::{
 };
 pub use media::{
     ExpiryNotice, JournalWriter, MediaError, MediaId, MediaJobId, MediaProducer, MediaStorage,
-    MediaWriter, PreparedMediaStorage, PreviewRecovery, RecordingAllocation, RecordingCheckpoint,
-    RecordingGrant, RecordingLimits, RecordingStart, RecordingState, RecoveryFailure,
-    RecoveryTransition, StartupProgress, StartupReplay, TransferLane, TransferReservation,
-    TransferSpool, TransferWriter, UploadLease, WriteGrant,
+    MediaWriter, OwnedPreviewInput, OwnedPreviewRequest, PreparedMediaStorage, PreviewCustody,
+    PreviewRecovery, RecordingAllocation, RecordingCheckpoint, RecordingGrant, RecordingLimits,
+    RecordingStart, RecordingState, RecoveryFailure, RecoveryTransition, StartupProgress,
+    StartupReplay, TransferLane, TransferReservation, TransferSpool, TransferWriter, UploadLease,
+    WriteGrant,
 };
 pub(crate) use media::{Handoff, HandoffInputs, ReadyMedia, ValidatedOutput};
 pub use preflight::{PreflightError, PreflightFailure, StoragePreflight, StorageRole};
@@ -66,6 +67,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("storage/delivery_scheduler.sql"),
     include_str!("storage/recording_grants.sql"),
     include_str!("storage/recording_handoff.sql"),
+    include_str!("storage/owned_previews.sql"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,9 +2,9 @@
 
 use super::{
     EventPart, FileCandidate, FileIo, FileTransition, IncidentId, MediaError, MediaId,
-    MediaProducer, MediaStorage, MediaWriter, OptionalExtension, RecoveryTransition, SourceClaim,
-    Storage, Volume, WriteSpace, WriterBudget, WriterFile, descriptor_path, filesystem_pool,
-    grant_blocks, observed_blocks,
+    MediaProducer, MediaStorage, MediaWriter, OptionalExtension, OwnedPreviewRequest,
+    RecoveryTransition, SourceClaim, Storage, Volume, WriteSpace, WriterBudget, WriterFile,
+    descriptor_path, filesystem_pool, grant_blocks, observed_blocks,
     producer::{Owner, PoolReservation},
     retention::{CleanupCursors, RetirementPage},
     rounded, writeback_unverified,
@@ -50,6 +50,7 @@ impl RecordingLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordingStart {
     Incident { triggered_at_ms: i64 },
+    OwnedPreview(OwnedPreviewRequest),
     Successor(IncidentId),
 }
 
@@ -495,6 +496,18 @@ impl MediaStorage {
             RecordingStart::Incident { triggered_at_ms } => {
                 Storage::insert_incident(&tx, triggered_at_ms, &self.storage.delivery_routes)?
             }
+            RecordingStart::OwnedPreview(request) => {
+                if !handoff {
+                    return Err(MediaError::Unavailable);
+                }
+                let part = Storage::insert_incident(
+                    &tx,
+                    request.wall_time(request.trigger_ns)?,
+                    &self.storage.delivery_routes,
+                )?;
+                request.insert(&tx, part)?;
+                part
+            }
             RecordingStart::Successor(incident) => insert_part(&tx, incident)?,
         };
         tx.execute(
@@ -776,7 +789,7 @@ impl Prefixes {
     }
 }
 
-fn hash_range(
+pub(super) fn hash_range(
     file: &File,
     mut start: u64,
     end: u64,
@@ -2077,8 +2090,15 @@ mod tests {
     };
 
     fn production_prefix(producer: &MediaProducer<'_>) -> RecordingAllocation {
+        production_prefix_for(producer, FIRST)
+    }
+
+    fn production_prefix_for(
+        producer: &MediaProducer<'_>,
+        start: RecordingStart,
+    ) -> RecordingAllocation {
         let allocation = producer
-            .reserve_handoff(FIRST, PRODUCTION_LIMITS, 1)
+            .reserve_handoff(start, PRODUCTION_LIMITS, 1)
             .unwrap();
         let mut grant = producer.open_handoff_writer(allocation.media).unwrap();
         let (source, _, journal) = grant.files();
@@ -2169,6 +2189,122 @@ mod tests {
             job
         );
         assert_eq!(fs::read(ready).unwrap(), b"verified");
+    }
+
+    #[test]
+    fn owned_preview_keeps_archive_staging_charged_until_checked_disposition() {
+        use crate::{config::Settings, orchestrator::SessionId, storage::PreviewCustody};
+
+        let fixture = Fixture::new();
+        let settings = Settings::parse(
+            &fixture
+                .settings_text("delivery_routes = [2001, 2002]")
+                .replace("pending_parts = 16", "pending_parts = 1"),
+        )
+        .unwrap();
+        let store = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&store);
+        let epoch = SessionId::restore(7);
+        let allocation = production_prefix_for(
+            &producer,
+            RecordingStart::OwnedPreview(OwnedPreviewRequest {
+                epoch,
+                trigger_ns: 0,
+                end_ns: 5_000_000_000,
+                clock_ns: 0,
+                clock_ms: 100,
+                source_bytes: 4096,
+                journal_bytes: 4096,
+                output_bytes: 4096,
+                custody: PreviewCustody::RetainArchivePrefix,
+            }),
+        );
+        let id = allocation.media;
+        let incident = allocation.part.incident;
+        assert_eq!(producer.retire_at(id, 1), Err(MediaError::Unavailable));
+        assert!(matches!(
+            producer.reserve_handoff(FIRST, PRODUCTION_LIMITS, 1),
+            Err(MediaError::Pressure)
+        ));
+        let mut handoff = producer.begin_handoff(id).unwrap();
+        assert!(handoff.inputs().unwrap().is_some());
+        let mut writer = handoff.reset_output().unwrap();
+        writer.write_all(b"verified").unwrap();
+        writer.sync_all().unwrap();
+        let inode = writer.file.metadata().unwrap().ino();
+        drop(writer);
+        let output = handoff.output().unwrap();
+        let digest = handoff.output_digest(&output, 8).unwrap();
+        let outcome = handoff
+            .save_outcome(&output, 8, 0..1, 1, 6_000, digest)
+            .unwrap();
+        assert!(handoff.accept(&output, &outcome).unwrap());
+        drop(store);
+
+        let path = fixture.0.join("recordings");
+        assert_eq!(
+            fs::metadata(path.join(allocation.part.archive_name()))
+                .unwrap()
+                .ino(),
+            inode
+        );
+        let store = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&store);
+        let next = producer
+            .reserve_handoff(FIRST, PRODUCTION_LIMITS, 101)
+            .unwrap();
+        producer.retire_at(next.media, 101).unwrap();
+        let mut store = store.into_inner().unwrap();
+        let retained = PRODUCTION_LIMITS.source
+            + PRODUCTION_LIMITS.journal_fragments
+            + PRODUCTION_LIMITS.journal_terminal;
+        assert_eq!(usage(&store, false), retained + 8);
+        let stage = path.join(format!("media-{}.stage", id.0));
+        let journal = path.join(format!("media-{}.journal", id.0));
+        assert!(stage.exists() && journal.exists());
+        assert_eq!(
+            store.retire_at(id, 6_000 + 30 * DAY_MS),
+            Err(MediaError::Unavailable)
+        );
+        assert!(
+            store
+                .automatic_jobs_after_at(id, None, 100)
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .close_owned_preview(incident, epoch, 5_000_000_000)
+            .unwrap();
+        // Expiry of the closed, zero-grant preview releases its custody hold.
+        let expiry = 5_100 + 30 * DAY_MS;
+        store.reconcile_delivery(expiry).unwrap();
+        assert_eq!(
+            store
+                .automatic_jobs_after_at(id, None, expiry)
+                .unwrap()
+                .len(),
+            2
+        );
+        let archive_expiry = 6_000 + 30 * DAY_MS;
+        assert_eq!(
+            store.retire_at(id, archive_expiry - 1),
+            Err(MediaError::Unavailable)
+        );
+        assert_eq!(usage(&store, false), retained + 8);
+        assert!(stage.exists() && journal.exists());
+        drop(store);
+
+        let mut store = MediaStorage::open(&settings).unwrap();
+        assert_eq!(usage(&store, false), retained + 8);
+        store.retire_at(id, archive_expiry).unwrap();
+        assert_eq!(usage(&store, false), 0);
+        assert!(!stage.exists() && !journal.exists());
+        assert!(!path.join(allocation.part.archive_name()).exists());
+        assert_eq!(
+            store.retire_at(id, archive_expiry),
+            Err(MediaError::Unavailable)
+        );
+        assert_ledger(&store);
     }
 
     #[test]
@@ -2973,7 +3109,13 @@ mod tests {
     }
 
     #[test]
-    fn handoff_migrates_populated_v8_standalone_writers_and_publications() {
+    fn owned_preview_migrates_populated_v8_and_v9_publications() {
+        for version in [8, 9] {
+            check_populated_publication_upgrade(version);
+        }
+    }
+
+    fn check_populated_publication_upgrade(version: usize) {
         let fixture = Fixture::new();
         for dir in ["state", "recordings", "spool"] {
             fs::DirBuilder::new()
@@ -2984,11 +3126,12 @@ mod tests {
         let db = rusqlite::Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
         db.pragma_update(None, "application_id", APPLICATION_ID)
             .unwrap();
-        db.pragma_update(None, "user_version", 8).unwrap();
+        db.pragma_update(None, "user_version", version).unwrap();
         db.pragma_update(None, "foreign_keys", true).unwrap();
-        for migration in &MIGRATIONS[..8] {
+        for migration in &MIGRATIONS[..version] {
             db.execute_batch(migration).unwrap();
         }
+        let base = super::super::wall_time_ms().unwrap() - 1_000;
         db.execute_batch(
             "UPDATE intent SET armed = 1;
              INSERT INTO incidents VALUES (1, 1);
@@ -3000,7 +3143,10 @@ mod tests {
              VALUES (1, 1, 'writing', 9, 10, NULL, 16, 8, 5, 6, 0),
                     (2, 2, 'publishing', 8, 8, 1, 16, 8, 5, 6, 1);
              INSERT INTO media_jobs(id, media, media_key, incident_key, part_key, route, kind)
-             VALUES (17, 2, 2, 1, 2, 2001, 'archive'), (18, 2, 2, 1, 2, 2002, 'archive');",
+             VALUES (17, 2, 2, 1, 2, 2001, 'archive'), (18, 2, 2, 1, 2, 2002, 'archive');
+             UPDATE media_jobs SET attempt_count = 1, retry_at_ms = 11 WHERE id = 17;
+             INSERT INTO delivery_attempts(job, started_ms, deadline_ms, outcome, retry_at_ms)
+             VALUES (17, 2, 10, 'transient', 11);",
         )
         .unwrap();
         let claim = |id, suffix, bytes: &[u8]| {
@@ -3024,10 +3170,75 @@ mod tests {
                 (&source[..], &output[..], &journal[..], id),
             ).unwrap();
         }
+        let alias = fixture.0.join("recordings/media-2.output");
+        let archive = fixture.0.join("recordings/part-2.mp4");
+        let inode = fs::metadata(&alias).unwrap().ino();
+        fs::hard_link(&alias, &archive).unwrap();
+        if version == 9 {
+            db.execute("UPDATE media SET handoff = 1 WHERE id = 2", [])
+                .unwrap();
+            db.execute(
+                "INSERT INTO recording_outcomes(media, claim, generation, bytes, digest, start_ns,
+                                                end_ns, selection_limit, closed_ms)
+                 SELECT id, output_identity, 1, 7, ?, 0, 1, 1, 1 FROM media WHERE id = 2",
+                [Sha256::digest(b"publish").as_slice()],
+            )
+            .unwrap();
+        }
+        db.execute("UPDATE media SET closed_ms = ? WHERE id = 2", [base + 1])
+            .unwrap();
+        db.execute(
+            "UPDATE media_jobs SET retry_at_ms = ? WHERE id = 17",
+            [base + 11],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE delivery_attempts SET started_ms = ?1, deadline_ms = ?2, retry_at_ms = ?3 WHERE job = 17",
+            (base + 2, base + 10, base + 11),
+        ).unwrap();
+        if version == 9 {
+            db.execute(
+                "UPDATE recording_outcomes SET closed_ms = ? WHERE media = 2",
+                [base + 1],
+            )
+            .unwrap();
+        }
+        let ready_preview = (version == 9).then(|| {
+            let path = fixture.0.join("spool/media-3.stage");
+            fs::write(&path, b"prev").unwrap();
+            let file = File::open(&path).unwrap();
+            let identity = observe_identity(&file, &file.metadata().unwrap())
+                .unwrap().encode().unwrap();
+            let original = fixture.0.join("recordings/part-3.mp4");
+            fs::write(&original, b"other").unwrap();
+            let file = File::open(original).unwrap();
+            let original_identity = observe_identity(&file, &file.metadata().unwrap())
+                .unwrap().encode().unwrap();
+            db.execute_batch(
+                "INSERT INTO incidents VALUES (2, 1);
+                 INSERT INTO event_parts VALUES (3, 2);",
+            ).unwrap();
+            db.execute(
+                "INSERT INTO media(id, spool_incident, part, phase, source_bytes, closed_ms,
+                                   automatic_preview, source_identity, output_identity)
+                 VALUES (3, 2, NULL, 'ready', 4, ?1, 1, ?2, NULL),
+                        (4, NULL, 3, 'ready', 5, ?1, 0, NULL, ?3)",
+                (base + 1, &identity[..], &original_identity[..]),
+            ).unwrap();
+            db.execute_batch(
+                "INSERT INTO media_jobs(id, media, media_key, incident_key, part_key, route, kind, confirmed)
+                 VALUES (19, 3, 3, 2, NULL, 2001, 'preview', 1),
+                        (20, 3, 3, 2, NULL, 2002, 'preview', 0),
+                        (21, 4, 4, 2, 3, 2001, 'archive', 0),
+                        (22, 4, 4, 2, 3, 2002, 'archive', 0);
+                 INSERT INTO preview_intents(incident, route, job) VALUES (2, 2001, 19), (2, 2002, 20);",
+            ).unwrap();
+            (path, identity)
+        });
         drop(db);
 
-        let settings = validated_settings(&fixture, "delivery_routes = [2001]");
-        for _ in 0..2 {
+        let settings = validated_settings(&fixture, "delivery_routes = [2001, 2002]");
+        for reopen in 0..2 {
             let mut startup =
                 MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap())
                     .unwrap()
@@ -3062,7 +3273,34 @@ mod tests {
                 (source.limit(), output.limit(), journal.terminal_limit()),
                 (9, 10, 8)
             );
-            assert_eq!(usage(&store, false), 50);
+            assert_eq!(
+                usage(&store, false),
+                if ready_preview.is_some() { 55 } else { 50 }
+            );
+            if let Some((path, identity)) = &ready_preview {
+                use super::super::MediaJobId;
+                use super::super::tests::{OTHER, ROUTE, job_for};
+                let media = store.get(MediaId(3), "ready").unwrap();
+                assert_eq!(media.source.as_deref(), Some(identity.as_slice()));
+                assert_eq!(fs::read(path).unwrap(), b"prev");
+                assert_eq!(usage(&store, true), 4);
+                assert_eq!(job_for(&store, MediaId(3), ROUTE), MediaJobId(19));
+                assert_eq!(job_for(&store, MediaId(3), OTHER), MediaJobId(20));
+                assert_eq!(job_for(&store, MediaId(4), OTHER), MediaJobId(22));
+                assert!(store.delivery_status(MediaJobId(19)).unwrap().confirmed);
+                assert_eq!(
+                    store
+                        .automatic_jobs_after_at(MediaId(3), None, base + 11)
+                        .unwrap(),
+                    [(MediaJobId(20), OTHER)],
+                );
+                assert_eq!(
+                    store
+                        .automatic_jobs_after_at(MediaId(4), None, base + 11)
+                        .unwrap(),
+                    [(MediaJobId(21), ROUTE)],
+                );
+            }
             assert_eq!(
                 fs::read(fixture.0.join("recordings/part-2.mp4")).unwrap(),
                 b"publish"
@@ -3085,6 +3323,47 @@ mod tests {
                 .0,
                 18
             );
+            assert_eq!(fs::metadata(&archive).unwrap().ino(), inode);
+            assert!(!alias.exists());
+            let incident = store
+                .storage
+                .parts_after(crate::storage::IncidentId(1), None)
+                .unwrap()[0]
+                .incident;
+            store.fail_preview(incident).unwrap();
+            assert_eq!(
+                store
+                    .automatic_jobs_after_at(MediaId(2), None, base + 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let jobs = store
+                .automatic_jobs_after_at(MediaId(2), None, base + 11)
+                .unwrap();
+            assert_eq!(jobs.len(), 2);
+            let status = store.delivery_status(jobs[0].0).unwrap();
+            assert_eq!(status.retry_at_ms, Some(base + 11));
+            let outcome: String = store
+                .storage
+                .db
+                .query_row(
+                    "SELECT outcome FROM delivery_attempts WHERE job = 17",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(outcome, "transient");
+            if reopen == 1 {
+                let mut preparation = store.begin_delivery(jobs[0].0, base + 11).unwrap();
+                let mut bytes = Vec::new();
+                preparation
+                    .source()
+                    .unwrap()
+                    .read_to_end(&mut bytes)
+                    .unwrap();
+                assert_eq!(bytes, b"publish");
+            }
             assert_ledger(&store);
         }
     }
@@ -4086,7 +4365,7 @@ mod tests {
                     .db
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u64>(0))
                     .unwrap(),
-                9
+                10
             );
             assert!(store.storage.restore_orchestrator(&[]).unwrap().1.is_some());
             assert_eq!(store.writers_after(None).unwrap(), [MediaId(1)]);

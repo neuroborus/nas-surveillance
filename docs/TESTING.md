@@ -59,12 +59,11 @@ crate. With the locked dependencies cached, run it offline with
 ### Synthetic media gate
 
 Run `CARGO_NET_OFFLINE=true just check-media` at Runner FINALIZE for capture,
-recording and video preparation changes. It requires FFmpeg and FFprobe on
-Linux. FFmpeg must support lavfi synthetic video and audio sources,
-`-readrate_initial_burst`, libx264 and native AAC encoding, H.264 and AAC
-decoding, MPEG-TS and ADTS streams, the seekable `fd` protocol, and raw
-grayscale and PCM output. Missing required tools block the media gate.
-The regular workspace gate leaves media cases ignored and requires neither tool.
+recording and video preparation changes. It requires FFmpeg, FFprobe and a C
+compiler for the test-only write checkpoint hook. FFmpeg needs synthetic lavfi
+video and audio, `-readrate_initial_burst`, libx264 and native AAC, H.264 and AAC
+decoding, MPEG-TS and ADTS, seekable `fd` and `subfile`, and raw grayscale and
+PCM output. The preview workspace needs `O_TMPFILE`. The workspace gate ignores media cases.
 
 The gate runs ignored `camera::tests::v4l2_` and `service::tests::` regressions
 before capture and recording. The service group skips `hosted_manual_media_`.
@@ -761,26 +760,23 @@ a manual send is stalled.
 
 ### Bounded startup replay
 
-Prepared startup uses the verified owner through route reconciliation,
-workspace and notice recovery, accepted publication, preview holds and
-interrupted writer classification. Fixtures exercise ready delivery at spool
-capacity, replay paging and stable IDs, along with fatal error propagation
-during cancellation and malformed versus temporarily inaccessible preview claims.
+Prepared startup fixtures exercise workspace and notice recovery, committed
+routes, replay paging, stable IDs and fatal errors during cancellation. At full
+spool, the v10 fixture stalls owned credit refresh and dispatches earlier ready
+work. Temporarily blocked output stays charged and ineligible until a later
+reopen verifies the same claims and settles staging and pool accounting.
 
 #### Interrupted archive writers
 
-Existing fixtures cover cancellation around output verification, replacement,
-truncate, sync and retirement. A retained writer survives pressure and restart,
-then publishes the same playable original and delivery identity after headroom
-returns. The joint runtime fixture exercises the real archive coordinator and
-hosted loop during a stalled writer, including status, manual source release,
-armed and disarmed completion, and cancellation or fatal replay. A gated
-source operation verifies exclusive custody after replay exits.
+The writer fixtures recover the same playable original and delivery identity after
+pressure and restart, with joint cases for manual source release, armed and disarmed
+completion, cancellation, fatal replay and owner custody.
 
 ### Accepted release source receipts
 
-These results apply to the independently accepted source revisions. The
-assembled candidate requires its own Native FINALIZE evidence.
+The v10 candidate on parent `10ab4e7` passed the 371-test Native workspace
+gate with Rust 1.100.1. The media gate's 17 recording cases passed with FFmpeg
+6.1.1-3ubuntu5. Each receipt below applies to its cited source revision.
 
 - Ubuntu 26.04, FFmpeg 8, non-root, read-only and network-disabled. Archive
   receipt `fe8e23c6-bb84-41ac-b1b1-e21870af819c` rev716 at
@@ -797,6 +793,11 @@ assembled candidate requires its own Native FINALIZE evidence.
 - Accepted mixed source `8c2a49375bfa94fe6a858af46d5a971215a36fdf` run
   `w4YUs94Z` passed the 45-case synthetic gate on Linux 7.0.0, Rust 1.100.1,
   SQLite 3.45.1, and FFmpeg and FFprobe 6.1.1-3ubuntu5.
+- Owned-preview receipt `b3882c1d-25c6-4db6-8a32-26450e689a45` rev451 at
+  `e974b25d529efc56f9593b5fdcef3d0ae16d4d17` passed 16 storage and 16 recording
+  cases on the same Ubuntu 26.04 profile. The cases cover populated v8/v9
+  restart, checked loss and retained custody, exact trigger-window A/V,
+  interrupted playback and durable delivery leases.
 
 ## Hosted video preparation
 

@@ -21,7 +21,7 @@ use crate::{
 
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BYTES: usize = 256;
-const CAPTURE_SECONDS: u32 = 5;
+pub(crate) const PREVIEW_SECONDS: u32 = 5;
 pub const MAX_RECORDING_SECONDS: u32 = 3_600;
 pub const HOSTED_VIDEO_LIMIT_BYTES: u64 = 50_000_000;
 pub(crate) const MAX_ARCHIVE_WORKERS: u32 = 8;
@@ -255,7 +255,7 @@ pub struct RecordingSettings {
 
 impl RecordingSettings {
     pub(crate) fn preview_source_bytes(&self) -> u64 {
-        self.max_segment_bytes * u64::from(CAPTURE_SECONDS.div_ceil(self.segment_seconds) + 2)
+        self.max_segment_bytes * u64::from(PREVIEW_SECONDS.div_ceil(self.segment_seconds) + 2)
     }
 }
 

@@ -7,9 +7,9 @@ archive recording and publication, bounded recovery and hosted delivery.
 Offline tests use generated media and fake HTTP. The amd64 package assets pin
 the Rust builder and Ubuntu runtime, with non-root Compose and scoped mounts.
 The production executable, diagnostic and HOST acceptance are pending.
-The separately reviewed production rollover delta will follow as a narrow
-import. Preview convergence uses both imports before canonical preview grants
-and early preview. Schema v9 is current.
+Schema v10 adds canonical owned-preview grants to the shared runtime.
+Shared transfer accounting, production rollover and live early-preview binding
+follow in their reviewed stages.
 [Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
@@ -78,9 +78,9 @@ Admission rechecks the binding before each of three literal absolute opens
 with `SQLITE_OPEN_NOFOLLOW` and creation disabled. It verifies writable
 connections and the binding before SQL, migrates the canonical schema once,
 restores intent and loads grant totals. Routes, attempts and accepted
-publications stay unchanged. V9 retains the durable prefix index and exact
-output binding. [Startup replay](#automatic-delivery-readiness) handles
-workspace recovery and dispatch admission under that owner.
+publications settle in [startup replay](#automatic-delivery-readiness), which
+also restores workspaces on the same owner. V10 appends owned preview
+declarations and claim bindings to the v9 prefix index and archive outcomes.
 
 SQLite resolves paths and sidecars independently of the verified descriptors.
 Deployment requires stable operator-controlled parents and mounts.
@@ -261,9 +261,9 @@ SQLite 3.37 for strict tables. Foreign keys enforce part ownership and full
 synchronous commits protect acknowledged intent. Storage verifies the application
 ID, version and canonical schema before migrating. One transaction extends
 accounting v3 through retention v4, readiness v5, delivery checkpoints v6,
-scheduler v7, recording grants v8 and recording handoff v9. Mixed schemas fail
-with a typed error. Fresh state starts disarmed. An unreadable intent fails
-startup. Short operations wait up to 100 ms for SQLite locks.
+scheduler v7, recording grants v8, recording handoff v9 and owned previews v10.
+Mixed schemas and unreadable intent fail startup with typed errors. Fresh
+state starts disarmed. Short operations wait up to 100 ms for SQLite locks.
 
 The service restores intent before acquisition. Its storage worker reports
 commits with the original write identifier. Rejection leaves the previous
@@ -271,12 +271,12 @@ intent in effect and clears the pending operation. One event history or media-op
 request can be pending, with separate capacity for intent commits and backlog
 polling. Shutdown settles the event ticket and discards late results and leases.
 
-Incident creation commits the first part and per-route preview intents together.
-Later parts join the same incident. IDs are monotonic within the database and
-history reads return up to 100 incidents. Part IDs determine stable archive
-names `part-<id>.mp4`. Keep the archive files and database paired across moves
-or restores. Production composition will connect these storage transitions to
-the [recording worker](#original-publication).
+Incident creation commits the first part, per-route intents and any explicit
+owned-preview declaration in one transaction. The declaration saves the
+capture epoch, trigger window, clock anchor, ceilings and archive custody even
+at zero grant. Closure fixes expiry. Later parts keep the incident ID. History
+returns up to 100 incidents, and part IDs name `part-<id>.mp4`. Keep the
+archive files and database paired across moves or restores.
 
 ### Media reservations and publication
 
@@ -359,14 +359,15 @@ under the existing notice contract.
 At `DeliveryReady`, authorized manual media and hosted delivery can proceed
 while replay verifies previews and classifies interrupted writers. The
 shared client is available for binding hosted control without starting polling.
-A recoverable accepted preview keeps its route holds, including when output is temporarily
-blocked. Missing or definitively invalid output records `unrecoverable` for the
-affected routes. Canonical verification and leases protect ready sources. Ready
-offers require current authorization and an unexpired source.
+Replay restores placement credit for the bounded owned-preview slot outside the
+store mutex. An actual owned declaration takes precedence over legacy producer
+recovery. Blocked output keeps its grant and route holds. Definitively lost
+output without recoverable custody records `unrecoverable` for eligible routes.
+Ready delivery requires verified claims, current routes and an unexpired source.
 
-At `Complete`, the coordinator admits surveillance with current committed
-armed intent. It uses the checked scratch binding to verify the descriptor at
-physical capture. Startup alone classifies writers through the prepare-time
+At `Complete`, prepared stores admit live preview production and the
+coordinator admits surveillance with committed armed intent. Physical capture
+verifies the checked scratch binding. Startup alone classifies writers through the prepare-time
 ID cutoff. The scheduler retries deferred writers in that range in bounded
 pages with backoff. The live publisher selects post-cutoff grants under the
 writer and file-operation fences. Cancellation and fatal replay close admission,
@@ -786,16 +787,20 @@ any staging references, and acknowledges the outcome. The worker detaches
 the staging directory durably before reclaiming it. Cleanup can resume
 after a restart. Detached directories use a namespace outside the
 reservation name alphabet, so older reservations keep their original
-names. Same-incident successor handoff and preview publication are
-subsequent steps.
+names. The descriptor preview engine uses the same checked owner and one
+spool grant for staged inputs, output and transient work. Synced staging
+cleanup and pool settlement precede ready offers. When a preview requires
+archive coverage, archive publication releases the writer slot while the
+contributing files stay charged until checked custody or durable disposition.
 
 The archive recorder uses the same parser, selection and muxer with bounded
 storage-owned descriptors without whole-file copies. The service feeds
 leases into the shared recorder history, and the same bounded stager writes
 and seals the journal after admission. The recorder relinquishes staged claims after sealing,
-and publication can recover the same incident and part after reopen. Rollover and early
-preview follow their reviewed production imports.
-[Publication coverage](TESTING.md#synthetic-media-gate)
+and publication can recover the same incident and part after reopen. Production
+rollover and live preview binding follow their reviewed imports.
+[Publication coverage](TESTING.md#synthetic-media-gate) ·
+[Owned preview fixtures and source receipts](TESTING.md#bounded-startup-replay)
 
 ## Hosted Telegram transport
 

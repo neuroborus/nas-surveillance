@@ -2270,3 +2270,6 @@ fn archive_startup_retries_the_same_replacement_after_headroom_returns() {
     );
     assert!(store.recovery_failures().is_empty());
 }
+
+#[path = "fixtures/preview.rs"]
+mod preview;

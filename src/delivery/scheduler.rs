@@ -683,6 +683,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
     ) -> Result<(), MediaError> {
         let storage = Arc::clone(&self.context.storage);
         let signal = Arc::clone(&self.context.signal);
+        let clock = Arc::clone(&self.context.clock);
         let done = Arc::new(AtomicBool::new(false));
         let completion = Arc::clone(&done);
         let thread = thread::Builder::new()
@@ -692,7 +693,8 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
                     signal: &signal,
                     done: &completion,
                 };
-                MediaProducer::new(&storage).run_maintenance_files(files, now, || signal.stopped())
+                MediaProducer::new(&storage)
+                    .run_maintenance_files(files, now, &|| clock(), || signal.stopped())
             })?;
         self.file_worker = Some(FileWorker {
             writer_round_end,

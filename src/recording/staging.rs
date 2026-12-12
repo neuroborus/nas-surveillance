@@ -337,6 +337,11 @@ impl PartStager {
         {
             return Err(StageError::InvalidReservation.into());
         }
+        if let RecordingStart::OwnedPreview(preview) = request.start
+            && (preview.epoch != recording.session() || preview.trigger_ns != trigger_ns)
+        {
+            return Err(StageError::InvalidReservation.into());
+        }
         let allocation = producer.reserve_handoff(request.start, request.limits, request.now_ms)?;
         let mut grant = producer.open_handoff_writer(allocation.media)?;
         let header = archive_layout(allocation, request.limits).header(

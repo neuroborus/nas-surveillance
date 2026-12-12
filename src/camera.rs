@@ -481,6 +481,8 @@ pub enum SyntheticVideoCuts {
 pub struct SyntheticInput {
     pub video: SyntheticTrack,
     pub audio: SyntheticTrack,
+    /// Extend the first synthetic microphone outage before reopening.
+    pub audio_reopen_delay: Duration,
     pub vaapi: SyntheticVaapi,
     pub audio_clock_ppm: i32,
     /// Offset alternate flash and tone onsets for the hosted A/V fixture.
@@ -589,6 +591,7 @@ impl<'a> Capture<'a> {
         cancelled: Arc<AtomicBool>,
     ) -> Result<CaptureSession, CaptureError> {
         if !(-5_000..=5_000).contains(&input.audio_clock_ppm)
+            || input.audio_reopen_delay > Duration::from_secs(3600)
             || input.second_video_flash_at.is_some_and(|start| {
                 !input.single_video_flash
                     || start <= Duration::from_millis(1550)
@@ -1574,9 +1577,14 @@ impl Worker {
             // Report the outage before reaping. If kernel I/O still holds
             // the child, keep ownership and defer reopening the device.
             drop(child);
-            self.wait_until(
-                Instant::now() + Duration::from_millis(REOPEN_BACKOFF_MS[usize::from(reopen)]),
-            );
+            let mut delay = Duration::from_millis(REOPEN_BACKOFF_MS[usize::from(reopen)]);
+            if source == Source::Microphone
+                && generation == 1
+                && let Some(input) = self.synthetic
+            {
+                delay += input.audio_reopen_delay;
+            }
+            self.wait_until(Instant::now() + delay);
             reopen += 1;
         }
     }

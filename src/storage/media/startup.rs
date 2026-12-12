@@ -180,6 +180,7 @@ struct Replay {
     attempt_time: Option<i64>,
     attempt_budget: Sweep,
     previews: Sweep,
+    owned_credit_restored: bool,
     preview_cleanup: Sweep,
     writers: Sweep,
 }
@@ -206,6 +207,9 @@ impl Replay {
                 })?;
                 check_replay_cancelled(cancelled)?;
                 owner.recover_notice_retry()?;
+                if recovery.is_none() {
+                    restore_owned_credit(owner, cancelled)?;
+                }
                 (false, Publications)
             }
             Publications => (
@@ -243,15 +247,22 @@ impl Replay {
                 maintenance_page(owner, Maintenance::Intents, 0, cancelled)?,
                 Previews,
             ),
-            Previews => (
-                reconcile_preview_page(
-                    owner,
-                    &mut self.previews,
-                    recovery.expect("prepared preview resolver"),
-                    cancelled,
-                )?,
-                Cleanup,
-            ),
+            Previews => {
+                if !self.owned_credit_restored {
+                    restore_owned_credit(owner, cancelled)?;
+                    self.owned_credit_restored = true;
+                }
+                (
+                    reconcile_preview_page(
+                        owner,
+                        &mut self.previews,
+                        super::owned_preview::PreviewClock::new(wall_time_ms()?),
+                        recovery.expect("prepared preview resolver"),
+                        cancelled,
+                    )?,
+                    Cleanup,
+                )
+            }
             Cleanup => (
                 preview_cleanup_page(owner, &mut self.preview_cleanup, cancelled)?,
                 if recovery.is_some() {
@@ -278,6 +289,7 @@ impl Replay {
                     // scheduler retries until producer replay completes.
                     store.defer_producer_recovery = matches!(next, Previews);
                     if matches!(next, Complete) {
+                        store.defer_owned_preview_replay = false;
                         if matches!(self.phase, Writers) && store.writer_recovery_through != 0 {
                             store.writer_retries = Some(Sweep::default());
                         }
@@ -290,6 +302,18 @@ impl Replay {
         }
         Ok(())
     }
+}
+
+fn restore_owned_credit(
+    owner: &mut Owner<'_>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    check_replay_cancelled(cancelled)?;
+    let credit = owner.access(MediaStorage::select_owned_preview_credit)?;
+    if let Some(credit) = credit {
+        credit.restore(&|| check_replay_cancelled(cancelled))?;
+    }
+    Ok(())
 }
 
 fn check_replay_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), MediaError> {
@@ -379,7 +403,18 @@ fn maintenance_page(
     cancelled: &impl Fn() -> bool,
 ) -> Result<bool, MediaError> {
     let (more, files) = owner.access(|store| store.delivery_maintenance(category, now))?;
-    owner.run_maintenance_files(files, now, cancelled)?;
+    owner.run_maintenance_files(
+        files,
+        now,
+        &|| {
+            if matches!(category, Maintenance::Publications) {
+                wall_time_ms()
+            } else {
+                Ok(now)
+            }
+        },
+        cancelled,
+    )?;
     Ok(more)
 }
 
@@ -405,17 +440,18 @@ fn recording_credit_page(
 
 pub(super) fn reconcile_previews(
     store: &mut MediaStorage,
+    clock: super::owned_preview::PreviewClock,
     mut recovery: impl FnMut(IncidentId, Option<MediaId>) -> PreviewRecovery,
 ) -> Result<(), MediaError> {
     let mut owner = Owner::Local(store);
     let mut previews = Sweep::default();
-    while reconcile_preview_page(&mut owner, &mut previews, &mut recovery, &|| false)? {}
+    while reconcile_preview_page(&mut owner, &mut previews, clock, &mut recovery, &|| false)? {}
     let mut cleanup = Sweep::default();
     while preview_cleanup_page(&mut owner, &mut cleanup, &|| false)? {}
     Ok(())
 }
 
-fn preview_cleanup_page(
+pub(super) fn preview_cleanup_page(
     owner: &mut Owner<'_>,
     sweep: &mut Sweep,
     cancelled: &impl Fn() -> bool,
@@ -428,7 +464,7 @@ fn preview_cleanup_page(
         .into_iter()
         .map(|(id, phase)| FileCandidate::Preview(id, phase))
         .collect();
-    owner.run_maintenance_files(files, 0, cancelled)?;
+    owner.run_maintenance_files(files, 0, &|| Ok(0), cancelled)?;
     *sweep = next;
     Ok(more)
 }
@@ -436,7 +472,9 @@ fn preview_cleanup_page(
 enum PreviewSelection {
     Skip,
     Classify(Option<MediaId>, Option<super::FileOperation>),
-    Verify(MediaId, super::SourceClaim, u64, super::FileOperation),
+    Verify(MediaId, super::SourceClaim, u64, bool, super::FileOperation),
+    OwnedPublication(MediaId),
+    OwnedUnbound,
 }
 
 impl MediaStorage {
@@ -450,20 +488,31 @@ impl MediaStorage {
             .storage
             .db
             .prepare_cached(
-                "SELECT m.id, m.phase FROM (SELECT ?1 AS incident) i
+                "SELECT m.id, m.phase, r.incident IS NOT NULL FROM (SELECT ?1 AS incident) i
              LEFT JOIN media m ON m.spool_incident = i.incident AND m.automatic_preview = 1
+             LEFT JOIN owned_preview_requests r ON r.incident = i.incident
              WHERE EXISTS (SELECT 1 FROM pending_preview_intents p WHERE p.incident = i.incident)",
             )?
             .query_row([incident.0], |row| {
                 Ok((
                     row.get::<_, Option<i64>>(0)?.map(MediaId),
                     row.get::<_, Option<String>>(1)?,
+                    row.get::<_, bool>(2)?,
                 ))
             })
             .optional()?;
-        let Some((id, phase)) = pending else {
+        let Some((id, phase, owned)) = pending else {
             return Ok(PreviewSelection::Skip);
         };
+        if owned {
+            match (id, phase.as_deref()) {
+                (Some(id), Some("publishing")) => {
+                    return Ok(PreviewSelection::OwnedPublication(id));
+                }
+                (_, Some("ready")) => {}
+                _ => return Ok(PreviewSelection::OwnedUnbound),
+            }
+        }
         let Some(id) = id else {
             return Ok(PreviewSelection::Classify(None, None));
         };
@@ -478,6 +527,7 @@ impl MediaStorage {
                 id,
                 self.source_claim(&media),
                 media.source_bytes,
+                owned,
                 fence,
             ))
         } else {
@@ -489,6 +539,7 @@ impl MediaStorage {
 fn reconcile_preview_page(
     owner: &mut Owner<'_>,
     sweep: &mut Sweep,
+    clock: super::owned_preview::PreviewClock,
     recovery: &mut PreviewResolver<'_>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<bool, MediaError> {
@@ -510,6 +561,30 @@ fn reconcile_preview_page(
         })?;
         match selected {
             PreviewSelection::Skip => {}
+            PreviewSelection::OwnedUnbound => owner.access(|store| {
+                check()?;
+                store.expire_unbound_preview(incident, clock.now())
+            })?,
+            PreviewSelection::OwnedPublication(id) => {
+                let file = owner.access(|store| {
+                    check()?;
+                    store.select_publication_replay(id, clock, true)
+                });
+                let result = file.and_then(|file| owner.run_file_transition_checked(file, &check));
+                if let Err(error) = result {
+                    check()?;
+                    if error != MediaError::Unavailable {
+                        owner.access(|store| {
+                            store.record_recovery_failure(
+                                id,
+                                RecoveryTransition::Publication,
+                                error,
+                            );
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
             PreviewSelection::Classify(id, _fence) => {
                 check()?;
                 if recovery(incident, id) == PreviewRecovery::Unrecoverable {
@@ -519,7 +594,7 @@ fn reconcile_preview_page(
                     })?;
                 }
             }
-            PreviewSelection::Verify(id, source, bytes, _fence) => {
+            PreviewSelection::Verify(id, source, bytes, owned, _fence) => {
                 let outcome = if source.has_malformed_identity() {
                     Ok(None)
                 } else {
@@ -535,6 +610,15 @@ fn reconcile_preview_page(
                         Ok(Some(_)) => store
                             .recovery_failures
                             .retain(|failure| failure.media != id),
+                        Ok(None) if owned => {
+                            match store.eligible_owned_preview(incident, clock.now()) {
+                                Ok(()) => {
+                                    store.commit_preview_failure(incident, "unrecoverable", true)?
+                                }
+                                Err(MediaError::Unavailable) => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
                         Ok(None) => store.record_preview_failure(incident, "unrecoverable")?,
                         Err(error) => store.record_recovery_failure(
                             id,

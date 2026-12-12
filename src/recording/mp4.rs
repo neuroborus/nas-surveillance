@@ -9,7 +9,9 @@ use std::{
 };
 
 use super::publication::{Format, Fragment};
-use crate::encoding::{AAC_SAMPLES, CLOCK, Packet, Pes, STREAM_PID, TS_SIZE, adts_length, unwrap};
+use crate::encoding::{
+    AAC_SAMPLES, CLOCK, Packet, Pes, STREAM_PID, TS_SIZE, adts_length, nanos, unwrap,
+};
 
 const NS: i64 = 1_000_000_000;
 const MOVIE_CLOCK: u32 = 1_000_000;
@@ -35,12 +37,12 @@ pub(super) struct Selection<'a> {
     earlier_cut: Option<i64>,
 }
 
-fn scale(value: i64, numerator: i64, denominator: i64) -> i64 {
+pub(super) fn scale(value: i64, numerator: i64, denominator: i64) -> i64 {
     ((i128::from(value) * i128::from(numerator) + i128::from(denominator / 2))
         .div_euclid(i128::from(denominator))) as i64
 }
 
-fn ceil_scale(value: i64, numerator: i64, denominator: i64) -> i64 {
+pub(super) fn ceil_scale(value: i64, numerator: i64, denominator: i64) -> i64 {
     ((i128::from(value) * i128::from(numerator) + i128::from(denominator - 1))
         .div_euclid(i128::from(denominator))) as i64
 }
@@ -69,6 +71,101 @@ fn closed_cut(unit: Unit<'_>) -> Option<i64> {
 
 fn sample_limit(origin: i64, duration: i64, rate: i64) -> i64 {
     origin + (i128::from(duration) * i128::from(rate) / i128::from(NS)) as i64
+}
+
+/// A contiguous decode prefix, including the pictures before the trigger
+/// that the decoder needs. The encoder drops those pictures after decoding.
+pub(super) struct PreviewVideo<'a> {
+    pub source: Selection<'a>,
+    pub skip: i64,
+    pub frames: i64,
+    pub fps: i64,
+    pub first_ns: i64,
+}
+
+impl<'a> PreviewVideo<'a> {
+    pub fn select(fragments: &'a [Fragment], window: &Range<i64>) -> Option<Self> {
+        let first = fragments
+            .iter()
+            .filter(|fragment| fragment.video())
+            .find(|fragment| {
+                let Format::Video { fps, frames, .. } = fragment.format else {
+                    unreachable!()
+                };
+                let fps = i64::from(fps);
+                let start = scale(fragment.start, fps, NS);
+                (start..start + i64::from(frames)).contains(&frame_at_or_after(window.start, fps))
+            })?;
+        let Format::Video {
+            fps, width, height, ..
+        } = first.format
+        else {
+            unreachable!()
+        };
+        let cadence = i64::from(fps);
+        let decode_start = scale(first.start, cadence, NS);
+        let target = frame_at_or_after(window.start, cadence);
+        let limit = frame_at_or_after(window.end, cadence);
+        let mut tail = decode_start;
+        let mut video = Vec::new();
+        for fragment in fragments
+            .iter()
+            .filter(|f| f.video() && f.start >= first.start)
+        {
+            let Format::Video {
+                fps: rate,
+                width: w,
+                height: h,
+                frames,
+            } = fragment.format
+            else {
+                unreachable!()
+            };
+            let start = scale(fragment.start, cadence, NS);
+            if start < tail {
+                continue;
+            }
+            if start != tail || (rate, w, h) != (fps, width, height) || start >= limit {
+                break;
+            }
+            let count = i64::from(frames).min(limit - start);
+            video.push(Unit {
+                fragment,
+                tick: start,
+                count: count as u32,
+            });
+            tail += count;
+        }
+        if tail <= target {
+            return None;
+        }
+        let end_ns = scale(tail, NS, cadence);
+        Some(Self {
+            source: Selection {
+                video,
+                audio: Vec::new(),
+                video_origin: video_tick(decode_start, fps),
+                audio_origin: 0,
+                video_end: video_tick(tail, fps),
+                audio_end: 0,
+                start_ns: first.start,
+                end_ns,
+                cut_ns: end_ns,
+                earlier_cut: None,
+            },
+            skip: target - decode_start,
+            frames: tail - target,
+            fps: cadence,
+            first_ns: nanos(target, cadence),
+        })
+    }
+}
+
+// Capture truncates frame times to integer nanoseconds. Compare to the same
+// grid so a trigger exactly on a stored picture retains that picture.
+fn frame_at_or_after(at: i64, fps: i64) -> i64 {
+    let frame = scale(at, fps, NS);
+    frame + i64::from(nanos(frame, fps) < at)
 }
 
 impl<'a> Selection<'a> {
@@ -412,16 +509,17 @@ fn read_sample_run(
     Ok(payload)
 }
 
-struct Output<W> {
+struct Output<W, C> {
     file: W,
     remaining: u64,
     deadline: Instant,
     sequence: u32,
+    cancelled: C,
 }
 
-impl<W: Write> Output<W> {
+impl<W: Write, C: Fn() -> bool> Output<W, C> {
     fn append(&mut self, data: &[u8]) -> Result<()> {
-        if Instant::now() >= self.deadline {
+        if (self.cancelled)() || Instant::now() >= self.deadline {
             return Err(WriteError::Timeout);
         }
         self.remaining = self
@@ -802,11 +900,23 @@ pub(super) fn write(
     bytes: u64,
     deadline: Instant,
 ) -> Result<()> {
+    write_checked(selection, media, file, bytes, deadline, || false)
+}
+
+pub(super) fn write_checked(
+    selection: &Selection<'_>,
+    media: &mut (impl Read + Seek),
+    file: impl Write,
+    bytes: u64,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
     let mut output = Output {
         file,
         remaining: bytes,
         deadline,
         sequence: 1,
+        cancelled,
     };
     let first = selection.video[0];
     let Format::Video {

@@ -28,6 +28,9 @@ use crate::{
     },
 };
 
+mod preview;
+pub use preview::descriptor as preview_engine;
+
 const SECOND: i64 = 1_000_000_000;
 const BASE_JOB_SECONDS: u64 = 120;
 const MAX_EXTRA_JOB_SECONDS: u64 = 1680;
@@ -478,31 +481,10 @@ impl Replay {
             return Err(PublicationError::InvalidJournal);
         }
 
-        let mut fragments = Vec::new();
-        let mut offset = 0;
-        let mut interrupted = None;
-        while read_line(&mut reader, &mut line)? {
-            let mut fields = line.split_ascii_whitespace();
-            if fields.next() != Some("intent") || fragments.len() == layout.fragment_limit {
-                return Err(PublicationError::InvalidJournal);
-            }
-            let fragment = Fragment::intent(&mut fields)?;
-            if fragment.offset != offset {
-                return Err(PublicationError::InvalidJournal);
-            }
-            if !read_line(&mut reader, &mut line)? {
-                interrupted = Some(fragment.start..fragment.end);
-                break;
-            }
-            if line.trim_end() != format!("commit {offset}") {
-                return Err(PublicationError::InvalidJournal);
-            }
-            offset = offset
-                .checked_add(fragment.bytes)
-                .filter(|end| *end <= media_len)
-                .ok_or(PublicationError::InvalidJournal)?;
-            fragments.push(fragment);
-        }
+        let JournalPrefix {
+            mut fragments,
+            interrupted,
+        } = JournalPrefix::read(reader, media_len, layout.fragment_limit)?;
         fragments.sort_by_key(|fragment| (fragment.start, fragment.offset));
 
         let mut staging_loss = None;
@@ -569,6 +551,51 @@ impl Replay {
             unknown_end,
             media,
             staging_free,
+        })
+    }
+}
+
+/// Parse intent/commit records from local staging or an admitted descriptor.
+struct JournalPrefix {
+    fragments: Vec<Fragment>,
+    interrupted: Option<Range<i64>>,
+}
+
+impl JournalPrefix {
+    fn read(
+        mut reader: impl BufRead,
+        media_len: u64,
+        fragment_limit: usize,
+    ) -> Result<Self, PublicationError> {
+        let mut line = String::new();
+        let mut fragments = Vec::new();
+        let mut offset = 0;
+        let mut interrupted = None;
+        while read_line(&mut reader, &mut line)? {
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next() != Some("intent") || fragments.len() == fragment_limit {
+                return Err(PublicationError::InvalidJournal);
+            }
+            let fragment = Fragment::intent(&mut fields)?;
+            if fragment.offset != offset {
+                return Err(PublicationError::InvalidJournal);
+            }
+            if !read_line(&mut reader, &mut line)? {
+                interrupted = Some(fragment.start..fragment.end);
+                break;
+            }
+            if line.trim_end() != format!("commit {offset}") {
+                return Err(PublicationError::InvalidJournal);
+            }
+            offset = offset
+                .checked_add(fragment.bytes)
+                .filter(|end| *end <= media_len)
+                .ok_or(PublicationError::InvalidJournal)?;
+            fragments.push(fragment);
+        }
+        Ok(Self {
+            fragments,
+            interrupted,
         })
     }
 }

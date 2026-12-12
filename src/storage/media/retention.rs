@@ -130,12 +130,46 @@ impl MediaStorage {
         Ok(self.select_file_transition(media, RecoveryTransition::Retirement))
     }
 
+    pub(super) fn select_maintenance_retirement(
+        &mut self,
+        id: MediaId,
+        now_ms: i64,
+        start: bool,
+    ) -> Result<super::FileTransition, MediaError> {
+        if start {
+            match self.get(id, "ready") {
+                Ok(media)
+                    if media.archive_pinned
+                        && !media.pin_archive
+                        && media
+                            .closed_ms
+                            .is_some_and(|closed| closed > self.delivery_age_cutoff(now_ms)) =>
+                {
+                    self.require_idle_writer(id)?;
+                    if self.is_leased(id) {
+                        return Err(MediaError::Unavailable);
+                    }
+                    return Ok(self
+                        .select_file_transition(media, RecoveryTransition::ArchivePreviewCleanup));
+                }
+                Ok(_) | Err(MediaError::Unavailable) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.select_retirement_file(id, now_ms, start)
+    }
+
     pub(super) fn select_retirement(&mut self, id: MediaId, now_ms: i64) -> Result<(), MediaError> {
         let cutoff = self.delivery_age_cutoff(now_ms);
         let tx = self.storage.db.transaction()?;
         let selected = tx
             .query_row(
-                "UPDATE media SET phase = 'deleting' WHERE id = ?1 AND automatic_preview = 0 AND (
+                "UPDATE media SET phase = 'deleting' WHERE id = ?1 AND automatic_preview = 0
+                 AND NOT EXISTS (
+                     SELECT 1 FROM event_parts p JOIN archive_preview_holds r ON r.incident = p.incident_id
+                     WHERE p.id = media.part
+                       AND media.handoff = 1 AND media.replay_source_bytes > 0
+                 ) AND (
                  phase = 'writing' OR (phase = 'ready' AND (
                      (part IS NOT NULL AND closed_ms <= ?2) OR
                      (part IS NULL AND NOT EXISTS (
@@ -199,6 +233,7 @@ impl MediaStorage {
                 tx.execute(
                     "DELETE FROM preview_intents WHERE incident = ?1
                        AND job IS NULL AND failure IS NULL AND route_revoked = 0 AND notice_pending = 0
+                       AND NOT EXISTS (SELECT 1 FROM owned_preview_requests WHERE incident = ?1)
                        AND NOT EXISTS (SELECT 1 FROM event_parts WHERE incident_id = ?1)
                        AND NOT EXISTS (SELECT 1 FROM media WHERE spool_incident = ?1)
                        AND NOT EXISTS (SELECT 1 FROM media_jobs WHERE incident_key = ?1)",
@@ -244,7 +279,7 @@ impl MediaStorage {
         let (page, more) = self.retirement_candidates(category, now_ms)?;
         for id in page {
             let start = !matches!(category, RetirementPage::Deleting);
-            let result = match self.select_retirement_file(id, now_ms, start) {
+            let result = match self.select_maintenance_retirement(id, now_ms, start) {
                 Ok(file) => super::producer::Owner::Local(self).run_file_transition(file),
                 Err(MediaError::Unavailable) => continue,
                 Err(error) => Err(error),
@@ -275,14 +310,19 @@ impl MediaStorage {
         let page = self.cleanup.archive.page(
             &self.storage.db,
             LAST_MEDIA,
-            "SELECT id, closed_ms FROM media INDEXED BY media_archive_ready
+            "SELECT id, closed_ms, archive_preview_pinned AND NOT EXISTS (
+                 SELECT 1 FROM event_parts p JOIN archive_preview_holds r ON r.incident = p.incident_id
+                 WHERE p.id = media.part
+             ) FROM media INDEXED BY media_archive_ready
              WHERE phase = 'ready' AND part IS NOT NULL AND id > ? AND id <= ?
              ORDER BY id LIMIT ?",
-            |row| row.get::<_, Option<i64>>(1),
+            |row| Ok((row.get::<_, Option<i64>>(1)?, row.get::<_, bool>(2)?)),
         )?;
         Ok(page
             .into_iter()
-            .filter_map(|(id, closed)| closed.filter(|&time| time <= cutoff).map(|_| MediaId(id)))
+            .filter_map(|(id, (closed, cleanup))| {
+                (cleanup || closed.is_some_and(|time| time <= cutoff)).then_some(MediaId(id))
+            })
             .collect())
     }
 

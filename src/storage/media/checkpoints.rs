@@ -204,7 +204,7 @@ impl MediaStorage {
         let claim = self.source_claim(&media);
         let deadline = Instant::now() + self.lease_time;
         let deadline_ms = now_ms.saturating_add(self.lease_time.as_millis() as i64);
-        let expires_at = source.closed_ms.saturating_add(self.retention_ms);
+        let expires_at = source.expires_ms;
         let binding =
             bind_route(source.route, deadline, expires_at).ok_or(MediaError::Unavailable)?;
 
@@ -604,12 +604,14 @@ impl MediaStorage {
     ) -> Result<(), MediaError> {
         let cutoff = self.delivery_age_cutoff(now_ms);
         let tx = self.storage.db.transaction()?;
-        let (count, open, sealed, route, closed_ms, revoked) = tx.query_row(
+        let (count, open, sealed, route, closed_ms, revoked, owned_expiry) = tx.query_row(
             "SELECT j.attempt_count, EXISTS (SELECT 1 FROM pending_media_jobs p WHERE p.id = j.id),
                     j.manifest_sealed, j.route, m.closed_ms,
                     EXISTS (SELECT 1 FROM delivery_route_policy p
-                            WHERE p.route = j.route AND j.id <= p.revoked_job)
-             FROM media_jobs j LEFT JOIN media m ON m.id = j.media WHERE j.id = ?",
+                            WHERE p.route = j.route AND j.id <= p.revoked_job),
+                    CASE WHEN m.owned_preview = 1 THEN coalesce(r.expires_ms, 9223372036854775807) END
+             FROM media_jobs j LEFT JOIN media m ON m.id = j.media
+             LEFT JOIN owned_preview_requests r ON m.spool_incident = r.incident WHERE j.id = ?",
             [active.job.0],
             |row| {
                 Ok((
@@ -619,10 +621,14 @@ impl MediaStorage {
                     RouteId(row.get::<_, i64>(3)? as u64),
                     row.get::<_, Option<i64>>(4)?,
                     row.get::<_, bool>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
                 ))
             },
         )?;
-        let elapsed = closed_ms.is_some_and(|closed| closed <= cutoff);
+        let elapsed = owned_expiry.map_or_else(
+            || closed_ms.is_some_and(|closed| closed <= cutoff),
+            |expiry| expiry <= now_ms,
+        );
         let expiry = if elapsed {
             Some("retention")
         } else {
