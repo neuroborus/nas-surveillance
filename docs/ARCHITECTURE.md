@@ -9,7 +9,7 @@ and Ubuntu runtime with non-root Compose and scoped mounts.
 The synthetic driver is callable in process. The executable and HOST acceptance are pending.
 Schema v12 adds live-preview metadata after v11 production rollover.
 Hosted transfer workspaces share the checked spool budget. The checked runtime
-owns capture and rollover. The live preview producer awaits runtime activation.
+owns capture and rollover. Startup reconciles live preview inputs before worker activation.
 [Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
@@ -365,12 +365,12 @@ Idle checked spool handles are weak. Admitted workspaces retain custody through
 cleanup. The optional Telegram adapter exposes its shared client after spool replay.
 Shutdown stops new lookups and retains live proofs through receipt settlement.
 
-At `Complete`, the store admits live preview production and surveillance follows
-saved intent. Surveillance, snapshots and clips validate the reopened scratch
-descriptor before custody, allocation and device open. Startup classifies writers
-through its prepare-time cutoff. Shared maintenance retries deferred writers in
-bounded pages even in capture-only operation. The live publisher selects post-cutoff
-grants. A fresh writer rechecks admission after acquiring the SQLite write lock.
+Before `Complete`, startup replays writers through the prepare-time cutoff, then
+closes interrupted live preview windows and checks saved pairs in bounded pages.
+Verified pairs restore placement credit against existing spool charges. Partial
+pairs keep custody and defer retry. At `Complete`, surveillance follows saved intent.
+Surveillance, snapshots and clips verify scratch before device access. Maintenance retries
+deferred writers in bounded pages. Fresh writers recheck admission under the SQLite write lock.
 Rollback, cancellation and fatal failure fence effects before joining workers and
 releasing custody. Accepted writes settle and saved intent survives. Terminal
 polling loss marks transport unavailable and leaves capture and delivery active.
@@ -800,8 +800,8 @@ full A/V span. The fixed stop survives seal and retry.
 One cut interval stays in byte-bounded history through a deferred slot wait
 and successor claim retries. The successor resumes the incident at the committed
 floor. Publication frees the writer slot and retains the prefix charge through
-expiry until disposition. Startup replays legacy writers. After startup, the
-publisher resumes service writers and reports replay pressure. Shutdown preserves
+expiry until disposition. The publisher resumes service writers after startup.
+Pair descriptors close before unlink, sync and charge release. Shutdown preserves
 guarded checkpoints and gives pending stop writes bounded retries on SQLite contention.
 [Publication coverage](TESTING.md#synthetic-media-gate) ·
 [Owned preview fixtures and source receipts](TESTING.md#bounded-startup-replay)

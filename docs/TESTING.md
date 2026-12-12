@@ -749,11 +749,11 @@ fixed HOST schedules, executable signals and reaping, and package/trace proofs.
 
 ### Bounded startup replay
 
-Startup fixtures cover workspace and notice recovery, committed routes, replay pages,
-stable IDs and fatal errors during cancellation. At full spool, v10 replay dispatches
-earlier ready work while owned credit refresh stalls. Blocked output stays charged and
-ineligible until reopen verifies claims and settles accounting.
-Scheduler and delivery worker panics under the store mutex stay primary over replay poison errors.
+Startup fixtures cover recovery, replay pages, stable IDs and delivery panic precedence.
+At full spool, v10 replay dispatches ready work and keeps blocked output charged.
+Live preview fixtures cover skipped pages, owner-lock cancellation, writer fencing,
+no-prefix disposition, expiry and placement credit. They cover partial pairs below the
+admission floor, detached audio drain, saved cuts, claim changes and successor allowances.
 
 #### Interrupted archive writers
 

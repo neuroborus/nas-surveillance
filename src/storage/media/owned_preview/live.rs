@@ -54,6 +54,12 @@ impl LivePair {
         ) else {
             return Ok(None);
         };
+        #[cfg(test)]
+        VERIFY_PAIR.with(|pause| {
+            if let Some(pause) = pause.take() {
+                pause();
+            }
+        });
         let source_stat = source.metadata()?;
         let journal_stat = journal.metadata()?;
         if source_stat.nlink() != 1
@@ -663,6 +669,126 @@ impl Owner<'_> {
     }
 }
 
+pub(in crate::storage::media) fn reconcile_page(
+    owner: &mut Owner<'_>,
+    sweep: &mut Sweep,
+    cancelled: &impl Fn() -> bool,
+) -> Result<bool, MediaError> {
+    let check = || {
+        if cancelled() {
+            Err(MediaError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    let mut next = *sweep;
+    let page = owner.access(|store| {
+        check()?;
+        // Feed every visited ID to the sweep, including skipped requests.
+        next.page(
+            &store.storage.db,
+            "SELECT coalesce(max(incident), 0) FROM owned_preview_requests",
+            "WITH page AS MATERIALIZED (
+                SELECT incident, epoch, capture_generation, closed_ns
+                FROM owned_preview_requests
+                WHERE incident > ? AND incident <= ? ORDER BY incident LIMIT ?
+            )
+            SELECT incident, epoch,
+                capture_generation IS NOT NULL,
+                closed_ns IS NULL OR EXISTS (
+                    SELECT 1 FROM live_preview_ranges l WHERE l.incident = r.incident
+                ),
+                EXISTS (SELECT 1 FROM live_preview_reservations s WHERE s.incident = r.incident),
+                EXISTS (SELECT 1 FROM live_preview_handoffs h WHERE h.incident = r.incident)
+            FROM page r ORDER BY incident",
+            |row| {
+                let live: bool = row.get(2)?;
+                let open_or_pinned: bool = row.get(3)?;
+                let reserved: bool = row.get(4)?;
+                let allowance: bool = row.get(5)?;
+                let epoch = row.get::<_, i64>(1)?;
+                Ok((live && (open_or_pinned || reserved || allowance))
+                    .then_some((epoch, reserved, allowance)))
+            },
+        )
+    })?;
+    let now = wall_time_ms()?;
+    for (incident, work) in page {
+        let Some((epoch, reserved, allowance)) = work else {
+            continue;
+        };
+        check()?;
+        let incident = IncidentId(incident);
+        let (declaration, pair) = owner.access(|store| {
+            check()?;
+            let declaration = store.preview_declaration(incident)?;
+            if declaration.closed_ns.is_none() {
+                let request = declaration.request;
+                let at = request
+                    .clock_ns
+                    .saturating_add(
+                        now.saturating_sub(request.clock_ms)
+                            .saturating_mul(1_000_000),
+                    )
+                    .clamp(request.trigger_ns, request.end_ns);
+                store.close_preview_window(incident, SessionId::restore(epoch), at, true, None)?;
+            }
+            let pair = store.live_pair(incident, &declaration);
+            Ok((declaration, pair))
+        })?;
+        // The pool restored both charges before replay. Validate descriptor
+        // bindings here without allocating or releasing unfinished custody.
+        let mut deferred = allowance;
+        match owner.access(|store| store.live_checkpoints(incident)) {
+            Ok((checkpoints, fenced, pending, _)) => {
+                deferred |= pending || !fenced;
+                for checkpoint in checkpoints
+                    .into_iter()
+                    .filter(|c| c.saved_selection.is_some())
+                {
+                    check()?;
+                    match checkpoint.open(&check) {
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(MediaError::File | MediaError::Unavailable) => {
+                            deferred = true
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Err(MediaError::File | MediaError::Pressure | MediaError::Unavailable) => {
+                deferred = true
+            }
+            Err(error) => return Err(error),
+        }
+        if reserved {
+            if let Some(checked) = &declaration.input {
+                match pair.open(checked, &check) {
+                    Ok(Some((source, journal))) => {
+                        owner.credit_live_pair(incident, &source, &journal)?
+                    }
+                    Ok(None) | Err(MediaError::File | MediaError::Unavailable) => deferred = true,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                deferred = true;
+            }
+        }
+        if deferred {
+            owner.access(|store| {
+                check()?;
+                store.storage.db.execute(
+                    "UPDATE owned_preview_requests SET retry_ms = max(retry_ms, ?2) WHERE incident = ?1",
+                    (incident.0, now.saturating_add(100)),
+                )?;
+                Ok(())
+            })?;
+        }
+    }
+    *sweep = next;
+    Ok(sweep.more())
+}
+
 impl MediaProducer<'_> {
     /// One cancellable preview turn. Deferred work stays under its original
     /// request identity and cannot monopolize the worker on retry.
@@ -913,9 +1039,290 @@ impl Owner<'_> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static VERIFY_PAIR: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::media::tests::Fixture;
+
+    #[test]
+    fn live_preview_replay_advances_over_skipped_requests() {
+        let fixture = Fixture::new();
+        let settings = fixture.settings("delivery_routes = [2001]");
+        let mut store = MediaStorage::open(&settings).unwrap();
+        let epoch = SessionId::restore(9);
+        let now = wall_time_ms().unwrap();
+        let request = OwnedPreviewRequest::live(&settings, epoch, 1, 0, 5_000_000_000, now);
+        for _ in 0..BATCH {
+            let part = store.start_owned_preview_incident(request).unwrap();
+            store
+                .close_owned_preview(part.incident, epoch, request.end_ns)
+                .unwrap();
+        }
+        let pending = store
+            .start_owned_preview_incident(request)
+            .unwrap()
+            .incident;
+        let mut sweep = Sweep::default();
+        assert!(reconcile_page(&mut Owner::Local(&mut store), &mut sweep, &|| false).unwrap());
+        assert_eq!(sweep.after, pending.0 - 1);
+        assert!(
+            store
+                .preview_declaration(pending)
+                .unwrap()
+                .closed_ns
+                .is_none()
+        );
+
+        let late = store
+            .start_owned_preview_incident(request)
+            .unwrap()
+            .incident;
+        assert!(!reconcile_page(&mut Owner::Local(&mut store), &mut sweep, &|| false).unwrap());
+        assert!(store.preview_declaration(pending).unwrap().interrupted);
+        assert!(store.preview_declaration(late).unwrap().closed_ns.is_none());
+    }
+
+    #[test]
+    fn live_preview_replay_rechecks_cancellation_under_owner_lock() {
+        use std::{cell::Cell, sync::mpsc::sync_channel, thread};
+
+        let fixture = Fixture::new();
+        let settings = fixture.settings("delivery_routes = [2001]");
+        let mut store = MediaStorage::open(&settings).unwrap();
+        let now = wall_time_ms().unwrap();
+        let request =
+            OwnedPreviewRequest::live(&settings, SessionId::restore(9), 1, 0, 5_000_000_000, now);
+        let incident = store
+            .start_owned_preview_incident(request)
+            .unwrap()
+            .incident;
+        let storage = Mutex::new(store);
+        let cancelled = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let (before_access, before_access_rx) = sync_channel(0);
+            let (owner_locked, owner_locked_rx) = sync_channel(0);
+            let storage = &storage;
+            let cancelled = &cancelled;
+            let worker = scope.spawn(move || {
+                let checks = Cell::new(0);
+                reconcile_page(&mut Owner::Shared(storage), &mut Sweep::default(), &|| {
+                    let stopped = cancelled.load(Ordering::Acquire);
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        // Pause after the unlocked per-request check reads false.
+                        before_access.send(()).unwrap();
+                        owner_locked_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                    stopped
+                })
+            });
+            before_access_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let guard = storage.lock().unwrap();
+            owner_locked.send(()).unwrap();
+            cancelled.store(true, Ordering::Release);
+            drop(guard);
+            assert_eq!(worker.join().unwrap(), Err(MediaError::Cancelled));
+        });
+        let (closed, expires, retry): (Option<i64>, Option<i64>, i64) = storage
+            .lock().unwrap().storage.db.query_row(
+                "SELECT closed_ns, expires_ms, retry_ms FROM owned_preview_requests WHERE incident = ?",
+                [incident.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+        assert_eq!((closed, expires, retry), (None, None, 0));
+    }
+
+    #[test]
+    fn live_preview_replay_defers_writer_fence_and_settles_checked_no_prefix() {
+        let fixture = Fixture::new();
+        let settings = Settings::parse(
+            &fixture
+                .settings_text("delivery_routes = [2001, 2002]")
+                .replace(
+                    "/run/surveillance/scratch",
+                    fixture.0.join("scratch").to_str().unwrap(),
+                ),
+        )
+        .unwrap();
+        let store = MediaStorage::open(&settings).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&settings.storage().scratch_path)
+            .unwrap();
+        let store = Mutex::new(store);
+        let epoch = SessionId::restore(9);
+        let now = wall_time_ms().unwrap();
+        let request = OwnedPreviewRequest::live(&settings, epoch, 1, 0, 5_000_000_000, now);
+        let allocation = MediaProducer::new(&store)
+            .reserve_service_handoff(
+                RecordingStart::OwnedPreview(request),
+                RecordingLimits {
+                    source: 4096,
+                    output: 4096,
+                    journal_fragments: 512,
+                    journal_terminal: 256,
+                },
+                now,
+            )
+            .unwrap();
+        let mut writer = MediaProducer::new(&store)
+            .open_handoff_writer(allocation.media)
+            .unwrap();
+        let (source, _, journal) = writer.files();
+        source.write_all(b"unusable video").unwrap();
+        journal.write_all(b"invalid archive journal").unwrap();
+        source.sync_all().unwrap();
+        journal.sync_all().unwrap();
+        writer.commit_prefixes().unwrap();
+        drop(writer);
+        let incident = allocation.part.incident;
+        {
+            let mut store = store.lock().unwrap();
+            let (checkpoints, _, _, _) = store.live_checkpoints(incident).unwrap();
+            store
+                .pin_live_ranges(
+                    incident,
+                    1,
+                    &checkpoints,
+                    vec![Some(engine::Contribution {
+                        source: 0..1,
+                        journal: 1..2,
+                        coverage: 0..1,
+                        records: vec![1; 56],
+                    })],
+                )
+                .unwrap();
+        }
+        store
+            .lock()
+            .unwrap()
+            .storage
+            .db
+            .execute(
+                "UPDATE media SET handoff_pending = 2, handoff_guard_generation = 1 WHERE id = ?",
+                [allocation.media.0],
+            )
+            .unwrap();
+        drop(store);
+        let mut replay =
+            MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap())
+                .unwrap()
+                .startup_replay();
+        assert_eq!(
+            replay.advance_durable(|| true).unwrap(),
+            StartupProgress::Cancelled
+        );
+        drop(replay);
+        let mut replay =
+            MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap())
+                .unwrap()
+                .startup_replay();
+        let store = replay.shared_storage();
+        let producer = MediaProducer::new(&store);
+        let stop = AtomicBool::new(false);
+        assert!(!producer.advance_live_preview(&stop).unwrap());
+        while replay.advance_durable(|| false).unwrap() != StartupProgress::Complete {}
+        {
+            let store = store.lock().unwrap();
+            let (pins, grants, retry): (u64, u64, i64) = store.storage.db.query_row(
+                "SELECT (SELECT count(*) FROM live_preview_ranges l WHERE l.incident = r.incident),
+                        (SELECT count(*) FROM live_preview_reservations s WHERE s.incident = r.incident),
+                        retry_ms FROM owned_preview_requests r WHERE incident = ?",
+                [incident.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!((pins, grants), (1, 0));
+            assert!(retry > now);
+            store
+                .storage
+                .db
+                .execute(
+                    "UPDATE owned_preview_requests SET retry_ms = 0 WHERE incident = ?",
+                    [incident.0],
+                )
+                .unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        assert!(!producer.advance_live_preview(&stop).unwrap());
+        stop.store(false, Ordering::Release);
+        assert!(producer.advance_live_preview(&stop).unwrap());
+        let guard = store.lock().unwrap();
+        assert!(
+            guard
+                .preview_declaration(incident)
+                .unwrap()
+                .closed_ns
+                .is_some()
+        );
+        assert!(MediaStorage::preview_eligible(&guard.storage.db, incident, now).unwrap());
+        guard.storage.db.execute(
+            "UPDATE media SET handoff_pending = 0, handoff_guard_generation = NULL WHERE id = ?",
+            [allocation.media.0],
+        ).unwrap();
+        guard
+            .storage
+            .db
+            .execute(
+                "UPDATE owned_preview_requests SET retry_ms = 0 WHERE incident = ?",
+                [incident.0],
+            )
+            .unwrap();
+        drop(guard);
+        assert!(producer.advance_live_preview(&stop).unwrap());
+        {
+            let store = store.lock().unwrap();
+            assert!(MediaStorage::preview_eligible(&store.storage.db, incident, now).unwrap());
+            assert_eq!(store.owned_allocation(incident).unwrap(), None);
+            store
+                .storage
+                .db
+                .execute(
+                    "UPDATE owned_preview_requests SET retry_ms = 0 WHERE incident = ?",
+                    [incident.0],
+                )
+                .unwrap();
+        }
+        let mut progress = crate::recording::RolloverReplay::default();
+        for _ in 0..4 {
+            let _ = crate::recording::publish_archive_service_turn(
+                &producer,
+                allocation.media,
+                &settings,
+                now,
+                &mut progress,
+                &stop,
+            );
+        }
+        let reconciliation = store
+            .lock()
+            .unwrap()
+            .storage
+            .db
+            .query_row(
+                "SELECT live_preview_reconciled FROM media WHERE id = ? AND phase = 'writing'",
+                [allocation.media.0],
+                |row| row.get::<_, Option<bool>>(0),
+            )
+            .unwrap();
+        assert_eq!(reconciliation, Some(false));
+        assert!(producer.advance_live_preview(&stop).unwrap());
+        producer.retire_at(allocation.media, now).unwrap();
+        let guard = store.lock().unwrap();
+        assert!(!MediaStorage::preview_eligible(&guard.storage.db, incident, now).unwrap());
+        assert_eq!(guard.owned_allocation(incident).unwrap(), None);
+        let failures: u64 = guard.storage.db.query_row(
+            "SELECT count(*) FROM preview_intents WHERE incident = ? AND failure = 'unrecoverable'",
+            [incident.0], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(failures, 2);
+    }
 
     #[test]
     fn live_preview_materializes_checked_pair_and_converts_once() {
@@ -999,5 +1406,585 @@ mod tests {
             assert_eq!(phase, "writing");
             assert_eq!(*allocation_id.get_or_insert(id), id);
         }
+    }
+
+    #[test]
+    fn checked_pair_replay_credits_placement_and_fences_cancelled_or_expired_work() {
+        let fixture = Fixture::new();
+        let settings = fixture.settings("delivery_routes = [2001]");
+        let mut store = MediaStorage::open(&settings).unwrap();
+        let now = wall_time_ms().unwrap();
+        let epoch = SessionId::restore(9);
+        let saved = OwnedPreviewRequest::live(&settings, epoch, 1, 0, 5_000_000_000, now);
+        let part = store.start_owned_preview_incident(saved).unwrap();
+        let incident = part.incident;
+        store
+            .close_owned_preview(incident, epoch, saved.end_ns)
+            .unwrap();
+        Owner::Local(&mut store)
+            .reserve_live_pair(saved.engine(part), (4, 4), PreviewClock::new(now), false)
+            .unwrap();
+        let pair = store.live_pair(incident, &store.preview_declaration(incident).unwrap());
+        let source = engine::assembly_file(&pair.directory).unwrap();
+        let journal = engine::assembly_file(&pair.directory).unwrap();
+        (&source).write_all(b"data").unwrap();
+        (&journal).write_all(b"bad\n").unwrap();
+        let claim = |file: &File| {
+            observe_identity(file, &file.metadata().unwrap())
+                .unwrap()
+                .encode()
+                .unwrap()
+        };
+        store
+            .save_preview_input(
+                incident,
+                &CheckedInput {
+                    source_end: 4,
+                    records: 0..4,
+                    digest: input_digest(&source, &journal, 4, 4, &|| Ok(()))
+                        .unwrap()
+                        .to_vec(),
+                    end_ns: saved.end_ns,
+                    interrupted: false,
+                },
+                Some([claim(&source), claim(&journal)]),
+            )
+            .unwrap();
+        install_link(&source, &pair.paths[0].path).unwrap();
+        install_link(&journal, &pair.paths[1].path).unwrap();
+        pair.directory.sync_all().unwrap();
+        let budget = store.writer_budget(Volume::Spool);
+        let placed = observed_blocks(&source, budget.unit, u64::MAX).unwrap()
+            + observed_blocks(&journal, budget.unit, u64::MAX).unwrap();
+        drop((source, journal));
+        let pair = store.live_pair(incident, &store.preview_declaration(incident).unwrap());
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancelled);
+        VERIFY_PAIR.set(Some(Box::new(move || {
+            signal.store(true, Ordering::Release)
+        })));
+        let mut sweep = Sweep::default();
+        assert_eq!(
+            reconcile_page(&mut Owner::Local(&mut store), &mut sweep, &|| {
+                cancelled.load(Ordering::Acquire)
+            }),
+            Err(MediaError::Cancelled)
+        );
+        let space = Arc::clone(&store.spaces[budget.pool]);
+        let reserved = space.lock().unwrap().reserved;
+        assert!(
+            !space
+                .lock()
+                .unwrap()
+                .live_preview_placed
+                .contains_key(&incident)
+        );
+        for _ in 0..2 {
+            assert!(!reconcile_page(&mut Owner::Local(&mut store), &mut sweep, &|| false).unwrap());
+            let space = space.lock().unwrap();
+            assert_eq!(space.live_preview_placed.get(&incident), Some(&placed));
+            assert_eq!(space.reserved, reserved);
+        }
+
+        let db_path = settings.storage().state_path.join("surveillance.db");
+        VERIFY_PAIR.set(Some(Box::new(move || {
+            Connection::open(db_path)
+                .unwrap()
+                .execute(
+                    "UPDATE owned_preview_requests SET expires_ms = ?2 WHERE incident = ?1",
+                    (incident.0, now),
+                )
+                .unwrap();
+        })));
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            Owner::Local(&mut store).live_preview_turn(incident, PreviewClock::new(now), &cancel),
+            Err(MediaError::Unavailable)
+        ));
+        assert_eq!(store.owned_allocation(incident).unwrap(), None);
+        Owner::Local(&mut store)
+            .live_preview_turn(incident, PreviewClock::new(now), &cancel)
+            .unwrap();
+        assert_eq!(store.transfer_spool().reserved_filesystem_bytes(), 0);
+        assert!(pair.paths.iter().all(|claim| !claim.path.exists()));
+    }
+
+    #[test]
+    fn live_preview_recovers_a_partial_pair_without_a_second_charge() {
+        let fixture = Fixture::new();
+        let routes = "delivery_routes = [2001]";
+        let settings = fixture.settings(routes);
+        let mut store = MediaStorage::open(&settings).unwrap();
+        let epoch = SessionId::restore(9);
+        let now = wall_time_ms().unwrap();
+        let request = OwnedPreviewRequest::live(&settings, epoch, 1, 0, 5_000_000_000, now);
+        let part = store.start_owned_preview_incident(request).unwrap();
+        store
+            .close_owned_preview(part.incident, epoch, request.end_ns)
+            .unwrap();
+        let request = request.engine(part);
+        Owner::Local(&mut store)
+            .reserve_live_pair(request, (4, 4), PreviewClock::new(now), false)
+            .unwrap();
+
+        let pair = store.live_pair(
+            part.incident,
+            &store.preview_declaration(part.incident).unwrap(),
+        );
+        let source = engine::assembly_file(&pair.directory).unwrap();
+        let journal = engine::assembly_file(&pair.directory).unwrap();
+        (&source).write_all(b"data").unwrap();
+        (&journal).write_all(b"note").unwrap();
+        source.sync_all().unwrap();
+        journal.sync_all().unwrap();
+        let checked = CheckedInput {
+            source_end: 4,
+            records: 0..4,
+            digest: input_digest(&source, &journal, 4, 4, &|| Ok(()))
+                .unwrap()
+                .to_vec(),
+            end_ns: request.end_ns,
+            interrupted: false,
+        };
+        let observed = |file: &File| {
+            observe_identity(file, &file.metadata().unwrap())
+                .unwrap()
+                .encode()
+                .unwrap()
+        };
+        store
+            .save_preview_input(
+                part.incident,
+                &checked,
+                Some([observed(&source), observed(&journal)]),
+            )
+            .unwrap();
+        install_link(&source, &pair.paths[0].path).unwrap();
+        // Leave the second path occupied by an unrelated inode.
+        fs::write(&pair.paths[1].path, b"foreign").unwrap();
+        pair.directory.sync_all().unwrap();
+
+        let media = store
+            .convert_live_preview(request, PreviewClock::new(now))
+            .unwrap()
+            .unwrap();
+        store
+            .storage
+            .db
+            .execute(
+                "UPDATE media SET replay_source_bytes = 4 WHERE id = ?",
+                [media.0],
+            )
+            .unwrap();
+        let total = store.transfer_spool().reserved_filesystem_bytes();
+        let minimum = store.live_preview_spool_minimum();
+        let unit = store.spool.unit;
+        drop((source, journal, pair, store));
+        let settings = Settings::parse(
+            &fixture
+                .settings_text(routes)
+                .replace(
+                    "spool_bytes = 134217728",
+                    &format!("spool_bytes = {}", minimum - unit),
+                )
+                .replace(
+                    "/run/surveillance/scratch",
+                    fixture.0.join("scratch").to_str().unwrap(),
+                ),
+        )
+        .unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&settings.storage().scratch_path)
+            .unwrap();
+        let mut replay =
+            MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap())
+                .unwrap()
+                .startup_replay();
+        while replay.advance_durable(|| false).unwrap() != StartupProgress::Complete {}
+        let storage = replay.shared_storage();
+        let mut store = storage.lock().unwrap();
+        assert_eq!(store.transfer_spool().reserved_filesystem_bytes(), total);
+        let pair = store.live_pair(
+            part.incident,
+            &store.preview_declaration(part.incident).unwrap(),
+        );
+        assert!(pair.open(&checked, &|| Ok(())).unwrap().is_none());
+        Owner::Local(&mut store)
+            .reset_live_pair(part.incident, &pair, &|| Ok(()))
+            .unwrap();
+        assert!(!pair.paths[0].path.exists());
+        assert_eq!(fs::read(&pair.paths[1].path).unwrap(), b"foreign");
+        let declaration = store.preview_declaration(part.incident).unwrap();
+        assert_eq!(declaration.pair_attempt, 1);
+        assert!(declaration.input.is_none());
+        assert_eq!(
+            store.owned_allocation(part.incident).unwrap(),
+            Some((media, "writing".into()))
+        );
+
+        let replacement = store.live_pair(part.incident, &declaration);
+        Owner::Local(&mut store)
+            .reserve_live_pair(request, (4, 4), PreviewClock::new(now), false)
+            .unwrap();
+        assert_eq!(store.transfer_spool().reserved_filesystem_bytes(), total);
+        for _ in 0..2 {
+            Owner::Local(&mut store)
+                .retire_live_pair(part.incident, &replacement, &|| Ok(()))
+                .unwrap();
+        }
+        assert_eq!(
+            store.transfer_spool().reserved_filesystem_bytes(),
+            u128::from(store.live_producer_cost(request).unwrap()),
+        );
+    }
+
+    #[test]
+    fn detached_preview_does_not_pin_video_ahead_of_its_audio_drain() {
+        let fixture = Fixture::new();
+        let settings = fixture.settings("delivery_routes = [2001]");
+        assert!(settings.audio().enabled);
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let epoch = SessionId::restore(9);
+        let now = wall_time_ms().unwrap();
+        let end = 5_000_000_000;
+        let request = OwnedPreviewRequest::live(&settings, epoch, 1, 0, end, now);
+        let allocation = producer
+            .reserve_service_handoff(
+                RecordingStart::OwnedPreview(request),
+                RecordingLimits {
+                    source: 4096,
+                    output: 4096,
+                    journal_fragments: 512,
+                    journal_terminal: 256,
+                },
+                now,
+            )
+            .unwrap();
+        let incident = allocation.part.incident;
+        let mut writer = producer.open_handoff_writer(allocation.media).unwrap();
+        let (source, _, journal) = writer.files();
+        source.write_all(b"video").unwrap();
+        writeln!(journal, "part 1 fixture").unwrap();
+        for second in 0..5 {
+            let pts = second * 1_000_000_000_i64;
+            writeln!(
+                journal,
+                "intent {second} 1 1 {pts} {pts} 1000000000 0 0 h264-idr 160 90 1 1\ncommit {second}"
+            )
+            .unwrap();
+        }
+        source.sync_all().unwrap();
+        journal.sync_all().unwrap();
+        writer.commit_prefixes().unwrap();
+        {
+            let mut store = storage.lock().unwrap();
+            // Seed detached custody directly. The recorder writes this flag
+            // when it detaches the tail from active capture.
+            store
+                .storage
+                .db
+                .execute(
+                    "UPDATE media SET live_preview_tail = 1 WHERE id = ?",
+                    [allocation.media.0],
+                )
+                .unwrap();
+            store.close_owned_preview(incident, epoch, end).unwrap();
+        }
+        let mut owner = Owner::Shared(&storage);
+        let result = owner.live_preview_turn(
+            incident,
+            PreviewClock::new(now + 9_000),
+            &AtomicBool::new(false),
+        );
+        let store = storage.lock().unwrap();
+        let pins: u64 = store
+            .storage
+            .db
+            .query_row(
+                "SELECT count(*) FROM live_preview_ranges WHERE incident = ?",
+                [incident.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            pins, 0,
+            "the running writer can still commit the audio tail"
+        );
+        assert!(matches!(result, Err(MediaError::Unavailable)));
+        drop(store);
+        writer.seal_handoff(b"end 5000000000\n").unwrap();
+        let (_, fenced, pending, detached) =
+            storage.lock().unwrap().live_checkpoints(incident).unwrap();
+        assert!(detached && fenced && !pending);
+    }
+
+    #[test]
+    fn contributing_ranges_fence_changed_claims_and_keep_the_saved_cut() {
+        let fixture = Fixture::new();
+        let settings = fixture.settings("delivery_routes = [2001]");
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let epoch = SessionId::restore(9);
+        let now = wall_time_ms().unwrap();
+        let request = OwnedPreviewRequest::live(&settings, epoch, 1, 0, 5_000_000_000, now);
+        let allocation = producer
+            .reserve_service_handoff(
+                RecordingStart::OwnedPreview(request),
+                RecordingLimits {
+                    source: 4096,
+                    output: 4096,
+                    journal_fragments: 512,
+                    journal_terminal: 256,
+                },
+                now,
+            )
+            .unwrap();
+        let mut writer = producer.open_handoff_writer(allocation.media).unwrap();
+        let (source, _, journal) = writer.files();
+        source.write_all(b"bytes").unwrap();
+        journal.write_all(b"headerrecords").unwrap();
+        source.sync_all().unwrap();
+        journal.sync_all().unwrap();
+        writer.commit_prefixes().unwrap();
+        drop(writer);
+        let incident = allocation.part.incident;
+        producer
+            .prepare_rollover(ArchiveParent {
+                allocation,
+                cut: 100,
+            })
+            .unwrap();
+        producer
+            .rollover_outcome(allocation.media, 100, false)
+            .unwrap();
+        let mut store = storage.lock().unwrap();
+        let (checkpoint, _, _, _) = store.live_checkpoints(incident).unwrap();
+        let selected = || {
+            vec![Some(engine::Contribution {
+                source: 1..4,
+                journal: 6..13,
+                coverage: 0..100,
+                records: vec![1; 56],
+            })]
+        };
+        let set_cut = |store: &MediaStorage, cut| {
+            store
+                .storage
+                .db
+                .execute(
+                    "UPDATE recording_rollovers SET floor_ns = ?2 WHERE parent = ?1",
+                    (allocation.media.0, cut),
+                )
+                .unwrap()
+        };
+        set_cut(&store, 200);
+        assert_eq!(
+            store.pin_live_ranges(incident, 1, &checkpoint, selected()),
+            Err(MediaError::Unavailable)
+        );
+        set_cut(&store, 100);
+        store
+            .pin_live_ranges(incident, 1, &checkpoint, selected())
+            .unwrap();
+        set_cut(&store, 200);
+        let (saved, _, _, _) = store.live_checkpoints(incident).unwrap();
+        assert_eq!(saved[0].cut, Some(100));
+        assert_eq!(saved[0].saved_selection.as_ref().unwrap().records, [1; 56]);
+        store
+            .storage
+            .db
+            .execute(
+                "UPDATE live_preview_ranges SET coverage_end = coverage_end + 1 WHERE incident = ?",
+                [incident.0],
+            )
+            .unwrap();
+        let (changed, _, _, _) = store.live_checkpoints(incident).unwrap();
+        assert_eq!(
+            store.pin_live_ranges(incident, 1, &changed, selected()),
+            Err(MediaError::Unavailable)
+        );
+        store
+            .storage
+            .db
+            .execute(
+                "UPDATE media SET source_identity = zeroblob(45) WHERE id = ?",
+                [allocation.media.0],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.live_checkpoints(incident),
+            Err(MediaError::File)
+        ));
+    }
+
+    #[test]
+    fn successor_allowance_transfers_once_after_writer_retirement() {
+        check_successor_allowance(true, false);
+    }
+
+    #[test]
+    fn successor_links_before_preview_capacity_returns() {
+        check_successor_allowance(false, false);
+    }
+
+    #[test]
+    fn successor_allowance_tops_up_an_older_single_part_grant() {
+        check_successor_allowance(true, true);
+    }
+
+    fn check_successor_allowance(funded: bool, old_allowance: bool) {
+        let fixture = Fixture::new();
+        let routes = "delivery_routes = [2001]";
+        let settings = fixture.settings(routes);
+        let store = MediaStorage::open(&settings).unwrap();
+        let minimum = store.live_preview_spool_minimum();
+        drop(store);
+        let settings = Settings::parse(&fixture.settings_text(routes).replace(
+            "spool_bytes = 134217728",
+            &format!("spool_bytes = {minimum}"),
+        ))
+        .unwrap();
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let now = wall_time_ms().unwrap();
+        let epoch = SessionId::restore(9);
+        let request = OwnedPreviewRequest::live(&settings, epoch, 1, 0, 5_000_000_000, now);
+        let limits = RecordingLimits {
+            source: 4096,
+            output: 4096,
+            journal_fragments: 512,
+            journal_terminal: 256,
+        };
+        let allocation = producer
+            .reserve_service_handoff(RecordingStart::OwnedPreview(request), limits, now)
+            .unwrap();
+        let mut grant = producer.open_handoff_writer(allocation.media).unwrap();
+        let (source, _, journal) = grant.files();
+        source.write_all(b"bytes").unwrap();
+        journal.write_all(b"header").unwrap();
+        source.sync_all().unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        drop(grant);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 100,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        if !funded {
+            storage.lock().unwrap().transfer_budget.cap = 0;
+        }
+        let successor = producer.reserve_rollover(parent, limits, now).unwrap();
+        let (pair_limit, is_funded) = storage
+            .lock()
+            .unwrap()
+            .storage
+            .db
+            .query_row(
+                "SELECT pair_limit, funded FROM live_preview_handoffs WHERE media = ?",
+                [successor.media.0],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(is_funded, funded);
+        let request = request.engine(allocation.part);
+        producer.retire_at(successor.media, now).unwrap();
+        let read_charge = |store: &MediaStorage| {
+            store
+                .storage
+                .db
+                .query_row(USED_BYTES, [true], |row| row.get::<_, u64>(0))
+                .unwrap()
+        };
+        let charge = read_charge(&storage.lock().unwrap());
+        assert_eq!(charge, if funded { pair_limit } else { 0 });
+        let single_part = storage
+            .lock()
+            .unwrap()
+            .pair_charge(limits.source, limits.journal_fragments)
+            .unwrap();
+        let charge = if old_allowance {
+            // Reopen with the allowance and credit the older implementation saved.
+            let mut store = storage.lock().unwrap();
+            let tx = store.storage.db.transaction().unwrap();
+            tx.execute("DELETE FROM live_preview_handoffs", []).unwrap();
+            tx.execute(
+                "INSERT INTO live_preview_handoffs (media, incident, pair_limit, source_credit, funded)
+                 VALUES (?, ?, ?, ?, 1)",
+                (successor.media.0, allocation.part.incident.0, single_part, limits.source),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            single_part
+        } else {
+            charge
+        };
+        drop(storage);
+        let mut store = MediaStorage::open(&settings).unwrap();
+        assert_eq!(read_charge(&store), charge);
+        assert!(store.saved_grants().unwrap().iter().sum::<u128>() >= u128::from(charge));
+        store
+            .close_owned_preview(allocation.part.incident, epoch, request.end_ns)
+            .unwrap();
+        reconcile_page(
+            &mut Owner::Local(&mut store),
+            &mut Sweep::default(),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(read_charge(&store), charge);
+        let retry = store
+            .storage
+            .db
+            .query_row(
+                "SELECT retry_ms FROM owned_preview_requests WHERE incident = ?",
+                [allocation.part.incident.0],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert!(retry > now);
+        let producer_cost = store.live_producer_cost(request).unwrap();
+        assert_eq!(pair_limit, minimum - store.owned_preview_spool_minimum());
+        assert_eq!(
+            Owner::Local(&mut store).reserve_live_pair(
+                request,
+                (request.source_bytes + 1, 8),
+                PreviewClock::new(now),
+                true,
+            ),
+            Err(MediaError::Pressure)
+        );
+        assert_eq!(read_charge(&store), charge);
+        // Model the assembly of five one-segment inputs across short parts.
+        let ends = (5 * 1024, 5 * 256);
+        let pair_bytes = store.pair_charge(ends.0, ends.1).unwrap();
+        assert!(pair_bytes > single_part);
+        for _ in 0..2 {
+            Owner::Local(&mut store)
+                .reserve_live_pair(request, ends, PreviewClock::new(now), true)
+                .unwrap();
+            assert_eq!(read_charge(&store), pair_bytes + producer_cost);
+        }
+        let stored_incident = store
+            .storage
+            .db
+            .query_row(
+                "SELECT incident FROM live_preview_reservations",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(stored_incident, allocation.part.incident.0);
+        let pair = store.live_pair(
+            allocation.part.incident,
+            &store.preview_declaration(allocation.part.incident).unwrap(),
+        );
+        Owner::Local(&mut store)
+            .retire_live_pair(allocation.part.incident, &pair, &|| Ok(()))
+            .unwrap();
+        assert_eq!(read_charge(&store), 0);
     }
 }

@@ -1176,15 +1176,20 @@ fn checked_runtime_delivery_panic_fences_peers_before_joining_attempt() {
 
 #[test]
 fn checked_runtime_scheduler_panic_precedes_replay_storage_poison() {
-    delivery_panic_precedes_replay_storage_poison(false);
+    delivery_panic_precedes_replay_storage_poison(false, false);
 }
 
 #[test]
 fn checked_runtime_delivery_worker_panic_precedes_replay_storage_poison() {
-    delivery_panic_precedes_replay_storage_poison(true);
+    delivery_panic_precedes_replay_storage_poison(true, false);
 }
 
-fn delivery_panic_precedes_replay_storage_poison(worker: bool) {
+#[test]
+fn checked_runtime_delivery_worker_panic_precedes_live_preview_storage_poison() {
+    delivery_panic_precedes_replay_storage_poison(true, true);
+}
+
+fn delivery_panic_precedes_replay_storage_poison(worker: bool, live_previews: bool) {
     let fixture = Fixture::new();
     let settings = fixture.archive_settings(false);
     let preflight = checked(&settings);
@@ -1197,10 +1202,15 @@ fn delivery_panic_precedes_replay_storage_poison(worker: bool) {
     let storage = replay.shared_storage();
     let (replay_ready, at_replay) = mpsc::channel();
     let (resume_replay, replay_gate) = mpsc::channel();
-    replay.before_owned_credit_lock(move || {
+    let pause_replay = move || {
         replay_ready.send(()).unwrap();
         replay_gate.recv_timeout(WAIT).unwrap();
-    });
+    };
+    if live_previews {
+        replay.before_live_preview_lock(pause_replay);
+    } else {
+        replay.before_owned_credit_lock(pause_replay);
+    }
 
     let (before_panic, at_panic) = mpsc::channel();
     let (panic_now, panic_gate) = mpsc::channel();

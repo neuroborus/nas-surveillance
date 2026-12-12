@@ -85,6 +85,11 @@ impl StartupReplay {
         self.replay.owned_credit_probe = Some(Box::new(probe));
     }
 
+    #[cfg(test)]
+    pub(crate) fn before_live_preview_lock(&mut self, probe: impl FnOnce() + Send + 'static) {
+        self.replay.live_preview_probe = Some(Box::new(probe));
+    }
+
     pub(crate) fn shared_storage(&self) -> Arc<Mutex<MediaStorage>> {
         Arc::clone(&self.storage)
     }
@@ -114,7 +119,9 @@ impl StartupReplay {
 
     pub fn progress(&self) -> StartupProgress {
         match self.replay.phase {
-            Phase::Previews | Phase::Cleanup | Phase::Writers => StartupProgress::DeliveryReady,
+            Phase::Previews | Phase::Cleanup | Phase::Writers | Phase::LivePreviews => {
+                StartupProgress::DeliveryReady
+            }
             Phase::Complete => StartupProgress::Complete,
             Phase::Cancelled => StartupProgress::Cancelled,
             _ => StartupProgress::Pending,
@@ -187,6 +194,7 @@ enum Phase {
     Previews,
     Cleanup,
     Writers,
+    LivePreviews,
     Complete,
     Cancelled,
 }
@@ -203,6 +211,9 @@ struct Replay {
     owned_credit_probe: Option<Box<dyn FnOnce() + Send>>,
     preview_cleanup: Sweep,
     writers: Sweep,
+    live_previews: Sweep,
+    #[cfg(test)]
+    live_preview_probe: Option<Box<dyn FnOnce() + Send>>,
 }
 
 type PreviewResolver<'a> = dyn FnMut(IncidentId, Option<MediaId>) -> PreviewRecovery + 'a;
@@ -302,6 +313,26 @@ impl Replay {
                     unreachable!("archive writer replay requires prepared startup")
                 };
                 let more = writer_page(storage, &mut self.writers, cancelled)?;
+                (more, LivePreviews)
+            }
+            LivePreviews => {
+                #[cfg(test)]
+                if let Some(probe) = self.live_preview_probe.take() {
+                    probe();
+                }
+                let more = match super::owned_preview::live::reconcile_page(
+                    owner,
+                    &mut self.live_previews,
+                    cancelled,
+                ) {
+                    Ok(more) => more,
+                    // Owner access also reports poison as Busy. Let replay
+                    // fail so shutdown can preserve the delivery panic.
+                    Err(MediaError::State(super::StorageError::Busy)) if !matches!(owner, Owner::Shared(storage) if storage.is_poisoned()) => {
+                        true
+                    }
+                    Err(error) => return Err(error),
+                };
                 (more, Complete)
             }
             Complete | Cancelled => return Ok(()),
@@ -316,7 +347,8 @@ impl Replay {
                     store.defer_producer_recovery = matches!(next, Previews);
                     if matches!(next, Complete) {
                         store.defer_owned_preview_replay = false;
-                        if matches!(self.phase, Writers) && store.writer_recovery_through != 0 {
+                        if matches!(self.phase, LivePreviews) && store.writer_recovery_through != 0
+                        {
                             store.writer_retries = Some(Sweep::default());
                         }
                         store.wake_delivery();
