@@ -137,6 +137,19 @@ pub enum SourceKind {
 }
 
 impl<'a> SourceReader<'a> {
+    pub(crate) fn from_lease(
+        lease: &'a mut UploadLease,
+        job: MediaJobId,
+        kind: SourceKind,
+    ) -> Self {
+        Self {
+            lease,
+            operation: None,
+            job,
+            kind,
+        }
+    }
+
     pub fn byte_len(&self) -> u64 {
         self.lease.byte_len()
     }
@@ -210,12 +223,9 @@ impl Preparation {
 
     /// The input bound and deadline are attached to the checked descriptor.
     pub fn source(&mut self) -> Option<SourceReader<'_>> {
-        self.lease.as_mut().map(|lease| SourceReader {
-            lease,
-            operation: None,
-            job: self.target.job,
-            kind: self.kind,
-        })
+        self.lease
+            .as_mut()
+            .map(|lease| SourceReader::from_lease(lease, self.target.job, self.kind))
     }
 
     pub fn deadline(&self) -> Option<Instant> {

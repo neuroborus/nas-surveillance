@@ -67,8 +67,8 @@ PCM output. The preview workspace needs `O_TMPFILE`. The workspace gate ignores 
 
 The gate runs ignored `camera::tests::v4l2_` and `service::tests::` regressions
 before capture and recording. The service group skips `hosted_manual_media_`.
-The dedicated serial manual group runs three cases once each. The automatic
-group runs the prepared-v9 case, four canonical cases and three mixed cases.
+The serial manual group runs three cases. Automatic delivery runs the prepared-v9,
+canonical, mixed and shared-workspace cases.
 Generated absolute timestamps drive the production V4L2 gate without
 devices. The cases cover startup rejection of zero, missing and implausible
 timestamps, jitter and dropped-frame gaps, the three-period cap at 30 and
@@ -801,19 +801,21 @@ gate with Rust 1.100.1. The media gate's 17 recording cases passed with FFmpeg
 
 ## Hosted video preparation
 
-On the accepted hosted source, a focused transfer run passed 13 cases
-with FFmpeg 6.1.1 and Rust 1.100.1. This includes exact-budget
-regeneration of an unconfirmed archive part and the preserved timestamped
-sample-gap fixture.
+Shared-workspace fixtures cover both admission orders, startup protection before
+hosting, and the exact cap with a producer, playback lease and stalled archive.
+One unit short defers the preview without an attempt while an older original
+expires. Playback retains the charge after delivery until the reader closes.
+Checked reopen above cap retains v10 input, prior receipt and per-route hold
+while a saved writer completes and frees capacity. Hosted cases cover slot-open failure,
+SQLite contention, cancellation and exact regeneration after a direct mismatch with an earlier receipt.
 
-The accepted transfer component passed all 12 synthetic cases in a separate
-offline supervisor run. They cover in-place reuse, strict byte ceilings,
-independently playable archive parts, A/V continuity across copied and
-re-encoded cuts, single-payload clips, audio dropouts and original-byte
-preservation. They also cover invalid MP4 input, regeneration of an
-unconfirmed interval, and cancellation and expiry during preparation or
-payload reads.
+The shared-workspace candidate on parent `6a16c6c` passed 377 Native workspace
+tests with Rust 1.100.1 and 60 synthetic media cases with FFmpeg 6.1.1-3ubuntu5.
+The media gate passed 11 hosted automatic cases, including recovered slot reuse
+and direct submission of the replayed archive.
 
+The accepted hosted source passed 13 FFmpeg 6.1.1 transfer cases, including exact regeneration and sample gaps.
+A separate supervisor run passed 12 cases covering reuse, size, A/V, original bytes, invalid media and cancellation.
 On Ubuntu 26.04 with FFmpeg 8.0.1, the earlier suite passed 11 of 12 cases.
 The AAC fixture produced audible tone through the intended dropout. The
 reviewed revision uses 1,024-sample frames at 48 kHz, trims the tone to
@@ -823,12 +825,10 @@ sample 24,576 to 67,584 and an endpoint at sample 122,880 before transfer.
 It still checks both audible sections, silence inside the gap, exact clip
 video timestamps and the 640–1,280 ms video-only archive interval.
 
-The supervisor reran the reviewed fixture component `fa95f6c` on the
-official Ubuntu 26.04 image with FFmpeg 8.0.1. All 12 transfer tests passed
-in 47.32 seconds in a non-root, read-only, network-disabled container with
-private writable fixture scratch. The historical standalone recipe was
-`just check-transfer`. The current combined gate is `just check-media`,
-owned by Native Worker FINALIZE for the assembled candidate.
+The supervisor reran component `fa95f6c` on Ubuntu 26.04 with FFmpeg 8.0.1.
+All 12 transfer tests passed in 47.32 seconds in a non-root, read-only,
+network-disabled container with private writable scratch. The historical
+`just check-transfer` recipe is covered by Native FINALIZE's `just check-media`.
 [Preparation contract](ARCHITECTURE.md#hosted-video-preparation)
 
 ## Release package gates

@@ -1670,6 +1670,70 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn shared_workspace_and_owned_preview_share_the_configured_floor() {
+        use crate::{storage::TransferLane, transfer::Cancellation};
+
+        for archive_first in [false, true] {
+            let fixture = Fixture::new();
+            let (settings, mut store) = open_at_minimum(&fixture);
+            let mut limits = request();
+            limits.source_bytes = settings.recording().preview_source_bytes();
+            limits.output_bytes = limits.source_bytes;
+            limits.journal_bytes = engine::MAX_JOURNAL_BYTES;
+            let part = store.start_owned_preview_incident(limits).unwrap();
+            store
+                .save_preview_input(part.incident, &checked(), None)
+                .unwrap();
+
+            let spool = store.transfer_spool();
+            spool.protect_shared_workspace().unwrap();
+            let request = limits.engine(part);
+            let budget = store.writer_budget(Volume::Spool);
+            let unit = budget.unit;
+            let capture = grant_blocks(
+                request.source_bytes,
+                request.output_bytes,
+                request.journal_bytes,
+                unit,
+            ) + u128::from(request.transient_charge(&budget.directory).unwrap());
+            let headroom = budget.floor
+                + (capture + spool.transfer.slots() * spool.transfer.blocks(unit)) as u64;
+            let set_space = |available| {
+                let mut pool = spool.space.lock().unwrap();
+                pool.available_override =
+                    Some(available - pool.placed_transfer_directories() as u64);
+            };
+            let reserve = |lane| {
+                spool.reserve(
+                    lane,
+                    Instant::now() + Duration::from_secs(30),
+                    Cancellation::default(),
+                )
+            };
+            set_space(headroom);
+            let archive = archive_first.then(|| reserve(TransferLane::Archive).unwrap());
+            set_space(headroom - unit);
+            assert_eq!(
+                Owner::Local(&mut store).admit_preview(request, PreviewClock::new(11_000)),
+                Err(MediaError::Pressure)
+            );
+            set_space(headroom);
+            Owner::Local(&mut store)
+                .admit_preview(request, PreviewClock::new(11_000))
+                .unwrap();
+            let archive = archive.unwrap_or_else(|| reserve(TransferLane::Archive).unwrap());
+            set_space(headroom);
+            let preview = reserve(TransferLane::Preview).unwrap();
+            assert_eq!(
+                spool.reserved_filesystem_bytes(),
+                capture + 2 * spool.transfer.blocks(unit)
+            );
+            drop((archive, preview));
+            assert_eq!(spool.reserved_filesystem_bytes(), capture);
+        }
+    }
+
+    #[test]
     fn owned_preview_reconstructs_full_grant_and_expires_deferred_requests() {
         let fixture = Fixture::new();
         let (settings, mut store) = open_at_minimum(&fixture);
@@ -2034,6 +2098,201 @@ pub(super) mod tests {
         store
             .save_preview_input(part.incident, &checked, None)
             .unwrap();
+    }
+
+    #[test]
+    fn shared_workspace_checked_reopen_above_cap_preserves_preview_and_receipt() {
+        use super::super::{
+            USED_BYTES,
+            scheduler_tests::Harness,
+            tests::{OTHER, ROUTE, job_for},
+        };
+        use crate::{
+            delivery::{Receipt, SendOutcome, SourceSpan, TransferPartId},
+            storage::{StartupProgress, StoragePreflight},
+        };
+        use std::{io::Cursor, sync::atomic::AtomicUsize};
+
+        let fixture = Fixture::new();
+        let text = fixture
+            .settings_text("delivery_routes = [2001, 2002]")
+            .replace("video_max_bytes = 45000000", "video_max_bytes = 256000")
+            .replace(
+                "/run/surveillance/scratch",
+                fixture.0.join("scratch").to_str().unwrap(),
+            );
+        let settings = Settings::parse(&text).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&settings.storage().scratch_path)
+            .unwrap();
+        let mut store = MediaStorage::open(&settings).unwrap();
+        let now = super::super::wall_time_ms().unwrap();
+        let part = store
+            .start_owned_preview_incident(OwnedPreviewRequest {
+                clock_ms: now,
+                ..request()
+            })
+            .unwrap();
+        register_fixture_input(&mut store, part);
+        store
+            .close_owned_preview(part.incident, epoch(), request().end_ns)
+            .unwrap();
+        let archive = store.begin_archive(part).unwrap();
+        store
+            .grow(archive, 1, 4)
+            .unwrap()
+            .output
+            .unwrap()
+            .write_all(b"full")
+            .unwrap();
+        store.publish(archive, now, &[]).unwrap();
+
+        let pending = accept_fixture_preview(&mut store, part, now);
+        let preview = pending.media.id;
+        let size = pending.run().unwrap();
+        store
+            .finish_file_transition(&pending, size)
+            .unwrap()
+            .run()
+            .unwrap();
+        drop(pending);
+        let prior = job_for(&store, preview, ROUTE);
+        let waiting = job_for(&store, preview, OTHER);
+        let prior_part = TransferPartId {
+            job: prior,
+            ordinal: 0,
+        };
+        let mut prep = store.begin_delivery(prior, now).unwrap();
+        let span = SourceSpan { start: 0, end: 4 };
+        let desc = prep
+            .describe(span, true, &mut Cursor::new(b"clip"))
+            .unwrap();
+        store.record_delivery_part(&mut prep, desc, now).unwrap();
+        let payload = prep.verify(span, true, Cursor::new(b"clip")).unwrap();
+        let send = store.dispatch_delivery(&mut prep, payload, now).unwrap();
+        store
+            .finish_delivery(&send.complete(
+                SendOutcome::Accepted(Receipt::new("before-reopen".into()).unwrap()),
+                now,
+            ))
+            .unwrap();
+        drop(prep);
+
+        let cap =
+            settings.recording().preview_source_bytes() + 2 * settings.delivery().video_max_bytes;
+        let filler = store.begin_spool(None).unwrap();
+        let mut grant = store.grow(filler, cap + 4096, 0).unwrap();
+        grant.source.write_all(b"kept").unwrap();
+        grant.source.sync_all().unwrap();
+        drop(grant);
+        let input = store
+            .preview_declaration(part.incident)
+            .unwrap()
+            .input
+            .unwrap();
+        let status = store.delivery_status(waiting).unwrap();
+        let used = |store: &MediaStorage| {
+            store
+                .storage
+                .db
+                .query_row(USED_BYTES, [true], |r| r.get::<_, u64>(0))
+                .unwrap()
+        };
+        assert_eq!(used(&store), cap + 4096 + 4);
+        drop(store);
+
+        let lower = Settings::parse(
+            &text.replace("spool_bytes = 134217728", &format!("spool_bytes = {cap}")),
+        )
+        .unwrap();
+        let prepared =
+            MediaStorage::prepare(&lower, StoragePreflight::check(&lower).unwrap()).unwrap();
+        assert_eq!(used(&prepared.store), cap + 4096 + 4);
+        let mut replay = prepared.startup_replay();
+        replay.protect_hosted_workspace().unwrap();
+        while replay.advance_durable(|| false).unwrap() != StartupProgress::Complete {}
+        let storage = replay.delivery_storage().unwrap();
+        let check_pending = |store: &MediaStorage| {
+            assert_eq!(used(store), cap + 4096 + 4);
+            assert_eq!(
+                store
+                    .preview_declaration(part.incident)
+                    .unwrap()
+                    .input
+                    .as_ref(),
+                Some(&input)
+            );
+            assert_eq!(
+                store
+                    .delivery_receipt(prior_part)
+                    .unwrap()
+                    .unwrap()
+                    .as_str(),
+                "before-reopen"
+            );
+            assert_eq!(store.delivery_status(waiting).unwrap(), status);
+            assert_eq!(
+                store.automatic_jobs_after_at(archive, None, now).unwrap(),
+                [(job_for(store, archive, ROUTE), ROUTE)]
+            );
+            let attempts: u64 = store
+                .storage
+                .db
+                .query_row(
+                    "SELECT count(*) FROM delivery_attempts WHERE job = ?",
+                    [waiting.0],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(attempts, 0);
+        };
+        {
+            let mut store = storage.lock().unwrap();
+            check_pending(&store);
+            let mut grant = store.grow(filler, 0, 0).unwrap();
+            assert_eq!(grant.source.limit(), cap + 4096);
+            grant.source.seek(SeekFrom::End(0)).unwrap();
+            grant.source.write_all(b" after reopen").unwrap();
+            grant.source.sync_all().unwrap();
+        }
+
+        let selections = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&selections);
+        let mut delivery = Harness::with_workspace(Arc::clone(&storage), now, OTHER, move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        });
+        delivery.drive(|_| selections.load(Ordering::SeqCst) >= 2);
+        {
+            let mut store = storage.lock().unwrap();
+            check_pending(&store);
+            store.publish(filler, now, &[ROUTE]).unwrap();
+            assert_eq!(
+                store.get(filler, "ready").unwrap().source_bytes,
+                b"kept after reopen".len() as u64
+            );
+        }
+        delivery.drive(|store| store.delivery_status(waiting).unwrap().confirmed);
+        assert_eq!(
+            delivery.next_send(),
+            (
+                TransferPartId {
+                    job: waiting,
+                    ordinal: 0
+                },
+                OTHER
+            )
+        );
+        assert_eq!(
+            storage
+                .lock()
+                .unwrap()
+                .delivery_receipt(prior_part)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "before-reopen"
+        );
     }
 
     #[test]

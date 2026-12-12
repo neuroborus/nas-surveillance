@@ -23,16 +23,16 @@ pub(crate) use delivery_policy::{DeliveryRoutePolicy, PolicyObserver};
 mod media;
 mod preflight;
 pub(crate) use media::{
-    AdmissionPass, FileCandidate, Maintenance, PendingSource, StartupAdmission, TransferCharge,
-    TransferPlacement,
+    AdmissionPass, DeliverySelection, FileCandidate, Maintenance, PendingSource, StartupAdmission,
+    TransferCharge, TransferPlacement,
 };
 pub use media::{
-    ExpiryNotice, JournalWriter, MediaError, MediaId, MediaJobId, MediaProducer, MediaStorage,
-    MediaWriter, OwnedPreviewInput, OwnedPreviewRequest, PreparedMediaStorage, PreviewCustody,
-    PreviewRecovery, RecordingAllocation, RecordingCheckpoint, RecordingGrant, RecordingLimits,
-    RecordingStart, RecordingState, RecoveryFailure, RecoveryTransition, StartupProgress,
-    StartupReplay, TransferLane, TransferReservation, TransferSpool, TransferWriter, UploadLease,
-    WriteGrant,
+    EventReader, ExpiryNotice, JournalWriter, MediaError, MediaId, MediaJobId, MediaProducer,
+    MediaStorage, MediaWriter, OwnedPreviewInput, OwnedPreviewRequest, PreparedMediaStorage,
+    PreviewCustody, PreviewRecovery, RecordingAllocation, RecordingCheckpoint, RecordingGrant,
+    RecordingLimits, RecordingStart, RecordingState, RecoveryFailure, RecoveryTransition,
+    StartupProgress, StartupReplay, TransferLane, TransferReservation, TransferSpool,
+    TransferWriter, UploadLease, WriteGrant,
 };
 pub(crate) use media::{Handoff, HandoffInputs, ReadyMedia, ValidatedOutput};
 pub use preflight::{PreflightError, PreflightFailure, StoragePreflight, StorageRole};

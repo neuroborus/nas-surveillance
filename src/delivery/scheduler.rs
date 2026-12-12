@@ -4,8 +4,9 @@ use super::{
 use crate::{
     orchestrator::RouteId,
     storage::{
-        AdmissionPass, FileCandidate, IncidentId, LOCK_WAIT, Maintenance, MediaError, MediaJobId,
-        MediaProducer, MediaStorage, PendingSource, StorageError,
+        AdmissionPass, DeliverySelection, FileCandidate, IncidentId, LOCK_WAIT, Maintenance,
+        MediaError, MediaJobId, MediaProducer, MediaStorage, PendingSource, StorageError,
+        TransferLane, TransferReservation, TransferSpool,
     },
 };
 use std::{
@@ -119,6 +120,33 @@ pub trait DeliveryAdapter: Send + Sync + 'static {
         video_max_bytes: u64,
         operation: &Operation,
     ) -> Result<PreparedPart<Self::Payload>, PayloadError>;
+
+    /// The checked spool used for admission before a durable preparation attempt.
+    fn shared_transfer_spool(&self) -> Option<&TransferSpool> {
+        None
+    }
+
+    /// Check whether the exact leased source already satisfies the send contract.
+    fn prepare_direct(
+        &self,
+        _source: SourceReader<'_>,
+        _request: PartRequest,
+        _video_max_bytes: u64,
+    ) -> Option<PreparedPart<Self::Payload>> {
+        None
+    }
+
+    /// Prepare one part using the reservation held by the delivery worker.
+    fn prepare_reserved(
+        &self,
+        source: SourceReader<'_>,
+        request: PartRequest,
+        video_max_bytes: u64,
+        operation: &Operation,
+        _reservation: &TransferReservation,
+    ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
+        self.prepare(source, request, video_max_bytes, operation)
+    }
 
     /// Return `SendOutcome::NotStarted` when cancellation stopped the operation
     /// before it started an outbound request for the part.
@@ -416,13 +444,16 @@ impl DeliveryHandle {
 type Clock = dyn Fn() -> Result<i64, MediaError> + Send + Sync;
 type SharedStorage = Arc<Mutex<MediaStorage>>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Checkpoint {
     BeforeManifest,
     BeforeDispatch,
     BeforeReceipt,
     AfterCommitDecision,
     ReceiptBusy,
+    BeforeWorkspace,
+    AfterWorkspace,
+    WorkspaceAdmissionBusy,
     AfterMarker,
     BeforeNoticeBind,
     BeforeNotice,
@@ -446,6 +477,16 @@ enum Work {
     Preview(MediaJobId),
     Archive(MediaJobId),
     Notice(DeliveryNotice),
+}
+
+impl Work {
+    fn transfer_lane(self) -> Option<TransferLane> {
+        match self {
+            Self::Preview(_) => Some(TransferLane::Preview),
+            Self::Archive(_) => Some(TransferLane::Archive),
+            Self::Notice(_) => None,
+        }
+    }
 }
 
 struct Worker {
@@ -477,6 +518,7 @@ pub struct DeliveryLoop<A> {
     preview_selection: Option<AdmissionPass>,
     archive_selection: Option<AdmissionPass>,
     notice_first: bool,
+    workspace_retry: [Option<Instant>; 2],
 }
 
 impl<A: DeliveryAdapter> DeliveryLoop<A> {
@@ -490,6 +532,12 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         adapter: A,
         clock: impl Fn() -> Result<i64, MediaError> + Send + Sync + 'static,
     ) -> Result<Self, MediaError> {
+        if let Some(spool) = adapter.shared_transfer_spool() {
+            if !spool.shares_owner(&*lock(&storage)?) {
+                return Err(MediaError::Unavailable);
+            }
+            spool.protect_shared_workspace()?;
+        }
         let signal = Arc::new(DeliverySignal::default());
         let (archive_workers, attempt_timeout) = MediaStorage::attach_delivery(&storage, &signal)?;
         Ok(Self {
@@ -512,6 +560,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             preview_selection: None,
             archive_selection: None,
             notice_first: false,
+            workspace_retry: [None; 2],
         })
     }
 
@@ -580,10 +629,11 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         let free = self
             .archive_workers
             .saturating_sub(self.workers.len() - previews);
+        let preview_due = self.workspace_due(TransferLane::Preview);
         let jobs = lock(&self.context.storage)?.select_delivery(
             true,
             previews,
-            1,
+            usize::from(preview_due),
             now,
             &mut self.preview_selection,
             |route| self.context.adapter.route_verified(route),
@@ -592,7 +642,8 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             Some(&job) => self.start_media(Work::Preview(job), job)?,
             None => false,
         };
-        let more_previews = previews == 0 && !preview_started && self.preview_selection.is_some();
+        let more_previews =
+            preview_due && previews == 0 && !preview_started && self.preview_selection.is_some();
         let more_archives = free > 0 && self.fill_archive_slots(free, now)?;
         let storage_wait = retry.map(|at| Duration::from_millis(at.saturating_sub(now) as u64));
         let deadline_wait = self
@@ -614,6 +665,9 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
                 .and_then(|retry| retry.checked_duration_since(Instant::now()));
             [storage_wait, deadline_wait, writer_wait]
                 .into_iter()
+                .chain(self.workspace_retry.iter().map(|retry| {
+                    retry.and_then(|retry| retry.checked_duration_since(Instant::now()))
+                }))
                 .flatten()
                 .fold(STORAGE_POLL, Duration::min)
         })
@@ -628,6 +682,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             .swap(false, Ordering::AcqRel)
         {
             self.writer_retry_after = None;
+            self.workspace_retry = [None; 2];
         }
         let writers_due = store.writer_retries_enabled()
             && self
@@ -705,6 +760,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
     }
 
     fn fill_archive_slots(&mut self, free: usize, now: i64) -> Result<bool, MediaError> {
+        let archive_due = self.workspace_due(TransferLane::Archive);
         let (jobs, notice) = {
             let store = lock(&self.context.storage)?;
             let notice = if self
@@ -721,7 +777,8 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
                 .iter()
                 .filter(|worker| matches!(worker.work, Work::Archive(_)))
                 .count();
-            let media_slots = free - usize::from(notice.is_some() && self.notice_first);
+            let media_slots = (free - usize::from(notice.is_some() && self.notice_first))
+                * usize::from(archive_due);
             (
                 store.select_delivery(
                     false,
@@ -758,10 +815,17 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             self.notice_first = false;
             available -= 1;
         }
-        Ok(available > 0 && self.archive_selection.is_some())
+        Ok(archive_due && available > 0 && self.archive_selection.is_some())
+    }
+
+    fn workspace_due(&self, lane: TransferLane) -> bool {
+        self.workspace_retry[lane.index()].is_none_or(|retry| Instant::now() >= retry)
     }
 
     fn start_media(&mut self, work: Work, job: MediaJobId) -> Result<bool, MediaError> {
+        if self.context.adapter.shared_transfer_spool().is_some() {
+            return self.start_shared_media(work, job);
+        }
         let reserved = {
             let mut store = lock(&self.context.storage)?;
             store.reserve_delivery(
@@ -794,8 +858,33 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             work,
             pending.route(),
             operation,
-            move |context, operation| context.deliver(pending, operation),
+            move |context, operation| context.deliver(pending, operation, None, None),
         )
+    }
+
+    fn start_shared_media(&mut self, work: Work, job: MediaJobId) -> Result<bool, MediaError> {
+        let selection = lock(&self.context.storage)?.select_delivery_input(
+            job,
+            (self.context.clock)()?,
+            Instant::now() + self.attempt_timeout,
+        );
+        let selection = match selection {
+            Ok(selection) => selection,
+            Err(MediaError::Unavailable) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let route = selection.route();
+        let operation = Arc::new(Operation::new(
+            selection.deadline(),
+            Some((selection.expires_ms(), Arc::clone(&self.context.clock))),
+        ));
+        if !self.context.adapter.bind_route(route, &operation) {
+            return Ok(false);
+        }
+        let lane = work.transfer_lane().expect("media lane");
+        self.spawn(work, route, operation, move |context, operation| {
+            context.deliver_shared(selection, lane, operation)
+        })
     }
 
     fn start_notice(&mut self, notice: DeliveryNotice) -> Result<bool, MediaError> {
@@ -867,7 +956,14 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         let mut index = 0;
         while index < self.workers.len() {
             if self.workers[index].done.load(Ordering::Acquire) {
-                join(self.workers.swap_remove(index))?;
+                let worker = self.workers.swap_remove(index);
+                let lane = worker.work.transfer_lane();
+                match (join(worker), lane) {
+                    (Err(MediaError::Pressure), Some(lane)) => {
+                        self.workspace_retry[lane.index()] = Some(Instant::now() + STORAGE_POLL);
+                    }
+                    (result, _) => result?,
+                }
             } else {
                 index += 1;
             }
@@ -881,7 +977,9 @@ impl<A> DeliveryLoop<A> {
         self.context.signal.stop();
         let mut result = Ok(());
         for worker in self.workers.drain(..) {
-            if let Err(error) = join(worker) {
+            if let Err(error) = join(worker)
+                && error != MediaError::Pressure
+            {
                 result = Err(error);
             }
         }
@@ -929,10 +1027,97 @@ fn lock(storage: &SharedStorage) -> Result<MutexGuard<'_, MediaStorage>, MediaEr
 }
 
 impl<A: DeliveryAdapter> WorkerContext<A> {
+    fn deliver_shared(
+        &self,
+        mut selection: DeliverySelection,
+        lane: TransferLane,
+        operation: &Arc<Operation>,
+    ) -> Result<(), MediaError> {
+        let route = selection.route();
+        if self.stopping(operation) || !self.route_current(route, operation) {
+            return Ok(());
+        }
+        let request = selection.request();
+        let max = selection.video_max_bytes();
+        let direct = selection.direct_source(operation).and_then(|source| {
+            let prepared =
+                self.adapter
+                    .prepare_direct(source.with_operation(operation), request, max)?;
+            let mut reader = PreparedReader {
+                payload: prepared.payload,
+                operation: Arc::clone(operation),
+            };
+            let (bytes, sha256) =
+                super::fingerprint(&mut reader, max, operation.deadline()).ok()?;
+            let description = PartDescription {
+                source: prepared.source,
+                bytes,
+                sha256,
+                last: prepared.last,
+            };
+            match request {
+                PartRequest::Regenerate { expected, .. } if expected != description => None,
+                _ if description.last => Some((description, reader)),
+                _ => None,
+            }
+        });
+        let reservation = if direct.is_none() {
+            selection.close_source();
+            self.checkpoint_hook(Checkpoint::BeforeWorkspace);
+            if self.stopping(operation) || !self.route_current(route, operation) {
+                return Ok(());
+            }
+            let spool = self.adapter.shared_transfer_spool().expect("shared spool");
+            match spool.reserve_shared(lane, operation.deadline()) {
+                Ok(reservation) => {
+                    self.checkpoint_hook(Checkpoint::AfterWorkspace);
+                    Some(reservation)
+                }
+                Err(MediaError::Unavailable) => return Ok(()),
+                Err(MediaError::File | MediaError::State(StorageError::Busy)) => {
+                    return Err(MediaError::Pressure);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let pending = {
+            let mut store = lock(&self.storage)?;
+            if self.stopping(operation) || !self.route_current(route, operation) {
+                return Ok(());
+            }
+            store.admit_selected_delivery(selection, (self.clock)()?, |tx| {
+                if self.stopping(operation) {
+                    return Err(MediaError::Unavailable);
+                }
+                self.commit_verified(route, operation, tx)
+            })
+        };
+        let pending = match pending {
+            Ok(pending) => pending,
+            Err(MediaError::Unavailable) => return Ok(()),
+            Err(MediaError::State(StorageError::Busy)) => {
+                drop(reservation);
+                self.checkpoint_hook(Checkpoint::WorkspaceAdmissionBusy);
+                return Err(MediaError::Pressure);
+            }
+            Err(error) => return Err(error),
+        };
+        let result = self.deliver(pending, operation, reservation.as_ref(), direct);
+        if let Some(reservation) = reservation {
+            drop(reservation);
+            self.signal.capacity_released();
+        }
+        result
+    }
+
     fn deliver(
         &self,
         pending: PendingSource,
         operation: &Arc<Operation>,
+        reservation: Option<&TransferReservation>,
+        direct: Option<(PartDescription, PreparedReader<A::Payload>)>,
     ) -> Result<(), MediaError> {
         if !self.route_current(pending.route(), operation) {
             operation.cancel();
@@ -948,7 +1133,21 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
                 None,
             );
         }
-        let Some(payload) = self.prepare(&mut prep, operation)? else {
+        let payload = if let Some((description, payload)) = direct {
+            if prep.next_part().is_none() {
+                self.checkpoint_hook(Checkpoint::BeforeManifest);
+                if !self.checkpoint(operation, |store, now| {
+                    store.record_delivery_part(&mut prep, description, now)
+                })? {
+                    return self.fail_preparation(&prep);
+                }
+            }
+            prep.verify(description.source, description.last, payload)
+                .ok()
+        } else {
+            self.prepare(&mut prep, operation, reservation)?
+        };
+        let Some(payload) = payload else {
             return self.fail_preparation(&prep);
         };
         self.checkpoint_hook(Checkpoint::BeforeDispatch);
@@ -1054,6 +1253,7 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
         &self,
         prep: &mut super::Preparation,
         operation: &Arc<Operation>,
+        reservation: Option<&TransferReservation>,
     ) -> Result<Option<super::VerifiedPayload<PreparedReader<A::Payload>>>, MediaError> {
         while !self.stopping(operation) {
             let next = prep.next_part();
@@ -1072,7 +1272,13 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
             if source.rewind().is_err() {
                 return Ok(None);
             }
-            let Ok(prepared) = self.adapter.prepare(source, request, max, operation) else {
+            let prepared = if let Some(reservation) = reservation {
+                self.adapter
+                    .prepare_reserved(source, request, max, operation, reservation)
+            } else {
+                self.adapter.prepare(source, request, max, operation)
+            };
+            let Ok(prepared) = prepared else {
                 return Ok(None);
             };
             if self.stopping(operation) {

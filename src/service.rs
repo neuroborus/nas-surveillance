@@ -12,6 +12,8 @@ pub use events::{
     MediaHandle, ReadyEvent, RecordingSummary,
 };
 
+pub use crate::storage::EventReader;
+
 pub use manual::{
     ManualAttempt, ManualAudio, ManualCommand, ManualError, ManualHandle, ManualKind, ManualMedia,
     ManualRead, ManualReply,
@@ -234,6 +236,16 @@ pub trait Publication: Send + 'static {
         _shutdown: &AtomicBool,
     ) -> io::Result<Option<File>> {
         Ok(None)
+    }
+
+    /// Open the exact revision with any lifetime guard required by its storage.
+    fn open_event_reader(
+        &mut self,
+        media: EventMedia,
+        shutdown: &AtomicBool,
+    ) -> io::Result<Option<EventReader>> {
+        self.open_event_media(media, shutdown)
+            .map(|file| file.map(EventReader::from))
     }
 }
 

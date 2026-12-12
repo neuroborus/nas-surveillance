@@ -8,8 +8,8 @@ use crate::{
         SourceReader,
     },
     orchestrator::RouteId,
-    storage::TransferSpool,
-    transfer::{DeliveryPayload, prepare_delivery},
+    storage::{TransferReservation, TransferSpool},
+    transfer::{DeliveryPayload, direct_delivery, prepare_delivery, prepare_reserved_delivery},
 };
 
 /// The hosted Telegram adapter for the durable automatic delivery loop.
@@ -47,6 +47,30 @@ impl DeliveryAdapter for HostedDelivery {
         _operation: &Operation,
     ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
         prepare_delivery(source, request, video_max_bytes, &self.spool)
+    }
+
+    fn shared_transfer_spool(&self) -> Option<&TransferSpool> {
+        Some(&self.spool)
+    }
+
+    fn prepare_direct(
+        &self,
+        source: SourceReader<'_>,
+        request: PartRequest,
+        video_max_bytes: u64,
+    ) -> Option<PreparedPart<Self::Payload>> {
+        direct_delivery(source, request, video_max_bytes)
+    }
+
+    fn prepare_reserved(
+        &self,
+        source: SourceReader<'_>,
+        request: PartRequest,
+        video_max_bytes: u64,
+        _operation: &Operation,
+        reservation: &TransferReservation,
+    ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
+        prepare_reserved_delivery(source, request, video_max_bytes, reservation)
     }
 
     fn send(

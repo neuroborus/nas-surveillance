@@ -80,6 +80,15 @@ impl StartupReplay {
         Arc::clone(&self.storage)
     }
 
+    pub(crate) fn protect_hosted_workspace(&self) -> Result<(), MediaError> {
+        let spool = self
+            .storage
+            .lock()
+            .map_err(|_| MediaError::Unavailable)?
+            .transfer_spool();
+        spool.protect_shared_workspace()
+    }
+
     pub(crate) fn advance_durable(
         &mut self,
         cancelled: impl Fn() -> bool,
@@ -654,6 +663,47 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn hosted_workspace_is_protected_before_delivery_attaches() {
+        use super::super::{RecordingLimits, RecordingStart, Volume, grant_blocks};
+
+        let fixture = Fixture::new();
+        let settings = validated_settings(&fixture, "delivery_routes = [2001]");
+        drop(MediaStorage::open(&settings).unwrap());
+        let mut startup =
+            MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap())
+                .unwrap()
+                .startup_replay();
+        startup.protect_hosted_workspace().unwrap();
+        while startup.advance_durable(|| false).unwrap() != StartupProgress::Complete {}
+        let storage = startup.delivery_storage().unwrap();
+        let mut store = storage.lock().unwrap();
+        let archive = store.writer_budget(Volume::Archive);
+        let spool = store.transfer_spool();
+        assert_eq!(archive.pool, spool.budget.pool);
+        let unit = archive.unit;
+        let limits = RecordingLimits {
+            source: unit,
+            output: unit,
+            journal_fragments: unit,
+            journal_terminal: unit,
+        };
+        let recording = grant_blocks(unit, unit, 2 * unit, unit);
+        let available = archive.floor
+            + (recording + spool.transfer.slots() * spool.transfer.blocks(unit)) as u64;
+        let now = wall_time_ms().unwrap();
+        let start = RecordingStart::Incident {
+            triggered_at_ms: now,
+        };
+        spool.set_workspace_available(available - unit);
+        assert!(matches!(
+            store.reserve_recording(start, limits, now),
+            Err(MediaError::Pressure)
+        ));
+        spool.set_workspace_available(available);
+        assert!(store.reserve_recording(start, limits, now).is_ok());
+    }
 
     #[test]
     fn replay_preserves_route_commit_error_when_shutdown_arrives_during_the_write() {

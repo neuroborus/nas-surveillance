@@ -303,7 +303,10 @@ impl PoolReservation {
         pool.settle(current)?;
         if !pool.fits(
             budget,
-            pool.reserved - pool.owned_placed() + bytes + pool.capture_headroom(budget.unit)?,
+            pool.reserved - pool.owned_placed()
+                + bytes
+                + pool.capture_headroom(budget.unit)?
+                + pool.idle_transfer_blocks(budget.unit),
         )? {
             return Err(MediaError::Pressure);
         }
@@ -336,7 +339,10 @@ impl PoolReservation {
         let blocks = u128::from(bytes);
         if !pool.fits(
             budget,
-            pool.reserved - pool.owned_placed() + blocks + protection.remaining,
+            pool.reserved - pool.owned_placed()
+                + blocks
+                + protection.remaining
+                + pool.idle_transfer_blocks(budget.unit),
         )? {
             return Err(MediaError::Pressure);
         }
@@ -367,7 +373,10 @@ impl PoolReservation {
         pool.settle(None)?;
         if !pool.fits(
             budget,
-            pool.reserved - pool.owned_placed() + blocks + protection.remaining,
+            pool.reserved - pool.owned_placed()
+                + blocks
+                + protection.remaining
+                + pool.idle_transfer_blocks(budget.unit),
         )? {
             return Err(MediaError::Pressure);
         }
@@ -591,13 +600,16 @@ impl Growth {
             let needed = grant_blocks(self.source_bytes, 0, 0, unit) - placed;
             pool.fits_preview_capture(
                 &self.budget,
-                needed + protection.remaining,
+                needed + protection.remaining + pool.idle_transfer_blocks(unit),
                 self.transfer.blocks(unit),
             )?
         } else {
             pool.fits(
                 &self.budget,
-                pool.reserved - pool.owned_placed() + extra + protection.remaining,
+                pool.reserved - pool.owned_placed()
+                    + extra
+                    + protection.remaining
+                    + pool.idle_transfer_blocks(unit),
             )?
         };
         if !fits {

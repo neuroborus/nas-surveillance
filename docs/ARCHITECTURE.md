@@ -8,8 +8,8 @@ Offline tests use generated media and fake HTTP. The amd64 package assets pin
 the Rust builder and Ubuntu runtime, with non-root Compose and scoped mounts.
 The production executable, diagnostic and HOST acceptance are pending.
 Schema v10 adds canonical owned-preview grants to the shared runtime.
-Shared transfer accounting, production rollover and live early-preview binding
-follow in their reviewed stages.
+Hosted transfer workspaces now share the checked spool budget. Production
+rollover and live early-preview binding follow in their reviewed stages.
 [Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
@@ -897,33 +897,32 @@ before joining its worker. [Hosted fixtures](TESTING.md#hosted-manual-delivery)
 
 ## Hosted video preparation
 
-`transfer` receives an already authorized, immutable MP4 file lease and a
-private directory reservation. It prepares one payload at a time, borrows
-compliant sources in place and verifies actual file sizes strictly below
-both the configured and hosted limits. Payloads contain H.264 with AAC or
-explicitly report video-only output. Preparation preserves the archive
-original.
+Hosted preparation verifies H.264 with AAC or video-only MP4 below both upload
+ceilings. Archive splits verify independent decoding and source-relative A/V
+coverage. Preparation tries keyframe copy, then bounded encoding with fresh
+AAC priming at interior cuts and silence across audio gaps. Previews and manual
+clips fit one payload. The archive original stays intact.
 
-For archive splits, the module verifies independently decoded video frames
-and audio coverage over source-relative intervals. It tries keyframe stream
-copy and uses bounded H.264/AAC encoding when needed. Interior audio cuts
-decode before trimming and use fresh AAC priming. Re-encoding fills audio
-gaps with silence and verifies sample bounds. A preview or manual clip
-must fit its entire supplied window in one payload.
+FFmpeg and FFprobe use descriptors and reject fragmented or external media
+references. A locked workspace holds one unnamed candidate via `O_TMPFILE`,
+with a child file-size limit through muxer close. Cancellation and expiry
+join active reads and media children before cleanup.
 
-FFmpeg and FFprobe use descriptor-only media I/O. Preparation validates
-self-contained, non-fragmented MP4 and creates at most one unnamed
-temporary file in the locked workspace using `O_TMPFILE`. A child
-file-size limit covers writes through muxer close. Cancellation and expiry
-wait for active payload reads before closing the file, and interrupted
-preparation reaps the media child before cleanup.
+The shared bot and checked store protect preview and configured archive slots
+from fresh growth before startup replay. The existing spool cap counts durable
+use, pending growth and reservations once, with per-file rounding, placement
+credit and filesystem headroom. Archive admission protects unused preview
+allowance even above the legacy partition. Reopen preserves existing claims
+and receipts and allows completion within saved ceilings.
 
-Hosted slots and standalone anonymous reservations share the canonical spool
-cap and filesystem pool with media producers. Admission counts durable use,
-uncommitted producer growth and live transfer reservations once. The pool
-retains its free-space floor and allocation credits. Archive transfer slots
-reserve preview capture and upload headroom.
-Durable coordinates and receipts let retries regenerate the exact unconfirmed part.
+Provisional work occupies its lane while reserving outside the storage mutex.
+Local refusal defers it without an attempt. Before opening for materialization
+or charging an attempt, the worker rechecks identity, route, deadline and
+cancellation. A checked lease can send a compliant original directly if its
+span, length, digest and last-part flag match any sealed manifest. Otherwise
+one reservation covers description and exact regeneration of unconfirmed
+parts, sending, payload cleanup and receipt settlement, including SQLite
+busy retries within the shutdown settlement window.
 [Local transfer tests](TESTING.md#hosted-video-preparation)
 
 ## Replaceable interfaces
@@ -940,9 +939,11 @@ authorized requesters when the media is missing.
 The coordinator rechecks requester authorization after asynchronous SQLite
 and publication work and at media opening and handoff. An opaque handle
 expires after 60 seconds and is scoped to the service instance, recipient
-and published revision. The publication port opens the exact current revision
-as a read-only file. An unavailable or replaced revision cannot be served
-through that handle.
+and published revision. The publication port opens a read-only stream for the
+exact current revision. An unavailable or replaced revision cannot be served
+through that handle. When a preview reaches terminal delivery, its deletion
+intent closes new opens. Any live playback reader keeps the file's existing
+spool charge until the last reader closes and cleanup settles.
 
 An adapter separately verifies a configured automatic destination before
 taking event notices, starting a media handoff or reporting a receipt.

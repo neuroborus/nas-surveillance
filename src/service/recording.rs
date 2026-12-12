@@ -1,7 +1,6 @@
 //! Automatic staging and publication adapters for the assembled service.
 
 use std::{
-    fs::File,
     io,
     sync::{
         Arc, Mutex,
@@ -26,9 +25,9 @@ use crate::{
 };
 
 use super::{
-    CaptureEpoch, EventAvailability, EventMedia, EventMediaKind, FinalizedRecording, Publication,
-    PublicationProgress, PublicationStatus, ReadyEvent, Recorder, RecorderInput, RecorderStart,
-    SelectionClock, unix_ms,
+    CaptureEpoch, EventAvailability, EventMedia, EventMediaKind, EventReader, FinalizedRecording,
+    Publication, PublicationProgress, PublicationStatus, ReadyEvent, Recorder, RecorderInput,
+    RecorderStart, SelectionClock, unix_ms,
 };
 
 pub(super) fn ports(
@@ -564,28 +563,18 @@ impl Publication for ArchivePublisher {
         availability
     }
 
-    fn open_event_media(
+    fn open_event_reader(
         &mut self,
         requested: EventMedia,
         shutdown: &AtomicBool,
-    ) -> io::Result<Option<File>> {
-        let query = || {
-            self.event_media(requested.event, Some(requested.revision))
-                .map_err(io::Error::other)
-        };
-        let mut media = query()?;
-        let Some(media) = media.pop() else {
-            return Ok(None);
-        };
-        if shutdown.load(Ordering::Acquire)
-            || media.preview != (requested.kind == EventMediaKind::Preview)
-        {
-            return Ok(None);
-        }
-        let file = media.open().map_err(io::Error::other)?;
-        if file.is_none() || shutdown.load(Ordering::Acquire) || query()?.is_empty() {
-            return Ok(None);
-        }
-        Ok(file)
+    ) -> io::Result<Option<EventReader>> {
+        MediaProducer::new(&self.store)
+            .open_event_playback(
+                requested.event,
+                requested.revision,
+                requested.kind == EventMediaKind::Preview,
+                shutdown,
+            )
+            .map_err(io::Error::other)
     }
 }

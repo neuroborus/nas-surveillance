@@ -13,6 +13,7 @@ use crate::{
     orchestrator::{ActorId, ControlOrigin, DesiredState, RouteId},
     storage::{
         EventPart, MediaError, MediaProducer, PreviewRecovery, StartupProgress, StoragePreflight,
+        TransferSpool,
     },
 };
 use std::{
@@ -54,6 +55,7 @@ struct Synthetic {
     events: Sender<Event>,
     script: Mutex<HashMap<MediaJobId, VecDeque<Step>>>,
     verified: Option<RouteId>,
+    spool: Option<TransferSpool>,
 }
 
 struct SyntheticPayload {
@@ -86,6 +88,10 @@ impl DeliveryAdapter for Synthetic {
 
     fn bind_route(&self, route: RouteId, _: &Arc<Operation>) -> bool {
         self.route_verified(route)
+    }
+
+    fn shared_transfer_spool(&self) -> Option<&TransferSpool> {
+        self.spool.as_ref()
     }
 
     fn prepare(
@@ -309,7 +315,7 @@ impl Harness {
         script: HashMap<MediaJobId, VecDeque<Step>>,
         verified: Option<RouteId>,
     ) -> Self {
-        Self::build(Arc::new(Mutex::new(store)), now, script, verified)
+        Self::build(Arc::new(Mutex::new(store)), now, script, verified, None)
     }
 
     pub(super) fn with_store(
@@ -317,7 +323,23 @@ impl Harness {
         now: i64,
         script: HashMap<MediaJobId, VecDeque<Step>>,
     ) -> Self {
-        Self::build(store, now, script, None)
+        Self::build(store, now, script, None, None)
+    }
+
+    pub(super) fn with_workspace(
+        store: Arc<Mutex<MediaStorage>>,
+        now: i64,
+        verified: RouteId,
+        before_workspace: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let spool = store.lock().unwrap().transfer_spool();
+        let mut harness = Self::build(store, now, HashMap::new(), Some(verified), Some(spool));
+        harness.scheduler.set_checkpoint_hook(move |checkpoint| {
+            if checkpoint == Checkpoint::BeforeWorkspace {
+                before_workspace();
+            }
+        });
+        harness
     }
 
     fn build(
@@ -325,6 +347,7 @@ impl Harness {
         now: i64,
         script: HashMap<MediaJobId, VecDeque<Step>>,
         verified: Option<RouteId>,
+        spool: Option<TransferSpool>,
     ) -> Self {
         let (events, receiver) = mpsc::channel();
         let clock = Arc::new(AtomicI64::new(now));
@@ -335,6 +358,7 @@ impl Harness {
                 events,
                 script: Mutex::new(script),
                 verified,
+                spool,
             },
             move || Ok(worker_clock.load(Ordering::SeqCst)),
         )

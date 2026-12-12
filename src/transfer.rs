@@ -21,13 +21,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{
     config::{HOSTED_VIDEO_LIMIT_BYTES, MAX_RECORDING_SECONDS, Settings},
     delivery::{
-        Operation, PartRequest, PayloadError, PayloadIo, PreparedPart, SourceKind, SourceReader,
-        SourceSpan,
+        Operation, PartDescription, PartRequest, PayloadError, PayloadIo, PreparedPart, SourceKind,
+        SourceReader, SourceSpan,
     },
-    storage::{MediaError, TransferCharge, TransferLane, TransferPlacement, TransferSpool},
+    storage::{
+        MediaError, TransferCharge, TransferLane, TransferPlacement, TransferReservation,
+        TransferSpool,
+    },
 };
 
 const SOURCE_LIMIT_US: i64 = MAX_RECORDING_SECONDS as i64 * 1_000_000;
@@ -80,6 +85,10 @@ impl Workspace {
             cancellation,
             charge: None,
         }
+    }
+
+    pub(crate) fn byte_limit(&self) -> u64 {
+        self.bytes
     }
 
     pub(crate) fn reserved(
@@ -229,11 +238,64 @@ pub fn prepare_delivery(
     video_max_bytes: u64,
     spool: &TransferSpool,
 ) -> Result<PreparedPart<DeliveryPayload>, PayloadError> {
+    let lane = match source.kind() {
+        SourceKind::Preview => TransferLane::Preview,
+        SourceKind::Archive => TransferLane::Archive,
+    };
     let operation = source.operation().ok_or(PayloadError::Deadline)?;
     operation.check().map_err(|_| PayloadError::Deadline)?;
+    let ceiling = video_max_bytes.min(HOSTED_VIDEO_LIMIT_BYTES);
+    if ceiling.checked_sub(1) != Some(spool.payload_budget()) {
+        return Err(PayloadError::Admission);
+    }
+    let workspace = spool
+        .reserve(lane, operation.deadline(), Cancellation::default())
+        .map_err(|error| match error {
+            MediaError::Pressure => PayloadError::Admission,
+            _ => PayloadError::Io,
+        })?;
+    let mut part = prepare_hosted(
+        source,
+        request,
+        ceiling,
+        &workspace,
+        SourceUse::AllowOriginal,
+    )?;
+    part.payload.open._charge = workspace.charge;
+    Ok(part)
+}
+
+pub(crate) fn prepare_reserved_delivery(
+    source: SourceReader<'_>,
+    request: PartRequest,
+    video_max_bytes: u64,
+    reservation: &TransferReservation,
+) -> Result<PreparedPart<DeliveryPayload>, PayloadError> {
+    let ceiling = video_max_bytes.min(HOSTED_VIDEO_LIMIT_BYTES);
+    let workspace = reservation.workspace().ok_or(PayloadError::Admission)?;
+    if ceiling.checked_sub(1) != Some(workspace.byte_limit()) {
+        return Err(PayloadError::Admission);
+    }
+    let expected = match request {
+        PartRequest::Regenerate { expected, .. } => Some(expected),
+        PartRequest::Describe { .. } => None,
+    };
+    prepare_hosted(
+        source,
+        request,
+        ceiling,
+        workspace,
+        SourceUse::Materialize(expected),
+    )
+}
+
+fn delivery_request(
+    source: &SourceReader<'_>,
+    request: PartRequest,
+) -> Result<Request, PayloadError> {
     let id = source.job();
     let job = u64::try_from(id.number()).map_err(|_| PayloadError::Changed)?;
-    let (lane, request) = match source.kind() {
+    let request = match source.kind() {
         SourceKind::Preview => {
             match request {
                 PartRequest::Describe {
@@ -243,7 +305,7 @@ pub fn prepare_delivery(
                 PartRequest::Regenerate { part, .. } if part.job == id && part.ordinal == 0 => {}
                 _ => return Err(PayloadError::Changed),
             }
-            (TransferLane::Preview, Request::Clip { job })
+            Request::Clip { job }
         }
         SourceKind::Archive => {
             let part = |ordinal, span: SourceSpan| {
@@ -275,19 +337,61 @@ pub fn prepare_delivery(
                 }
                 _ => return Err(PayloadError::Changed),
             };
-            (TransferLane::Archive, Request::Archive { job, resume })
+            Request::Archive { job, resume }
         }
     };
+    Ok(request)
+}
+
+pub(crate) fn direct_delivery(
+    source: SourceReader<'_>,
+    request: PartRequest,
+    video_max_bytes: u64,
+) -> Option<PreparedPart<DeliveryPayload>> {
     let ceiling = video_max_bytes.min(HOSTED_VIDEO_LIMIT_BYTES);
-    if ceiling.checked_sub(1) != Some(spool.payload_budget()) {
-        return Err(PayloadError::Admission);
+    if source.byte_len() >= ceiling {
+        return None;
     }
-    let workspace = spool
-        .reserve(lane, operation.deadline(), Cancellation::default())
-        .map_err(|error| match error {
-            MediaError::Pressure => PayloadError::Admission,
-            _ => PayloadError::Io,
-        })?;
+    let control = Control::Delivery(source.operation()?);
+    control.check().ok()?;
+    let file = reopen(source.file()?).ok()?;
+    let media = probe(&file, None, &control).ok()?;
+    if !media.deliverable(source.byte_len(), ceiling) {
+        return None;
+    }
+    let request = delivery_request(&source, request).ok()?;
+    let selection = select(&media, request, source.byte_len(), source.byte_len()).ok()??;
+    if selection.span != media.span {
+        return None;
+    }
+    let info = media.info(
+        selection.id,
+        selection.span,
+        source.byte_len(),
+        PayloadKind::Original,
+    );
+    Some(delivery_part(
+        OpenPayload {
+            candidate: Candidate {
+                file,
+                placement: None,
+            },
+            _directory: None,
+            _charge: None,
+        },
+        info,
+    ))
+}
+
+fn prepare_hosted(
+    source: SourceReader<'_>,
+    request: PartRequest,
+    ceiling: u64,
+    workspace: &Workspace,
+    source_use: SourceUse,
+) -> Result<PreparedPart<DeliveryPayload>, PayloadError> {
+    let operation = source.operation().ok_or(PayloadError::Deadline)?;
+    let request = delivery_request(&source, request)?;
     let verified = AuthorizedSource {
         file: source.file().ok_or(PayloadError::Io)?,
         byte_len: Some(source.byte_len()),
@@ -298,6 +402,7 @@ pub fn prepare_delivery(
         request,
         ceiling,
         &Control::Delivery(operation),
+        source_use,
         &mut |_| {},
     )
     .map_err(|error| match error {
@@ -312,8 +417,12 @@ pub fn prepare_delivery(
         _ => PayloadError::Io,
     })?
     .ok_or(PayloadError::Changed)?;
+    Ok(delivery_part(open, info))
+}
+
+fn delivery_part(open: OpenPayload, info: PayloadInfo) -> PreparedPart<DeliveryPayload> {
     let interval = info.part.interval;
-    Ok(PreparedPart {
+    PreparedPart {
         source: SourceSpan {
             start: interval.start.as_micros() as u64,
             end: interval.end.as_micros() as u64,
@@ -324,7 +433,7 @@ pub fn prepare_delivery(
             info,
             offset: 0,
         },
-    })
+    }
 }
 
 /// Prepares at most one payload. None means the caller confirmed the final
@@ -348,29 +457,38 @@ pub fn prepare<'a>(
         .delivery()
         .video_max_bytes
         .min(HOSTED_VIDEO_LIMIT_BYTES);
-    let Some((open, info)) = prepare_open(
+    let Some((mut open, info)) = prepare_open(
         &source,
-        workspace,
+        &workspace,
         request,
         ceiling,
         &control,
+        SourceUse::AllowOriginal,
         &mut progress,
     )?
     else {
         return Ok(None);
     };
+    open._charge = workspace.charge;
     let payload = Payload::new(open, info, source, cancellation.clone(), expiry)?;
     progress(Progress::Ready(info));
     control.check()?;
     Ok(Some(payload))
 }
 
+enum SourceUse {
+    AllowOriginal,
+    // Any original that matches the exact send contract was handled by direct admission.
+    Materialize(Option<PartDescription>),
+}
+
 fn prepare_open(
     source: &AuthorizedSource<'_>,
-    workspace: Workspace,
+    workspace: &Workspace,
     request: Request,
     ceiling: u64,
     control: &Control<'_>,
+    source_use: SourceUse,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Option<(OpenPayload, PayloadInfo)>, TransferError> {
     control.check()?;
@@ -393,8 +511,13 @@ fn prepare_open(
     control.check()?;
 
     progress(Progress::Inspecting);
-    let media = probe(&source_file, &directory, control)?;
-    let can_borrow = media.deliverable(metadata.len(), ceiling);
+    let media = probe(&source_file, Some(&directory), control)?;
+    let can_borrow = matches!(source_use, SourceUse::AllowOriginal)
+        && media.deliverable(metadata.len(), ceiling);
+    let expected = match source_use {
+        SourceUse::AllowOriginal => None,
+        SourceUse::Materialize(expected) => expected,
+    };
     let limit = workspace.bytes.min(ceiling - 1);
     let planning_limit = if can_borrow { metadata.len() } else { limit };
     let Some(selection) = select(&media, request, metadata.len(), planning_limit)? else {
@@ -428,6 +551,7 @@ fn prepare_open(
             ceiling,
             id,
             output_limited: false,
+            expected,
             progress,
         };
         match work.part(span, flexible)? {
@@ -445,8 +569,8 @@ fn prepare_open(
     Ok(Some((
         OpenPayload {
             candidate,
-            _directory: directory,
-            _charge: workspace.charge,
+            _directory: Some(directory),
+            _charge: None,
         },
         info,
     )))
@@ -493,7 +617,7 @@ struct LeaseState {
 struct OpenPayload {
     // Drop both descriptors before releasing the storage reservation.
     candidate: Candidate,
-    _directory: File,
+    _directory: Option<File>,
     _charge: Option<TransferCharge>,
 }
 
@@ -936,6 +1060,7 @@ struct Preparation<'a, 'b> {
     ceiling: u64,
     id: PartId,
     output_limited: bool,
+    expected: Option<PartDescription>,
     progress: &'b mut dyn FnMut(Progress),
 }
 
@@ -1014,7 +1139,7 @@ impl Preparation<'_, '_> {
             .map_err(|_| TransferError::Workspace)?;
         let output = Candidate { file, placement };
         let file = &output.file;
-        let mut command = media_command("ffmpeg", self.source, self.directory)?;
+        let mut command = media_command("ffmpeg", self.source, Some(self.directory))?;
         command.args([
             "-nostdin",
             "-xerror",
@@ -1094,7 +1219,9 @@ impl Preparation<'_, '_> {
             "fd:",
         ]);
         command.stdout(file.try_clone().map_err(|_| TransferError::ToolIo)?);
-        let limit = self.limit;
+        let limit = self
+            .expected
+            .map_or(self.limit, |part| self.limit.min(part.bytes));
         // SAFETY: the callback does only async-signal-safe work before exec.
         unsafe {
             command.pre_exec(move || {
@@ -1120,10 +1247,10 @@ impl Preparation<'_, '_> {
             self.control.check()?;
             return Ok(None);
         }
-        if !written || bytes == 0 {
+        if !written || bytes == 0 || self.expected.is_some_and(|part| part.bytes != bytes) {
             return Ok(None);
         }
-        let candidate = match probe(file, self.directory, self.control) {
+        let candidate = match probe(file, Some(self.directory), self.control) {
             Ok(candidate) => candidate,
             Err(TransferError::MalformedMedia | TransferError::UnsupportedMedia) => {
                 return Ok(None);
@@ -1135,8 +1262,41 @@ impl Preparation<'_, '_> {
         {
             return Ok(None);
         }
-        Ok(Some((output, self.media.info(self.id, span, bytes, kind))))
+        let info = self.media.info(self.id, span, bytes, kind);
+        if let Some(expected) = self.expected {
+            let interval = info.part.interval;
+            let source = SourceSpan {
+                start: interval.start.as_micros() as u64,
+                end: interval.end.as_micros() as u64,
+            };
+            if expected.source != source
+                || expected.last != (interval.end == info.source_end)
+                || expected.sha256 != candidate_digest(file, bytes, self.control)?
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some((output, info)))
     }
+}
+
+fn candidate_digest(
+    file: &File,
+    len: u64,
+    control: &Control<'_>,
+) -> Result<[u8; 32], TransferError> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 16 * 1024];
+    let mut offset = 0;
+    while offset < len {
+        control.check()?;
+        let count = buffer.len().min((len - offset) as usize);
+        file.read_exact_at(&mut buffer[..count], offset)
+            .map_err(|_| TransferError::ToolIo)?;
+        hash.update(&buffer[..count]);
+        offset += count as u64;
+    }
+    Ok(hash.finalize().into())
 }
 
 fn seconds(micros: i64) -> String {
@@ -1220,7 +1380,11 @@ fn same_span(actual: Span, expected: Span, tolerance: i64) -> bool {
         && (actual.end - expected.end).abs() <= tolerance
 }
 
-fn media_command(program: &str, input: &File, directory: &File) -> Result<Command, TransferError> {
+fn media_command(
+    program: &str,
+    input: &File,
+    directory: Option<&File>,
+) -> Result<Command, TransferError> {
     let mut command = Command::new(program);
     command.env_clear().env("LC_ALL", "C");
     command.args([
@@ -1249,7 +1413,9 @@ fn media_command(program: &str, input: &File, directory: &File) -> Result<Comman
         "2",
     ]);
     command.stdin(reopen(input).map_err(|_| TransferError::ToolIo)?);
-    inherit_workspace_lock(&mut command, directory);
+    if let Some(directory) = directory {
+        inherit_workspace_lock(&mut command, directory);
+    }
     Ok(command)
 }
 
@@ -1384,7 +1550,7 @@ fn read_pipe(pipe: &mut impl Read, buffer: &mut [u8]) -> Result<Option<usize>, T
     }
 }
 
-fn probe(file: &File, directory: &File, control: &Control) -> Result<Media, TransferError> {
+fn probe(file: &File, directory: Option<&File>, control: &Control) -> Result<Media, TransferError> {
     inspect_container(file, control)?;
     let mut command = media_command("ffprobe", file, directory)?;
     command.args([
@@ -1483,7 +1649,7 @@ fn probe(file: &File, directory: &File, control: &Control) -> Result<Media, Tran
 
 fn decode(
     file: &File,
-    directory: &File,
+    directory: Option<&File>,
     control: &Control,
     video: &Stream,
     mut audio: Option<&mut AudioStream>,
@@ -1935,7 +2101,7 @@ mod tests {
                         file,
                         placement: None,
                     },
-                    _directory: locked,
+                    _directory: Some(locked),
                     _charge: workspace.charge,
                 },
                 info,

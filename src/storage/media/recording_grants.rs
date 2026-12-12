@@ -85,7 +85,14 @@ pub struct RecordingState {
 
 /// Spool capacity for one temporary transfer payload. Hold this guard until
 /// the payload and its descriptors have been closed and cleanup has finished.
-pub struct TransferReservation {
+pub struct TransferReservation(TransferBacking);
+
+enum TransferBacking {
+    Anonymous(AnonymousTransfer),
+    Hosted(crate::transfer::Workspace),
+}
+
+struct AnonymousTransfer {
     payload: Option<((u64, u64), File)>,
     pool: PoolReservation,
     spool: super::Pool,
@@ -96,12 +103,53 @@ pub struct TransferReservation {
 
 impl TransferReservation {
     pub fn byte_limit(&self) -> u64 {
-        self.bytes
+        match &self.0 {
+            TransferBacking::Anonymous(transfer) => transfer.bytes,
+            TransferBacking::Hosted(workspace) => workspace.byte_limit(),
+        }
+    }
+
+    pub(super) fn hosted(workspace: crate::transfer::Workspace) -> Self {
+        Self(TransferBacking::Hosted(workspace))
+    }
+
+    pub(crate) fn workspace(&self) -> Option<&crate::transfer::Workspace> {
+        match &self.0 {
+            TransferBacking::Hosted(workspace) => Some(workspace),
+            TransferBacking::Anonymous(_) => None,
+        }
+    }
+
+    fn anonymous(&mut self) -> Result<&mut AnonymousTransfer, MediaError> {
+        match &mut self.0 {
+            TransferBacking::Anonymous(transfer) => Ok(transfer),
+            TransferBacking::Hosted(_) => Err(MediaError::Unavailable),
+        }
     }
 
     /// Create a bounded anonymous payload in the reserved spool pool.
     /// Sync the writer during preparation to credit its allocated blocks.
     pub fn prepare_payload(&mut self) -> Result<TransferWriter<'_>, MediaError> {
+        self.anonymous()?.prepare_payload()
+    }
+
+    /// Attach the completed anonymous payload and credit its synced blocks.
+    /// The caller transfers the only descriptor and ends all writes first.
+    pub fn attach_payload(&mut self, file: File) -> Result<(), MediaError> {
+        self.anonymous()?.attach_payload(file)
+    }
+
+    pub fn payload(&mut self) -> Option<impl Read + Seek + '_> {
+        self.anonymous()
+            .ok()?
+            .payload
+            .as_mut()
+            .map(|(_, file)| file)
+    }
+}
+
+impl AnonymousTransfer {
+    fn prepare_payload(&mut self) -> Result<TransferWriter<'_>, MediaError> {
         if self.payload.is_some() {
             return Err(MediaError::Unavailable);
         }
@@ -114,7 +162,7 @@ impl TransferReservation {
         let stat = file.metadata()?;
         let key = (stat.dev(), stat.ino());
         let pool = &self.pool.space;
-        let limit = self.byte_limit();
+        let limit = self.bytes;
         pool.lock()
             .map_err(|_| MediaError::File)?
             .transfer_blocks
@@ -131,16 +179,14 @@ impl TransferReservation {
         })
     }
 
-    /// Attach the completed anonymous payload and credit its synced blocks.
-    /// The caller transfers the only descriptor and ends all writes first.
-    pub fn attach_payload(&mut self, file: File) -> Result<(), MediaError> {
+    fn attach_payload(&mut self, file: File) -> Result<(), MediaError> {
         if self.payload.is_some() {
             return Err(MediaError::Unavailable);
         }
         let metadata = file.metadata()?;
         if !metadata.is_file()
             || metadata.nlink() != 0
-            || metadata.len() > self.byte_limit()
+            || metadata.len() > self.bytes
             || filesystem_pool(&file)? != self.spool
         {
             return Err(MediaError::File);
@@ -152,20 +198,15 @@ impl TransferReservation {
             return Err(MediaError::Unavailable);
         }
         file.sync_all()?;
-        let placed =
-            super::observed_blocks(&file, self.unit, rounded(self.byte_limit(), self.unit))?;
+        let placed = super::observed_blocks(&file, self.unit, rounded(self.bytes, self.unit))?;
         drop(file);
         pool.transfer_blocks.insert(key, placed);
         self.payload = Some((key, readonly));
         Ok(())
     }
-
-    pub fn payload(&mut self) -> Option<impl Read + Seek + '_> {
-        self.payload.as_mut().map(|(_, file)| file)
-    }
 }
 
-impl Drop for TransferReservation {
+impl Drop for AnonymousTransfer {
     fn drop(&mut self) {
         if let Some((key, file)) = self.payload.take()
             && let Ok(mut pool) = self.pool.space.lock()
@@ -576,14 +617,16 @@ impl Owner<'_> {
             Ok((budget, space, store.spool.pool, store.transfer_budget))
         })?;
         let pool = PoolReservation::reserve_transfer(&space, &budget, transfer, bytes)?;
-        Ok(TransferReservation {
-            payload: None,
-            pool,
-            spool,
-            directory: budget.directory,
-            unit: budget.unit,
-            bytes,
-        })
+        Ok(TransferReservation(TransferBacking::Anonymous(
+            AnonymousTransfer {
+                payload: None,
+                pool,
+                spool,
+                directory: budget.directory,
+                unit: budget.unit,
+                bytes,
+            },
+        )))
     }
 
     fn reserve_recording(

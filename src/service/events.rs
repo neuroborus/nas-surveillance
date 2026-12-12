@@ -1,5 +1,4 @@
 use std::{
-    fs::File,
     io,
     sync::{
         Arc,
@@ -15,7 +14,8 @@ use crate::{
 };
 
 use super::{
-    Admission, Control, Coordinator, QueuedNotice, ReplyPort, Request, RequestTicket, Signals,
+    Admission, Control, Coordinator, EventReader, QueuedNotice, ReplyPort, Request, RequestTicket,
+    Signals,
     workers::{PublicationOperation, StorageOperation},
 };
 
@@ -125,10 +125,10 @@ pub enum EventCommand {
 
 pub enum EventReply {
     Recent(Vec<EventSummary>),
-    Opened(File),
+    Opened(EventReader),
     Delivery {
         attempt: DeliveryAttempt,
-        file: File,
+        file: EventReader,
     },
     DeliveryReported {
         attempt: DeliveryAttempt,
@@ -500,7 +500,7 @@ impl Coordinator<'_> {
             .send(PublicationOperation::Open(handle.media));
     }
 
-    pub(super) fn event_media_opened(&mut self, result: io::Result<Option<File>>) {
+    pub(super) fn event_media_opened(&mut self, result: io::Result<Option<EventReader>>) {
         let Some(Pending::Open {
             reply,
             handle,

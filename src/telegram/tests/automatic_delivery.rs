@@ -30,29 +30,42 @@ impl Fixture {
     }
 
     fn delivery_settings_for_routes(&self, max_attempts: u32, routes: &str) -> Settings {
-        Settings::parse(
-            &include_str!("../../../config.example.toml")
-                .replace("/data/", &format!("{}/", self.0.display()))
-                .replace(
-                    "/run/surveillance/scratch",
-                    self.0.join("scratch").to_str().unwrap(),
-                )
-                .replace("control = []", "control = [{actor = 1, route = 2001}]")
-                .replace(
-                    "delivery_routes = []",
-                    &format!("delivery_routes = {routes}"),
-                )
-                .replace(
-                    "min_archive_free_bytes = 10000000000",
-                    "min_archive_free_bytes = 1",
-                )
-                .replace("video_max_bytes = 45000000", "video_max_bytes = 256000")
-                .replace(
-                    "max_attempts = 12",
-                    &format!("max_attempts = {max_attempts}"),
-                ),
-        )
-        .unwrap()
+        self.delivery_settings_with_ceiling(max_attempts, routes, CEILING)
+    }
+
+    fn delivery_settings_with_ceiling(
+        &self,
+        max_attempts: u32,
+        routes: &str,
+        ceiling: u64,
+    ) -> Settings {
+        Settings::parse(&self.delivery_settings_text(max_attempts, routes, ceiling)).unwrap()
+    }
+
+    fn delivery_settings_text(&self, max_attempts: u32, routes: &str, ceiling: u64) -> String {
+        include_str!("../../../config.example.toml")
+            .replace("/data/", &format!("{}/", self.0.display()))
+            .replace(
+                "/run/surveillance/scratch",
+                self.0.join("scratch").to_str().unwrap(),
+            )
+            .replace("control = []", "control = [{actor = 1, route = 2001}]")
+            .replace(
+                "delivery_routes = []",
+                &format!("delivery_routes = {routes}"),
+            )
+            .replace(
+                "min_archive_free_bytes = 10000000000",
+                "min_archive_free_bytes = 1",
+            )
+            .replace(
+                "video_max_bytes = 45000000",
+                &format!("video_max_bytes = {ceiling}"),
+            )
+            .replace(
+                "max_attempts = 12",
+                &format!("max_attempts = {max_attempts}"),
+            )
     }
 
     fn generate(&self, name: &str, size: &str, duration: &str) -> PathBuf {
@@ -222,6 +235,7 @@ fn run(command: &mut Command) -> Output {
     result
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct ManifestPart {
     id: TransferPartId,
     span: SourceSpan,
@@ -525,6 +539,10 @@ fn prepared_v9_recovers_workspace_and_delivers_replayed_archive() {
     fs::DirBuilder::new().mode(0o700).create(&slot).unwrap();
     store.recover_transfer_workspaces().unwrap();
     assert!(!slot.exists());
+    let recovered = reserve().unwrap();
+    assert!(slot.is_dir());
+    drop(recovered);
+    assert!(!slot.exists());
     drop(spool);
     store.replace_delivery_authorization(&settings).unwrap();
     assert!(!route_allowed());
@@ -540,7 +558,7 @@ fn prepared_v9_recovers_workspace_and_delivers_replayed_archive() {
             let bytes = bytes.clone();
             async move {
                 if request.url().path().ends_with("/sendVideo") {
-                    assert!(slot.is_dir());
+                    assert!(!slot.exists());
                     let upload = Upload::capture(request).await?;
                     assert_eq!(upload.video, bytes);
                     assert_eq!(
@@ -567,6 +585,523 @@ fn prepared_v9_recovers_workspace_and_delivers_replayed_archive() {
     assert_eq!(parts[0].receipt.as_deref(), Some("46"));
     assert!(fixture.manifest(revoked_job).is_empty());
     assert!(!slot.exists());
+}
+
+#[test]
+fn shared_workspace_revalidates_expiry_route_and_shutdown_after_reserving() {
+    enum Stop {
+        Expiry,
+        Revocation,
+        Shutdown,
+    }
+
+    for stop in [Stop::Expiry, Stop::Revocation, Stop::Shutdown] {
+        let fixture = Fixture::new();
+        let settings = fixture.delivery_settings(1);
+        let mut store = MediaStorage::open(&settings).unwrap();
+        // These bytes require workspace before a materialization open.
+        let (event, _, job) = archive_without_preview(&mut store, &vec![0; CEILING as usize]);
+        let source = watch_open(&fixture.0.join("recordings").join(event.archive_name()));
+        let spool = store.transfer_spool();
+        let (client, _) = mock_with_settings(&settings, private_lookup);
+        let (mut client, calls) = with_mock_send(client, |_| async {
+            panic!("a cancelled selection started a send")
+        });
+        use_storage_policy(&mut client, &store);
+        let client = Arc::new(client);
+        let adapter = HostedDelivery::new(Arc::clone(&client), spool.clone());
+        let store = Arc::new(Mutex::new(store));
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let worker_clock = Arc::clone(&clock);
+        let mut delivery = DeliveryLoop::with_clock(Arc::clone(&store), adapter, move || {
+            Ok(worker_clock.load(Ordering::SeqCst))
+        })
+        .unwrap();
+        let handle = delivery.handle();
+        let verifier = DeliveryVerifier::start(client, handle.clone()).unwrap();
+        wait_for_proof(&verifier, LOOKUP_ROUTE);
+        let (stage, reached) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        delivery.set_checkpoint_hook(move |checkpoint| {
+            if checkpoint == Checkpoint::AfterWorkspace {
+                stage.send(()).unwrap();
+                gate.lock().unwrap().recv_timeout(WATCHDOG).unwrap();
+            }
+        });
+        delivery.tick().unwrap();
+        reached.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(fixture.workspaces(), 1);
+        assert_eq!(fixture.attempts(job), 0);
+        match stop {
+            Stop::Expiry => clock.store(EXPIRY, Ordering::SeqCst),
+            Stop::Revocation => store
+                .lock()
+                .unwrap()
+                .replace_delivery_authorization(&fixture.delivery_settings_for_routes(1, "[2002]"))
+                .unwrap(),
+            Stop::Shutdown => handle.stop(),
+        }
+        release.send(()).unwrap();
+        let deadline = Instant::now() + WATCHDOG;
+        while spool.reserved_filesystem_bytes() != 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(delivery);
+        assert_eq!(fixture.workspaces(), 0);
+        assert_eq!(fixture.attempts(job), 0);
+        assert!(fixture.manifest(job).is_empty());
+        assert!(!saw_open(&source));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+#[ignore = "requires local FFmpeg and FFprobe"]
+fn shared_workspace_wait_preserves_preview_progress_and_receipt_charge() {
+    let fixture = Fixture::new();
+    let settings = fixture.delivery_settings(1);
+    let original = fs::read(fixture.generate("large.mp4", "640x360", "3.2")).unwrap();
+    let preview = fs::read(fixture.generate("small.mp4", "160x90", "1.2")).unwrap();
+    assert!(original.len() > CEILING as usize);
+    assert!(preview.len() < CEILING as usize);
+
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let (event, _, archive_job) = archive_without_preview(&mut store, &original);
+    let (other, _, next_archive) = archive_without_preview(&mut store, &original);
+    let incident = store.start_incident(NOW).unwrap().incident;
+    let preview_id = publish_preview(&mut store, incident, &preview);
+    let preview_job = store
+        .automatic_jobs_after_at(preview_id, None, NOW)
+        .unwrap()[0]
+        .0;
+    let source = watch_open(&fixture.0.join("recordings").join(event.archive_name()));
+    let other_source = watch_open(&fixture.0.join("recordings").join(other.archive_name()));
+    let spool = store.transfer_spool();
+    let workspace = spool
+        .reserve(
+            TransferLane::Archive,
+            Instant::now() + WATCHDOG,
+            Cancellation::default(),
+        )
+        .unwrap();
+
+    let archive_captions = [archive_job, next_archive]
+        .map(|job| format!("Recording part {}", TransferPartId { job, ordinal: 0 }));
+    let sent_archive = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&sent_archive);
+    let (client, _) = mock_with_settings(&settings, private_lookup);
+    let (mut client, calls) = with_mock_send(client, move |request| {
+        let preview = preview.clone();
+        let observed = Arc::clone(&observed);
+        let archive_captions = archive_captions.clone();
+        async move {
+            let upload = Upload::capture(request).await?;
+            if archive_captions.contains(&upload.caption) {
+                observed.store(true, Ordering::SeqCst);
+            } else {
+                assert_eq!(upload.video, preview);
+            }
+            Ok(async_response(200, ACK))
+        }
+    });
+    use_storage_policy(&mut client, &store);
+    let client = Arc::new(client);
+    let adapter = HostedDelivery::new(Arc::clone(&client), spool.clone());
+    let store = Arc::new(Mutex::new(store));
+    let mut delivery = DeliveryLoop::with_clock(Arc::clone(&store), adapter, || Ok(NOW)).unwrap();
+    let verifier = DeliveryVerifier::start(client, delivery.handle()).unwrap();
+    wait_for_proof(&verifier, LOOKUP_ROUTE);
+    let (stage, reached) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    delivery.set_checkpoint_hook(move |checkpoint| {
+        if matches!(
+            checkpoint,
+            Checkpoint::BeforeWorkspace
+                | Checkpoint::WorkspaceAdmissionBusy
+                | Checkpoint::ReceiptBusy
+        ) || (checkpoint == Checkpoint::BeforeReceipt && sent_archive.load(Ordering::SeqCst))
+        {
+            stage.send(checkpoint).unwrap();
+            gate.lock().unwrap().recv_timeout(WATCHDOG).unwrap();
+        }
+    });
+
+    delivery.tick().unwrap();
+    assert_eq!(
+        reached.recv_timeout(WATCHDOG).unwrap(),
+        Checkpoint::BeforeWorkspace
+    );
+    drive_until(&mut delivery, || {
+        store
+            .lock()
+            .unwrap()
+            .delivery_status(preview_job)
+            .unwrap()
+            .confirmed
+    });
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.workspaces(), 1);
+    assert_eq!(fixture.attempts(archive_job), 0);
+    assert_eq!(fixture.attempts(next_archive), 0);
+    assert!(!saw_open(&source));
+    assert!(!saw_open(&other_source));
+
+    // The occupied workspace refuses the selected archive with no attempt.
+    // The next provisional selection still owns the one archive lane.
+    release.send(()).unwrap();
+    let await_workspace = |delivery: &mut DeliveryLoop<HostedDelivery>| {
+        drive_until(delivery, || match reached.try_recv() {
+            Ok(checkpoint) => {
+                assert_eq!(checkpoint, Checkpoint::BeforeWorkspace);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(error) => panic!("workspace worker exited: {error}"),
+        });
+    };
+    await_workspace(&mut delivery);
+    assert_eq!(fixture.attempts(archive_job), 0);
+    assert_eq!(fixture.attempts(next_archive), 0);
+    assert!(!saw_open(&source));
+    assert!(!saw_open(&other_source));
+    drop(workspace);
+    spool.fail_next_workspace_open();
+    release.send(()).unwrap();
+    await_workspace(&mut delivery);
+    assert_eq!(fixture.workspaces(), 0);
+    assert_eq!(
+        fixture.attempts(archive_job) + fixture.attempts(next_archive),
+        0
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Reuse the preview lane after the failed archive setup and before retry.
+    let bytes = fs::read(fixture.0.join("small.mp4")).unwrap();
+    let unrelated = {
+        let mut store = store.lock().unwrap();
+        let incident = store.start_incident(NOW).unwrap().incident;
+        let preview = publish_preview(&mut store, incident, &bytes);
+        store.automatic_jobs_after_at(preview, None, NOW).unwrap()[0].0
+    };
+    drive_until(&mut delivery, || {
+        store
+            .lock()
+            .unwrap()
+            .delivery_status(unrelated)
+            .unwrap()
+            .confirmed
+    });
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    // Block the attempt transaction after workspace admission.
+    let db = rusqlite::Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        reached.recv_timeout(WATCHDOG).unwrap(),
+        Checkpoint::WorkspaceAdmissionBusy
+    );
+    assert_eq!(fixture.workspaces(), 0);
+    assert_eq!(fixture.attempts(archive_job), 0);
+    assert_eq!(fixture.attempts(next_archive), 0);
+    assert!(!saw_open(&source));
+    assert!(!saw_open(&other_source));
+    db.execute_batch("ROLLBACK").unwrap();
+    release.send(()).unwrap();
+    await_workspace(&mut delivery);
+    release.send(()).unwrap();
+    assert_eq!(
+        reached.recv_timeout(WATCHDOG).unwrap(),
+        Checkpoint::BeforeReceipt
+    );
+    assert_eq!(fixture.workspaces(), 1);
+    let charged = spool.reserved_filesystem_bytes();
+    assert!(charged > 0);
+    db.execute_batch("BEGIN").unwrap();
+    db.query_row("SELECT id FROM media_jobs LIMIT 1", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        reached.recv_timeout(WATCHDOG).unwrap(),
+        Checkpoint::ReceiptBusy
+    );
+    assert_eq!(fixture.workspaces(), 1);
+    assert_eq!(spool.reserved_filesystem_bytes(), charged);
+    assert!(
+        fixture
+            .manifest(archive_job)
+            .iter()
+            .chain(&fixture.manifest(next_archive))
+            .all(|part| part.receipt.is_none())
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    release.send(()).unwrap();
+    // The worker settles independently. Avoid selecting further parts.
+    let deadline = Instant::now() + WATCHDOG;
+    while fixture.workspaces() != 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(delivery);
+    assert_eq!(spool.reserved_filesystem_bytes(), 0);
+    assert_eq!(
+        fixture.attempts(archive_job) + fixture.attempts(next_archive),
+        1
+    );
+    assert_eq!(
+        fixture
+            .manifest(archive_job)
+            .iter()
+            .chain(&fixture.manifest(next_archive))
+            .filter(|part| part.receipt.as_deref() == Some("46"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires local FFmpeg and FFprobe"]
+fn shared_workspace_scheduler_preserves_preview_at_exact_capacity() {
+    let fixture = Fixture::new();
+    let preview = fs::read(fixture.generate("large-preview.mp4", "640x360", "1.2")).unwrap();
+    assert!(preview.len() >= CEILING as usize);
+    let initial = fixture.delivery_settings(1);
+    let capture = initial.recording().preview_source_bytes();
+    let cap = capture + preview.len() as u64 + 2 * (CEILING - 1);
+    let settings = Settings::parse(
+        &fixture
+            .delivery_settings_text(1, "[2001]", CEILING)
+            .replace("spool_bytes = 536870912", &format!("spool_bytes = {cap}")),
+    )
+    .unwrap();
+    assert_eq!(settings.storage().spool_bytes, cap);
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let (_, _, stalled_archive) = archive_without_preview(&mut store, &preview);
+    let (_, _, queued_archive) = archive_without_preview(&mut store, &preview);
+
+    let expired = store.start_incident(0).unwrap();
+    let expired_media = store.begin_archive(expired).unwrap();
+    let mut grant = store.grow(expired_media, 1, 3).unwrap();
+    grant.output.as_mut().unwrap().write_all(b"old").unwrap();
+    drop(grant);
+    store.publish(expired_media, 0, &[]).unwrap();
+    let expired_path = fixture.0.join("recordings").join(expired.archive_name());
+    assert!(expired_path.exists());
+
+    let recording = store.start_incident(NOW).unwrap().incident;
+    let producer_id = store.begin_preview(recording).unwrap();
+    let mut producer = store.grow(producer_id, capture, 0).unwrap();
+    producer.source.write_all(b"capture").unwrap();
+    producer.source.sync_all().unwrap();
+
+    let spool = store.transfer_spool();
+    let workspace = fixture.0.join("spool/transfer-workspaces/slot-0");
+    let (client, _) = mock_with_settings(&settings, private_lookup);
+    let (mut client, calls) = with_mock_send(client, move |request| {
+        let workspace = workspace.clone();
+        async move {
+            assert!(workspace.is_dir());
+            assert!((Upload::capture(request).await?.video.len() as u64) < CEILING);
+            Ok(async_response(200, ACK))
+        }
+    });
+    use_storage_policy(&mut client, &store);
+    let client = Arc::new(client);
+    let adapter = HostedDelivery::new(Arc::clone(&client), spool.clone());
+    let store = Arc::new(Mutex::new(store));
+    let now = Arc::new(AtomicI64::new(NOW));
+    let clock = Arc::clone(&now);
+    let mut delivery = DeliveryLoop::with_clock(Arc::clone(&store), adapter, move || {
+        Ok(clock.load(Ordering::SeqCst))
+    })
+    .unwrap();
+    let handle = delivery.handle();
+    let verifier = DeliveryVerifier::start(client, handle.clone()).unwrap();
+    wait_for_proof(&verifier, LOOKUP_ROUTE);
+    let (occupied, entered) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let first = AtomicBool::new(true);
+    let selections = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&selections);
+    delivery.set_checkpoint_hook(move |checkpoint| {
+        if checkpoint == Checkpoint::BeforeWorkspace {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+        if checkpoint == Checkpoint::AfterWorkspace && first.swap(false, Ordering::SeqCst) {
+            occupied.send(()).unwrap();
+            gate.lock().unwrap().recv_timeout(WATCHDOG).unwrap();
+        }
+    });
+    delivery.tick().unwrap();
+    entered.recv_timeout(WATCHDOG).unwrap();
+    assert_eq!(fixture.workspaces(), 1);
+    assert_eq!(fixture.attempts(stalled_archive), 0);
+
+    let (preview_job, preview_media, held_archive_media, event, revision) = {
+        let mut store = store.lock().unwrap();
+        let event = store.start_incident(NOW).unwrap();
+        let media = publish_preview(&mut store, event.incident, &preview);
+        let held = publish_archive(&mut store, event, &preview);
+        let job = store.automatic_jobs_after_at(media, None, NOW).unwrap()[0].0;
+        let ready = store
+            .event_ready_media(event.incident, None)
+            .unwrap()
+            .into_iter()
+            .find(|media| media.preview)
+            .unwrap();
+        (job, media, held, event.incident, ready.revision())
+    };
+    let publisher = crate::storage::MediaProducer::new(&store);
+    let mut playback = publisher
+        .open_event_playback(event, revision, true, &AtomicBool::new(false))
+        .unwrap()
+        .unwrap();
+    let preview_path = fixture
+        .0
+        .join("spool")
+        .join(format!("media-{revision}.stage"));
+    let watch = watch_open(&preview_path);
+
+    let (exact, unit) = spool.workspace_filesystem_boundary();
+    spool.set_workspace_available(exact - unit);
+    let before = store.lock().unwrap().delivery_status(preview_job).unwrap();
+    // Expire only the older, unrelated original while the archive lane is stalled.
+    now.store(EXPIRY - 500, Ordering::SeqCst);
+    drive_until(&mut delivery, || {
+        !expired_path.exists() && selections.load(Ordering::SeqCst) >= 3
+    });
+    assert_eq!(fixture.workspaces(), 1);
+    assert_eq!(fixture.attempts(preview_job), 0);
+    assert_eq!(fixture.attempts(queued_archive), 0);
+    assert!(fixture.manifest(preview_job).is_empty());
+    assert!(!saw_open(&watch));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    {
+        let store = store.lock().unwrap();
+        assert_eq!(store.delivery_status(preview_job).unwrap(), before);
+        assert!(
+            store
+                .automatic_jobs_after_at(held_archive_media, None, EXPIRY - 500)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    spool.set_workspace_available(exact);
+    drive_until(&mut delivery, || {
+        store
+            .lock()
+            .unwrap()
+            .delivery_status(preview_job)
+            .unwrap()
+            .confirmed
+    });
+    assert_eq!(fixture.attempts(preview_job), 1);
+    assert_eq!(fixture.attempts(queued_archive), 0);
+    assert_eq!(
+        fixture.manifest(preview_job)[0].receipt.as_deref(),
+        Some("46")
+    );
+    let mut bytes = Vec::new();
+    playback.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, preview);
+    assert_eq!(producer.source.limit(), capture);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    handle.stop();
+    resume.send(()).unwrap();
+    drop(delivery);
+    assert_eq!(fixture.workspaces(), 0);
+    // Isolate the logical cap from filesystem headroom and drive the same
+    // deletion transition used by scheduler maintenance.
+    spool.set_workspace_available(u64::MAX);
+    assert!(!publisher.reclaim_preview(preview_media).unwrap());
+    assert!(preview_path.exists());
+    assert!(
+        publisher
+            .open_event_playback(event, revision, true, &AtomicBool::new(false))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        publisher.grow(producer_id, 1, 0).err(),
+        Some(MediaError::Pressure)
+    );
+    drop(playback);
+    assert!(publisher.reclaim_preview(preview_media).unwrap());
+    assert!(!preview_path.exists());
+    assert!(publisher.grow(producer_id, 1, 0).is_ok());
+}
+
+#[test]
+#[ignore = "requires local FFmpeg and FFprobe"]
+fn shared_workspace_regenerates_sealed_preview_when_original_would_now_fit() {
+    let fixture = Fixture::new();
+    let settings = fixture.delivery_settings(3);
+    let source = fs::read(fixture.generate("large-preview.mp4", "640x360", "1.2")).unwrap();
+    let raised_ceiling = 4_000_000;
+    assert!((CEILING..raised_ceiling).contains(&(source.len() as u64)));
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let incident = store.start_incident(NOW).unwrap().incident;
+    let media = publish_preview(&mut store, incident, &source);
+    let job = store.automatic_jobs_after_at(media, None, NOW).unwrap()[0].0;
+
+    let first = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&first);
+    let (client, _) = mock_with_settings(&settings, private_lookup);
+    let (client, calls) = with_mock_send(client, move |request| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            *recorded.lock().unwrap() = Upload::capture(request).await?.video;
+            Ok(async_response(
+                429,
+                r#"{"ok":false,"error_code":429,"parameters":{"retry_after":20}}"#,
+            ))
+        }
+    });
+    let store = deliver_until(store, client, NOW, |store| {
+        store.delivery_status(job).unwrap().retry_at_ms.is_some()
+    });
+    let retry = store.delivery_status(job).unwrap().retry_at_ms.unwrap();
+    let sealed = fixture.manifest(job);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(sealed.len(), 1);
+    assert!(sealed[0].last);
+    assert_eq!(sealed[0].receipt, None);
+    let expected = Arc::try_unwrap(first).unwrap().into_inner().unwrap();
+    assert_ne!(expected, source);
+    assert_eq!(sealed[0].hash, <[u8; 32]>::from(Sha256::digest(&expected)));
+    drop(store);
+
+    let settings = fixture.delivery_settings_with_ceiling(3, "[2001]", raised_ceiling);
+    let store = MediaStorage::open(&settings).unwrap();
+    let workspace = fixture.0.join("spool/transfer-workspaces/slot-0");
+    let (client, _) = mock_with_settings(&settings, private_lookup);
+    let (client, calls) = with_mock_send(client, move |request| {
+        let workspace = workspace.clone();
+        let expected = expected.clone();
+        async move {
+            assert!(workspace.is_dir());
+            assert_eq!(Upload::capture(request).await?.video, expected);
+            Ok(async_response(200, ACK))
+        }
+    });
+    let store = deliver_until(store, client, retry, |store| {
+        store.delivery_status(job).unwrap().confirmed
+    });
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.attempts(job), 2);
+    let confirmed = fixture.manifest(job);
+    assert_eq!(confirmed[0].span, sealed[0].span);
+    assert_eq!(confirmed[0].hash, sealed[0].hash);
+    assert_eq!(confirmed[0].receipt.as_deref(), Some("46"));
+    assert_eq!(fixture.workspaces(), 0);
+    drop(store);
 }
 
 #[test]
@@ -605,10 +1140,10 @@ fn hosted_loop_sends_whole_preview_and_resumes_split_archive() {
             ordinal: 1
         }
     );
-    let fake_client = |pause_after_first_part| {
+    let fake_client = |settings, pause_after_first_part| {
         let observed = Arc::clone(&uploads);
         let second_part = second_part.clone();
-        let (client, _) = mock_with_settings(&settings, private_lookup);
+        let (client, _) = mock_with_settings(settings, private_lookup);
         with_mock_send(client, move |request| {
             let observed = Arc::clone(&observed);
             let second_part = second_part.clone();
@@ -628,7 +1163,7 @@ fn hosted_loop_sends_whole_preview_and_resumes_split_archive() {
         })
     };
 
-    let (client, first_calls) = fake_client(true);
+    let (client, first_calls) = fake_client(&settings, true);
     let store = deliver_until(store, client, NOW, |store| {
         store
             .delivery_status(archive_job)
@@ -661,13 +1196,75 @@ fn hosted_loop_sends_whole_preview_and_resumes_split_archive() {
     );
     drop(store);
 
-    let (client, later_calls) = fake_client(false);
-    let store = deliver_until(
-        MediaStorage::open(&settings).unwrap(),
-        client,
-        retry,
-        |store| store.delivery_status(archive_job).unwrap().confirmed,
+    let settings = fixture.delivery_settings_with_ceiling(12, "[2001]", 4_000_000);
+    assert!(original.len() < settings.delivery().video_max_bytes as usize);
+    let store = MediaStorage::open(&settings).unwrap();
+    let before = store.delivery_status(archive_job).unwrap();
+    let attempts = fixture.attempts(archive_job);
+    let db = rusqlite::Connection::open_with_flags(
+        settings.storage().state_path.join("surveillance.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let checkpoint = || {
+        db.query_row(
+        "SELECT next_transfer_part, manifest_sealed, attempt_count FROM media_jobs WHERE id = ?",
+        [archive_job.number()],
+        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, bool>(1)?, row.get::<_, u64>(2)?)),
+    ).unwrap()
+    };
+    let before_checkpoint = checkpoint();
+    assert_eq!((before_checkpoint.0, before_checkpoint.1), (1, true));
+    let watch = watch_open(&original_path);
+    let spool = store.transfer_spool();
+    let occupied = spool
+        .reserve(
+            TransferLane::Archive,
+            Instant::now() + WATCHDOG,
+            Cancellation::default(),
+        )
+        .unwrap();
+    let (mut client, later_calls) = fake_client(&settings, false);
+    use_storage_policy(&mut client, &store);
+    let client = Arc::new(client);
+    let adapter = HostedDelivery::new(Arc::clone(&client), spool);
+    let store = Arc::new(Mutex::new(store));
+    let mut delivery =
+        DeliveryLoop::with_clock(Arc::clone(&store), adapter, move || Ok(retry)).unwrap();
+    let verifier = DeliveryVerifier::start(client, delivery.handle()).unwrap();
+    wait_for_proof(&verifier, LOOKUP_ROUTE);
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&refusals);
+    delivery.set_checkpoint_hook(move |checkpoint| {
+        if checkpoint == Checkpoint::BeforeWorkspace {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    // The second workspace request proves the first was refused and its
+    // provisional selection released. The original was probed under its lease.
+    drive_until(&mut delivery, || refusals.load(Ordering::SeqCst) >= 2);
+    assert!(saw_open(&watch));
+    assert_eq!(fixture.attempts(archive_job), attempts);
+    assert_eq!(checkpoint(), before_checkpoint);
+    assert_eq!(fixture.manifest(archive_job), first_manifest);
+    assert_eq!(
+        store.lock().unwrap().delivery_status(archive_job).unwrap(),
+        before
     );
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .delivery_status(preview_job)
+            .unwrap()
+            .confirmed
+    );
+    assert_eq!(later_calls.load(Ordering::Relaxed), 0);
+    drop(occupied);
+    run_until(delivery, &store, |store| {
+        store.delivery_status(archive_job).unwrap().confirmed
+    });
+    let store = Arc::try_unwrap(store).ok().unwrap().into_inner().unwrap();
     let manifest = fixture.manifest(archive_job);
     assert_eq!(manifest.len(), first_manifest.len());
     assert_eq!(later_calls.load(Ordering::Relaxed), manifest.len() - 1);
@@ -891,7 +1488,7 @@ fn hosted_loop_rechecks_allowlist_and_expiry_after_dispatch_marker() {
             }
         });
         drive_until(&mut delivery, || marked.load(Ordering::SeqCst));
-        assert_eq!(fixture.workspaces(), 1);
+        assert_eq!(fixture.workspaces(), 0);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(fixture.manifest(job).len(), 1);
 
@@ -1052,10 +1649,12 @@ fn hosted_loop_retries_ambiguous_part_and_coalesces_warning_across_reopens() {
     for (confirm, expected_delay) in [(false, 5_000), (false, 10_000), (true, 0)] {
         let received = Arc::clone(&uploads);
         let notices = Arc::clone(&warnings);
+        let workspace = fixture.0.join("spool/transfer-workspaces/slot-1");
         let (client, _) = mock_with_settings(&settings, private_lookup);
         let (client, calls) = with_mock_send(client, move |request| {
             let received = Arc::clone(&received);
             let notices = Arc::clone(&notices);
+            let workspace = workspace.clone();
             async move {
                 if request.url().path() == "/botsynthetic/sendMessage" {
                     let body: Value =
@@ -1070,6 +1669,7 @@ fn hosted_loop_retries_ambiguous_part_and_coalesces_warning_across_reopens() {
                     notices.fetch_add(1, Ordering::Relaxed);
                     return Ok(async_response(200, ACK));
                 }
+                assert!(!workspace.exists());
                 let upload = Upload::capture(request).await?;
                 received.lock().unwrap().push(upload);
                 if confirm {

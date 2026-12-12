@@ -1,10 +1,12 @@
-use super::{MediaError, MediaJobId, MediaStorage, SourceClaim, UploadLease};
+use super::{
+    DispatchSource, Media, MediaError, MediaJobId, MediaStorage, SourceClaim, UploadLease,
+};
 use crate::{
     config::DeliverySettings,
     delivery::{
         AttemptId, DeliveryCompletion, DeliveryFailure, DeliveryStatus, Dispatch, NoticeKind,
-        Operation, PartDescription, Preparation, Receipt, SendOutcome, SourceSpan, TransferPartId,
-        VerifiedPayload,
+        Operation, PartDescription, PartRequest, Preparation, Receipt, SendOutcome, SourceKind,
+        SourceReader, SourceSpan, TransferPartId, VerifiedPayload,
     },
     orchestrator::RouteId,
 };
@@ -136,6 +138,75 @@ impl Failed {
     }
 }
 
+struct DeliveryInput {
+    source: DispatchSource,
+    media: Media,
+    claim: SourceClaim,
+    kind: SourceKind,
+    target: TransferPartId,
+    expected: Option<PartDescription>,
+}
+
+/// A bounded selection with an unopened lease and no durable attempt.
+pub(crate) struct DeliverySelection {
+    input: DeliveryInput,
+    lease: UploadLease,
+    video_max_bytes: u64,
+}
+
+impl DeliverySelection {
+    pub(crate) fn route(&self) -> RouteId {
+        self.input.source.route
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.lease.deadline()
+    }
+
+    pub(crate) fn expires_ms(&self) -> i64 {
+        self.input.source.expires_ms
+    }
+
+    pub(crate) fn request(&self) -> PartRequest {
+        match self.input.expected {
+            Some(expected) => PartRequest::Regenerate {
+                part: self.input.target,
+                expected,
+            },
+            None => PartRequest::Describe {
+                ordinal: 0,
+                previous: None,
+            },
+        }
+    }
+
+    pub(crate) fn direct_source(&mut self, operation: &Operation) -> Option<SourceReader<'_>> {
+        if self.lease.byte_len()
+            >= self
+                .video_max_bytes
+                .min(crate::config::HOSTED_VIDEO_LIMIT_BYTES)
+        {
+            return None;
+        }
+        let opened = self.input.claim.open(&mut self.lease, || {
+            operation.check().map_err(|_| MediaError::Unavailable)
+        });
+        (opened == Ok(true)).then_some(SourceReader::from_lease(
+            &mut self.lease,
+            self.input.target.job,
+            self.input.kind,
+        ))
+    }
+
+    pub(crate) fn close_source(&mut self) {
+        self.lease.file = None;
+    }
+
+    pub(crate) fn video_max_bytes(&self) -> u64 {
+        self.video_max_bytes
+    }
+}
+
 /// A durable attempt and deletion-protecting lease awaiting source verification.
 pub(crate) struct PendingSource {
     preparation: Preparation,
@@ -152,6 +223,9 @@ impl PendingSource {
         operation: Option<&Operation>,
     ) -> (Preparation, Result<bool, MediaError>) {
         let lease = self.preparation.lease.as_mut().expect("reserved lease");
+        if lease.file().is_some() {
+            return (self.preparation, Ok(true));
+        }
         let deadline = lease.deadline();
         let result = self.claim.open(lease, || {
             if Instant::now() >= deadline || operation.is_some_and(Operation::is_cancelled) {
@@ -186,7 +260,19 @@ impl MediaStorage {
         bind_route: impl FnOnce(RouteId, Instant, i64) -> Option<T>,
         commit: impl FnOnce(RouteId, &T, Transaction<'_>) -> Result<(), MediaError>,
     ) -> Result<(PendingSource, T), MediaError> {
-        self.require_lease_slot(job)?;
+        let deadline = Instant::now() + self.lease_time;
+        let selection = self.select_delivery_input(job, now_ms, deadline)?;
+        let route = selection.route();
+        let binding =
+            bind_route(route, deadline, selection.expires_ms()).ok_or(MediaError::Unavailable)?;
+        let deadline_ms = now_ms.saturating_add(self.lease_time.as_millis() as i64);
+        let pending = self.charge_delivery(selection, now_ms, deadline_ms, |tx| {
+            commit(route, &binding, tx)
+        })?;
+        Ok((pending, binding))
+    }
+
+    fn delivery_input(&self, job: MediaJobId, now_ms: i64) -> Result<DeliveryInput, MediaError> {
         let source = self.dispatch_source(job, now_ms)?;
         let kind = source.kind.ok_or(MediaError::Unavailable)?;
         let (ordinal, sealed): (u64, bool) = self.storage.db.query_row(
@@ -202,12 +288,83 @@ impl MediaStorage {
         };
         let media = self.get(source.media, "ready")?;
         let claim = self.source_claim(&media);
-        let deadline = Instant::now() + self.lease_time;
-        let deadline_ms = now_ms.saturating_add(self.lease_time.as_millis() as i64);
-        let expires_at = source.expires_ms;
-        let binding =
-            bind_route(source.route, deadline, expires_at).ok_or(MediaError::Unavailable)?;
+        Ok(DeliveryInput {
+            source,
+            media,
+            claim,
+            kind,
+            target,
+            expected,
+        })
+    }
 
+    pub(crate) fn select_delivery_input(
+        &mut self,
+        job: MediaJobId,
+        now_ms: i64,
+        deadline: Instant,
+    ) -> Result<DeliverySelection, MediaError> {
+        self.require_lease_slot(job)?;
+        let input = self.delivery_input(job, now_ms)?;
+        let lease = self.reserve_upload_lease(job, &input.media, deadline);
+        Ok(DeliverySelection {
+            input,
+            lease,
+            video_max_bytes: self.delivery.video_max_bytes,
+        })
+    }
+
+    pub(crate) fn admit_selected_delivery(
+        &mut self,
+        selection: DeliverySelection,
+        now_ms: i64,
+        commit: impl FnOnce(Transaction<'_>) -> Result<(), MediaError>,
+    ) -> Result<PendingSource, MediaError> {
+        if !Arc::ptr_eq(&self.owner, &selection.lease.owner) {
+            return Err(MediaError::Unavailable);
+        }
+        let saved = &selection.input;
+        let current = self.delivery_input(saved.target.job, now_ms)?;
+        if current.source != saved.source
+            || current.target != saved.target
+            || current.expected != saved.expected
+            || current.media.source_bytes != saved.media.source_bytes
+            || current.claim.path != saved.claim.path
+            || current.claim.identity != saved.claim.identity
+            || current.claim.digest != saved.claim.digest
+            || Instant::now() >= selection.lease.deadline()
+        {
+            return Err(MediaError::Unavailable);
+        }
+        let remaining = selection
+            .lease
+            .deadline()
+            .saturating_duration_since(Instant::now());
+        let deadline_ms = now_ms.saturating_add(remaining.as_nanos().div_ceil(1_000_000) as i64);
+        self.charge_delivery(selection, now_ms, deadline_ms, commit)
+    }
+
+    fn charge_delivery(
+        &mut self,
+        selection: DeliverySelection,
+        now_ms: i64,
+        deadline_ms: i64,
+        commit: impl FnOnce(Transaction<'_>) -> Result<(), MediaError>,
+    ) -> Result<PendingSource, MediaError> {
+        let DeliverySelection {
+            input,
+            lease,
+            video_max_bytes,
+        } = selection;
+        let DeliveryInput {
+            source,
+            claim,
+            target,
+            kind,
+            expected,
+            ..
+        } = input;
+        let job = target.job;
         let tx = self.storage.db.transaction()?;
         require_update(tx.execute(
             "UPDATE media_jobs SET attempt_count = attempt_count + 1
@@ -222,25 +379,23 @@ impl MediaStorage {
             (job.0, now_ms, deadline_ms),
         )?;
         let attempt = AttemptId(tx.last_insert_rowid());
-        commit(source.route, &binding, tx)?;
+        commit(tx)?;
 
-        let lease = self.reserve_upload_lease(job, &media, deadline);
-        let pending = PendingSource {
+        Ok(PendingSource {
             claim,
             preparation: Preparation {
                 lease: Some(lease),
                 attempt,
                 deadline_ms,
                 route: source.route,
-                video_max_bytes: self.delivery.video_max_bytes,
+                video_max_bytes,
                 target,
                 kind,
                 expected,
                 manifest_next: 0,
                 manifest_previous: None,
             },
-        };
-        Ok((pending, binding))
+        })
     }
 
     pub(crate) fn check_open_delivery(

@@ -19,9 +19,9 @@ use crate::{
 };
 
 use super::{
-    CaptureEpoch, EventMedia, EventMediaKind, MEDIA_BATCH, POLL, Publication, PublicationProgress,
-    PublicationStatus, Recorder, RecorderInput, RecorderStart, RecordingAttempt, SelectionClock,
-    WORKER_RETRY, events::EventUpdate,
+    CaptureEpoch, EventMedia, EventMediaKind, EventReader, MEDIA_BATCH, POLL, Publication,
+    PublicationProgress, PublicationStatus, Recorder, RecorderInput, RecorderStart,
+    RecordingAttempt, SelectionClock, WORKER_RETRY, events::EventUpdate,
 };
 
 /// Each worker has a dedicated operation mailbox and a reserved terminal reply.
@@ -503,7 +503,7 @@ pub(super) enum PublicationReport {
     Polled(PublicationProgress, Option<EventUpdate>),
     Snapshot(PublicationStatus, Option<Option<Incident>>),
     Inspected(Vec<(Incident, super::EventAvailability)>),
-    Opened(std::io::Result<Option<std::fs::File>>),
+    Opened(std::io::Result<Option<EventReader>>),
 }
 
 pub(super) fn publish(
@@ -557,7 +557,7 @@ pub(super) fn publish(
                 let result = if shutdown.load(Ordering::Acquire) {
                     Ok(None)
                 } else {
-                    publication.open_event_media(media, shutdown)
+                    publication.open_event_reader(media, shutdown)
                 };
                 PublicationReport::Opened(result)
             }

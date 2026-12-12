@@ -84,6 +84,9 @@ impl ArchiveRuntime {
         + 'static,
         client: impl FnOnce(&MediaStorage) -> Result<BotClient, telegram::Error> + Send + 'static,
     ) -> Result<Self, RuntimeError> {
+        replay
+            .protect_hosted_workspace()
+            .map_err(RuntimeError::Prepare)?;
         let storage = replay.shared_storage();
         let admission = storage.lock().unwrap().startup_admission().unwrap();
         let service = Service::with_archive_source(settings, Arc::clone(&storage), open)

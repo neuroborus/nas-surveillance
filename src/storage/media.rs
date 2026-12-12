@@ -37,7 +37,7 @@ mod retention;
 pub use retention::ExpiryNotice;
 use retention::{CleanupCursors, LAST_MEDIA, Sweep};
 mod checkpoints;
-pub(crate) use checkpoints::PendingSource;
+pub(crate) use checkpoints::{DeliverySelection, PendingSource};
 mod owned_preview;
 pub use owned_preview::{OwnedPreviewInput, OwnedPreviewRequest, PreviewCustody};
 mod producer;
@@ -290,7 +290,13 @@ impl MediaWriter {
                 let replaced = rounded(end.min(length), unit) - position / unit * unit;
                 // The transient block covers one replacement. Any additional
                 // replacements require fresh space beyond all other grants.
-                space.reserved - space.placed() + u128::from(replaced.saturating_sub(unit))
+                let extra = replaced.saturating_sub(unit);
+                let idle_transfers = if extra == 0 {
+                    0
+                } else {
+                    space.idle_transfer_blocks(unit)
+                };
+                space.reserved - space.placed() + u128::from(extra) + idle_transfers
             } else {
                 space.reserved - space.owned_placed()
             };
@@ -550,6 +556,7 @@ struct WriteSpace {
     transfer_blocks: HashMap<(u64, u64), u64>,
     files: HashMap<(MediaId, WriterFile), TrackedFile>,
     transfer_slots: u16,
+    shared_transfer: Option<TransferBudget>,
     preview_capture: u64,
     // Unspent headroom backed by a hosted archive admission. Publication of
     // a preview does not replenish it. A new archive can fund another window.
@@ -562,6 +569,8 @@ struct WriteSpace {
     pending_owned_preview: Option<(IncidentId, u64, u64)>,
     #[cfg(test)]
     available_override: Option<u64>,
+    #[cfg(test)]
+    fail_workspace_open: bool,
     #[cfg(test)]
     publication_sync_blocker: Option<Connection>,
     _owner: Arc<StoreOwner>,
@@ -576,6 +585,7 @@ impl WriteSpace {
             reserved: 0,
             transfer_blocks: HashMap::new(),
             transfer_slots: 0,
+            shared_transfer: None,
             preview_capture,
             protected_capture: 0,
             capture_epoch: 0,
@@ -587,6 +597,8 @@ impl WriteSpace {
             files: HashMap::new(),
             #[cfg(test)]
             available_override: None,
+            #[cfg(test)]
+            fail_workspace_open: false,
             #[cfg(test)]
             publication_sync_blocker: None,
             #[cfg(test)]
@@ -869,6 +881,12 @@ impl WriteSpace {
             + self.transfer_placed()
     }
 
+    fn idle_transfer_blocks(&self, unit: u64) -> u128 {
+        self.shared_transfer.map_or(0, |transfer| {
+            transfer.blocks(unit) * (transfer.slots() - charged_transfer_slots(self.transfer_slots))
+        })
+    }
+
     fn fits(&self, budget: &WriterBudget, needed: u128) -> Result<bool, MediaError> {
         // Owners publish observed allocations before we sample free space.
         // They clear the credit under this mutex before closing a candidate.
@@ -929,6 +947,15 @@ pub enum TransferLane {
     Archive,
 }
 
+impl TransferLane {
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Preview => 0,
+            Self::Archive => 1,
+        }
+    }
+}
+
 // Bit zero is the preview slot. Its budget is charged whenever an archive
 // is admitted, including while the preview slot is idle.
 fn charged_transfer_slots(occupied: u16) -> u128 {
@@ -965,6 +992,10 @@ impl TransferBudget {
         grant_blocks(self.payload, 0, 0, unit) + 2 * u128::from(unit)
     }
 
+    fn slots(self) -> u128 {
+        u128::from(self.archive_workers + 1)
+    }
+
     /// Check the logical cap and account for incoming preview growth.
     fn admit_spool(
         self,
@@ -987,7 +1018,14 @@ impl TransferBudget {
         } else {
             0
         };
-        let transfers = u128::from(self.payload) * charged_transfer_slots(slots);
+        // A fresh grant must leave space for every configured lane. A
+        // transfer uses its live slot and preserves the preview allowance.
+        let charged = if spool_growth != 0 && space.shared_transfer.is_some() {
+            self.slots()
+        } else {
+            charged_transfer_slots(slots)
+        };
+        let transfers = u128::from(self.payload) * charged;
         let total = used + u128::from(spool_growth) + transfers + u128::from(capture);
         if total > u128::from(self.cap) {
             return Err(MediaError::Pressure);
@@ -1010,6 +1048,27 @@ impl TransferSpool {
         self.owner.workspaces_recovered.load(Ordering::Acquire)
     }
 
+    pub(crate) fn shares_owner(&self, store: &MediaStorage) -> bool {
+        Arc::ptr_eq(&self.owner, &store.owner)
+    }
+
+    pub(crate) fn protect_shared_workspace(&self) -> Result<(), MediaError> {
+        self.space
+            .lock()
+            .map_err(|_| MediaError::File)?
+            .shared_transfer = Some(self.transfer);
+        Ok(())
+    }
+
+    pub(crate) fn reserve_shared(
+        &self,
+        lane: TransferLane,
+        expires_at: Instant,
+    ) -> Result<TransferReservation, MediaError> {
+        self.reserve(lane, expires_at, Cancellation::default())
+            .map(TransferReservation::hosted)
+    }
+
     pub(crate) fn payload_budget(&self) -> u64 {
         self.transfer.payload
     }
@@ -1019,6 +1078,24 @@ impl TransferSpool {
         self.space.lock().unwrap().reserved
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_workspace_open(&self) {
+        self.space.lock().unwrap().fail_workspace_open = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workspace_filesystem_boundary(&self) -> (u64, u64) {
+        (
+            self.budget.floor + self.transfer.blocks(self.budget.unit) as u64,
+            self.budget.unit,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_workspace_available(&self, bytes: u64) {
+        self.space.lock().unwrap().available_override = Some(bytes);
+    }
+
     /// Reserve the full output budget before creating the private workspace.
     pub fn reserve(
         &self,
@@ -1026,7 +1103,13 @@ impl TransferSpool {
         expires_at: Instant,
         cancellation: Cancellation,
     ) -> Result<Workspace, MediaError> {
-        self.reserve_with(lane, expires_at, cancellation, open_workspace_directory)
+        self.reserve_with(lane, expires_at, cancellation, |path| {
+            #[cfg(test)]
+            if std::mem::take(&mut self.space.lock().unwrap().fail_workspace_open) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            open_workspace_directory(path)
+        })
     }
 
     fn reserve_with(
@@ -1422,6 +1505,7 @@ type PendingClaims = HashMap<PathBuf, (File, [u8; CLAIM_BYTES])>;
 
 const USED_BYTES: &str = "SELECT bytes FROM media_usage WHERE spool = ?";
 
+#[derive(PartialEq, Eq)]
 struct DispatchSource {
     media: MediaId,
     route: RouteId,
@@ -1483,6 +1567,7 @@ pub struct MediaStorage {
     closing_owned_preview: Option<(MediaId, Weak<()>)>,
     owned_preview_writer: Option<(IncidentId, Weak<AtomicBool>)>,
     leases: HashMap<MediaJobId, (MediaId, Weak<AtomicBool>)>,
+    preview_playbacks: HashMap<MediaId, Weak<()>>,
     cleanup: CleanupCursors,
     publication_replay: Sweep,
     file_operations: HashMap<MediaId, Weak<()>>,
@@ -1561,7 +1646,90 @@ impl ReadyMedia {
     }
 }
 
+/// A read-only view of a published event. Its preview charge remains live
+/// until the descriptor is closed.
+pub struct EventReader {
+    // Close the descriptor before releasing the retention guard.
+    file: File,
+    _lease: Option<PlaybackLease>,
+}
+
+impl From<File> for EventReader {
+    fn from(file: File) -> Self {
+        Self { file, _lease: None }
+    }
+}
+
+impl EventReader {
+    pub fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.file.metadata()
+    }
+}
+
+impl Read for EventReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Seek for EventReader {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+struct PlaybackLease {
+    held: Option<Arc<()>>,
+    _owner: Arc<StoreOwner>,
+    signal: Weak<DeliverySignal>,
+}
+
+impl Drop for PlaybackLease {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        if let Some(signal) = self.signal.upgrade() {
+            signal.wake();
+        }
+    }
+}
+
 impl MediaProducer<'_> {
+    pub(crate) fn open_event_playback(
+        &self,
+        event: IncidentId,
+        revision: u64,
+        preview: bool,
+        shutdown: &AtomicBool,
+    ) -> Result<Option<EventReader>, MediaError> {
+        let mut owner = producer::Owner::Shared(self.storage);
+        let selected = owner.access(|store| {
+            let Some(media) = store.event_ready_media(event, Some(revision))?.pop() else {
+                return Ok(None);
+            };
+            if media.preview != preview || shutdown.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let lease = preview.then(|| store.lease_preview_playback(media.id));
+            Ok(Some((media, lease)))
+        })?;
+        let Some((media, lease)) = selected else {
+            return Ok(None);
+        };
+        let Some(file) = media.open()? else {
+            return Ok(None);
+        };
+        if shutdown.load(Ordering::Acquire)
+            || owner
+                .access(|store| Ok(store.event_ready_media(event, Some(revision))?.is_empty()))?
+        {
+            return Ok(None);
+        }
+        Ok(Some(EventReader {
+            file,
+            _lease: lease,
+        }))
+    }
+
     pub(crate) fn archive_free_bytes(&self) -> Result<u64, MediaError> {
         let directory = producer::Owner::Shared(self.storage)
             .access(|store| Ok(Arc::clone(&store.archive.directory)))?;
@@ -1723,6 +1891,7 @@ impl MediaStorage {
             closing_owned_preview: None,
             owned_preview_writer: None,
             leases: HashMap::new(),
+            preview_playbacks: HashMap::new(),
             cleanup: CleanupCursors::default(),
             publication_replay: Sweep::default(),
             file_operations: HashMap::new(),
@@ -2816,6 +2985,22 @@ impl MediaStorage {
         producer::Owner::Local(self).reclaim_preview(id)
     }
 
+    fn lease_preview_playback(&mut self, id: MediaId) -> PlaybackLease {
+        self.preview_playbacks
+            .retain(|_, held| held.strong_count() > 0);
+        let held = self.preview_playbacks.entry(id).or_default();
+        let token = held.upgrade().unwrap_or_else(|| {
+            let token = Arc::new(());
+            *held = Arc::downgrade(&token);
+            token
+        });
+        PlaybackLease {
+            held: Some(token),
+            _owner: Arc::clone(&self.owner),
+            signal: self.delivery_signal.clone(),
+        }
+    }
+
     fn select_preview_deletion(&mut self, id: MediaId) -> Result<Option<Media>, MediaError> {
         if self.is_leased(id) || self.file_operation_active(id) {
             return Ok(None);
@@ -2827,9 +3012,16 @@ impl MediaStorage {
              ))",
             [id.0],
         )?;
-        if updated == 0 {
+        // Preserve the retirement intent while a reader still owns the inode.
+        if updated == 0
+            || self
+                .preview_playbacks
+                .get(&id)
+                .is_some_and(|held| held.strong_count() > 0)
+        {
             return Ok(None);
         }
+        self.preview_playbacks.remove(&id);
         self.get(id, "ready").map(Some)
     }
 
@@ -3528,7 +3720,7 @@ impl SourceClaim {
     }
 
     fn open(
-        self,
+        &self,
         lease: &mut UploadLease,
         check: impl Fn() -> Result<(), MediaError>,
     ) -> Result<bool, MediaError> {
@@ -5411,6 +5603,68 @@ mod tests {
         let mut space = spool.space.lock().unwrap();
         space.available_override =
             Some(before_directories - space.placed_transfer_directories() as u64);
+    }
+
+    #[test]
+    fn shared_workspace_protects_all_configured_slots_before_and_during_transfer() {
+        for transfer_first in [false, true] {
+            let fixture = Fixture::new();
+            let mut store = fixture.open();
+            let unit = store.writer_budget(Volume::Spool).unit;
+            store.transfer_budget.archive_workers = 2;
+            store.transfer_budget.cap = store.transfer_budget.payload * 3 + unit;
+            let spool = store.transfer_spool();
+            spool.protect_shared_workspace().unwrap();
+            let preview = transfer_first.then(|| reserve(&spool, TransferLane::Preview).unwrap());
+            let writer_blocks = grant_blocks(unit, 0, 0, unit);
+            let available =
+                spool.budget.floor + (3 * spool.transfer.blocks(unit) + writer_blocks) as u64;
+            let id = store.begin_spool(None).unwrap();
+
+            transfer_headroom(&spool, available - unit);
+            assert_eq!(store.grow(id, unit, 0).err(), Some(MediaError::Pressure));
+            transfer_headroom(&spool, available);
+            drop(store.grow(id, unit, 0).unwrap());
+
+            let preview =
+                preview.unwrap_or_else(|| reserve(&spool, TransferLane::Preview).unwrap());
+            // Plenty of filesystem space. One further byte would take a
+            // configured lane's logical allowance.
+            transfer_headroom(&spool, available + 10 * unit);
+            assert_eq!(store.grow(id, 1, 0).err(), Some(MediaError::Pressure));
+            drop(preview);
+            assert_eq!(spool.reserved_filesystem_bytes(), writer_blocks);
+        }
+    }
+
+    #[test]
+    fn shared_workspace_preserves_legacy_grants_and_refuses_archive_before_preview() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let id = store.begin_spool(None).unwrap();
+        let unit = store.writer_budget(Volume::Spool).unit;
+        let payload = store.transfer_budget.payload;
+        let bytes = payload + unit;
+        let mut grant = store.grow(id, bytes, 0).unwrap();
+        grant.source.write_all(b"kept").unwrap();
+        grant.source.sync_all().unwrap();
+        drop(grant);
+        drop(store);
+
+        let mut store = fixture.open();
+        store.transfer_budget.archive_workers = 2;
+        store.transfer_budget.cap = 3 * payload;
+        let spool = store.transfer_spool();
+        spool.protect_shared_workspace().unwrap();
+        // The legacy claim uses more than the fresh non-transfer allowance.
+        // One archive workspace would consume the unused preview allowance.
+        assert_eq!(
+            reserve(&spool, TransferLane::Archive).err(),
+            Some(MediaError::Pressure)
+        );
+        drop(reserve(&spool, TransferLane::Preview).unwrap());
+        store.retire_at(id, 1).unwrap();
+        assert_eq!(spool.reserved_filesystem_bytes(), 0);
     }
 
     #[test]
