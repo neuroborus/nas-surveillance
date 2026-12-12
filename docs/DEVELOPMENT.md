@@ -100,13 +100,11 @@ The [VA-API override](../docker-compose.vaapi.yml) maps the exact host
 render node to `/dev/dri/renderD128` and adds its numeric group. Set
 `recording.render_device` to that container path when using it.
 
-Docker mutations stay with the supervisor outside Runner ownership.
-After Runner releases the package candidate, the supervisor performs the
-[dependency and Compose checks](TESTING.md#release-package-gates).
-The release image requires the integrated executable, and its acceptance also
-requires the synthetic diagnostic. The full container gate, separately
-authorized NAS pilot, live acceptance and public deployment instructions
-belong to the later container stages.
+Docker mutations stay with the supervisor outside Runner ownership. After
+Runner releases the clean combined revision with the reviewed executable and
+synthetic diagnostic, run the [supervisor container gate](TESTING.md#supervisor-container-gate)
+with `just check-container`. The separately authorized NAS pilot, live
+acceptance and public deployment instructions follow HOST acceptance.
 
 ## Experiments and external access
 

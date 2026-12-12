@@ -22,3 +22,7 @@ check-media:
     cargo test --locked --lib service::tests:: -- --ignored
     cargo test --locked --test media_capture --test media_recording -- --ignored
     cargo test --locked --test transfer -- --ignored --test-threads=1
+
+[positional-arguments]
+check-container *args:
+    python3 tools/check_container.py "$@"

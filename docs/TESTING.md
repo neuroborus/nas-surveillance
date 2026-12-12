@@ -703,8 +703,14 @@ SQLite 3.40.1. The runtime installed 205 packages. FFmpeg and FFprobe reported
 the recorded versions. A separate disposable dual export on Docker Engine
 29.10.1 and Compose v5.8.1 preserved byte-identical image configs from OCI
 export through Docker load and save. The disposable container's image matched
-the verified local tag. These receipts cover dependency experiments and
-image creation identity only.
+the verified local tag. The raw OCI manifest and the engine's
+`.Descriptor.digest` and tag `.Id` were
+`sha256:9cf58871e40cddf629bb5028fad2cf98d327202c0fffc61ff000fdccf1a4cb87`.
+The shared config digest was
+`sha256:0d434d9eacf800763dee63a46e700ec24377a218816def4f1b3f5cc89ec2e831`.
+The exact Docker save archive hashed to
+`sha256:73835f9bb22e501c03133e55c143a917509f75bf42280359bbba0295bcc32a25`.
+These receipts cover dependency experiments and image creation identity.
 
 On the exact parent `09aa780ffa032c9adb32212c1314e3f07e8e2fc5`, the
 supervisor built `builder-deps` with six locked changes and verified Rust
@@ -734,12 +740,65 @@ capabilities, no-new-privileges, absence of published ports, and exact
 device and supplemental group sets. Resolve without starting services,
 opening host devices, or contacting the network.
 
-After integrating the executable and synthetic diagnostic, the supervisor
-owns the planned `just check-container` gate for the exact release image.
-It retains export and load identity, startup and rejection behavior with
-protected state, playable synthetic A/V and bounded SIGTERM shutdown with
-source release. The separately authorized NAS pilot, live checks and public
-deployment instructions follow integrated image acceptance.
+### Supervisor container gate
+
+Run on the authorized Linux amd64 workstation after Runner releases the clean
+combined revision with the reviewed executable and synthetic diagnostic. The
+gate uses Python 3.11 or later with SQLite 3.37 or later, the local Docker
+Engine, Buildx with both archive exporters, and Compose with `!reset`
+support. Have the standard `moby/buildkit:buildx-stable-1` worker image
+available locally with its repository digest. The gate verifies the effective
+Docker and Buildx selections before build or creation and uses that digest for
+its disposable builder. Supply the exact executable inside the separately
+provisioned tracer bundle.
+
+```bash
+just check-container --tracer "$tracer_executable" --tracer-dir "$tracer_bundle" \
+  --diagnostic-receipt "$reviewed_diagnostic_receipt"
+```
+
+Supply the supervisor's independently reviewed diagnostic integration receipt
+as a private TOML file outside the release. Set `revision` to the full Git
+commit ID of the accepted combined tree and `shutdown_seconds` to the
+reviewed SIGTERM deadline. Set `flash_seconds.original` and
+`flash_seconds.preview` to the ordered flash onset times for each output in
+seconds from its first decoded video frame. List all complete markers in the
+shared A/V interval, excluding the 140 ms at either end. Each schedule
+requires at least two markers so the gate can measure drift. The gate checks
+the receipt's revision against the clean tree it builds and reports the
+bound it applies. Missing, malformed or stale receipts make the gate
+unavailable.
+
+Provision the removable tracer outside the release from the signed Ubuntu
+snapshot `strace` package `6.19+ds-0ubuntu5`. The trial mounts the bundle
+read-only and uses detached `strace -D -f` to let the installed application
+run as PID 1. The supervisor's component experiment used normal seccomp,
+all capabilities dropped, UID/GID 65532, a read-only root and no network.
+A disposable synthetic process stayed PID 1, received Docker SIGTERM, reaped
+its known child with `wait4` before exit 0 and removed its owned artifacts.
+The tracer bundle and raw fixture observations stay outside Runner.
+
+The gate builds the locked release once and verifies the OCI manifest, raw
+config, exporter archive and exact saved archive. It checks ordered DiffIDs
+and binds each created trial to the loaded engine-local image ID before
+start. It resolves all four production Compose variants and checks the
+isolated trial mounts and missing-source behavior. Ordinary trials exercise
+production config validation, redacted rejection with an absent or unchanged
+pre-migration database, both decoded synthetic MP4 timelines, and bounded
+SIGTERM during active capture with process and output inventory checks.
+Separate traced trials prove the exact application exec, coverage through
+exit, and zero attempted capture-device opens or outbound connections for
+each rejection. Traced shutdown requires observed FFmpeg activity and open
+source endpoints before Docker SIGTERM, followed by signal receipt, exact
+source reaps and custody release before application exit. The gate checks
+fixture cleanup while it can still distinguish application-owned cleanup
+from supervisor teardown. Output reports fixture labels and missing criteria.
+
+Pass `--export-dir` with a new directory to retain `release.tar`, the raw OCI
+manifest and config, and a sanitized receipt. The NAS receiving engine must
+independently verify and load that same archive under the separately
+authorized pilot. Full HOST acceptance, physical camera and microphone
+trials, live Telegram and the performance criteria remain pending.
 
 ## Acceptance evidence
 
