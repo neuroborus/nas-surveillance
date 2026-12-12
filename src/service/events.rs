@@ -96,6 +96,12 @@ pub struct MediaHandle {
     expires: Instant,
 }
 
+impl MediaHandle {
+    pub(crate) fn media(self) -> EventMedia {
+        self.media
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryAttempt {
     service: usize,
@@ -163,6 +169,24 @@ impl Control {
                 reply,
             })
         })
+    }
+
+    /// Open an exact revision already observed by the diagnostic. The same
+    /// requester policy and publication lease checks apply as for other opens.
+    pub(crate) fn open_diagnostic_revision(
+        &self,
+        origin: ControlOrigin,
+        media: EventMedia,
+    ) -> Result<RequestTicket<Result<EventReply, EventError>>, Admission> {
+        self.submit_event(
+            origin,
+            EventCommand::Open(MediaHandle {
+                service: self.signals.event_handles.service_id(),
+                recipient: Recipient::Requester(origin),
+                media,
+                expires: Instant::now() + HANDLE_LIFETIME,
+            }),
+        )
     }
 
     /// The adapter must independently verify the route at each handoff and

@@ -14,11 +14,12 @@ use std::{
     error::Error,
     fmt, io,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 use super::workers::SourceMode;
@@ -86,6 +87,7 @@ enum Startup {
 pub struct StartupCancellation {
     fence: Arc<(Mutex<Startup>, Condvar)>,
     signal: Option<Arc<AtomicU8>>,
+    deadline: Option<Instant>,
 }
 
 impl StartupCancellation {
@@ -94,6 +96,16 @@ impl StartupCancellation {
             signal: Some(signal),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn before(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     fn admit_signal(&self) -> bool {
@@ -118,7 +130,8 @@ impl StartupCancellation {
 
     pub(super) fn claim(&self) -> Result<(), RuntimeError> {
         let mut state = self.fence.0.lock().unwrap();
-        if *state != Startup::Fresh
+        if self.expired()
+            || *state != Startup::Fresh
             || self
                 .signal
                 .as_ref()
@@ -133,7 +146,9 @@ impl StartupCancellation {
     fn commit(&self, control: &Control) -> Result<(), RuntimeError> {
         let (state, changed) = &*self.fence;
         let mut state = state.lock().unwrap();
-        if *state != Startup::Starting || !control.commit_startup(|| self.admit_signal()) {
+        if *state != Startup::Starting
+            || !control.commit_startup(|| !self.expired() && self.admit_signal())
+        {
             return Err(RuntimeError::Cancelled);
         }
         *state = Startup::Committed;
@@ -261,9 +276,36 @@ pub struct ArchiveRuntime<H = ()> {
     control: Control,
     pub(crate) interface: H,
     owner: Option<JoinHandle<Result<(), RuntimeError>>>,
+    storage: Weak<Mutex<MediaStorage>>,
 }
 
 impl ArchiveRuntime<()> {
+    pub(crate) fn start_diagnostic(
+        settings: Settings,
+        checked: StoragePreflight,
+        startup: StartupCancellation,
+        trace: Arc<crate::diagnostics::Trace>,
+        adapter: impl CheckedDeliveryAdapter,
+    ) -> Result<Self, RuntimeError> {
+        let input = crate::camera::SyntheticInput {
+            diagnostic_markers: true,
+            ..Default::default()
+        };
+        Self::start_composed(
+            settings,
+            checked,
+            startup,
+            (),
+            move |capture, mode, cancelled| {
+                super::open_synthetic_source(capture, mode, cancelled, input)
+            },
+            move |_, _, store| {
+                let _ = store.diagnostic_trace.set(trace);
+                Ok(BoundInterface::default().with_delivery(adapter))
+            },
+        )
+    }
+
     /// Bind local policy against fenced control and an inactive transfer spool.
     /// The factory must perform no external I/O or start interface lanes.
     /// Control can submit work once admission commits, while bounded replay proceeds.
@@ -368,6 +410,8 @@ impl<H> ArchiveRuntime<H> {
             session: None,
         };
         let (committed, ready) = mpsc::sync_channel(1);
+        let joining_control = supervisor.control.clone();
+        let store_handle = Arc::downgrade(&storage);
         let owner = thread::Builder::new()
             .name("archive-runtime".into())
             .spawn(move || {
@@ -395,9 +439,6 @@ impl<H> ArchiveRuntime<H> {
                     supervisor.control.signals.record_failure(error);
                 }
                 supervisor.teardown();
-                let failures =
-                    std::mem::take(&mut *supervisor.control.signals.failures.lock().unwrap());
-                failures.result()?;
                 if cancelled {
                     Err(RuntimeError::Cancelled)
                 } else {
@@ -410,12 +451,22 @@ impl<H> ArchiveRuntime<H> {
                 control,
                 interface,
                 owner: Some(owner),
+                storage: store_handle,
             }),
             Err(_) => {
-                join_lane("runtime", owner)??;
+                join_runtime(&joining_control, owner)?;
                 Err(RuntimeError::Cancelled)
             }
         }
+    }
+
+    pub(crate) fn diagnostic_storage(&self) -> Weak<Mutex<MediaStorage>> {
+        self.storage.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn owner_finished(&self) -> bool {
+        self.owner.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
     pub fn control(&self) -> Control {
@@ -435,7 +486,7 @@ impl<H> ArchiveRuntime<H> {
     fn join_owner(&mut self) -> Result<(), RuntimeError> {
         self.owner
             .take()
-            .map_or(Ok(()), |owner| join_lane("runtime", owner)?)
+            .map_or(Ok(()), |owner| join_runtime(&self.control, owner))
     }
 }
 
@@ -612,6 +663,23 @@ impl Drop for WakeOwner {
 
 fn finished<T>(lane: &Option<JoinHandle<T>>) -> bool {
     lane.as_ref().is_some_and(JoinHandle::is_finished)
+}
+
+// Collect failures on the joining side. The caller can still report a
+// phase failure after the owner has finished tearing down its workers.
+fn join_runtime(
+    control: &Control,
+    owner: JoinHandle<Result<(), RuntimeError>>,
+) -> Result<(), RuntimeError> {
+    let joined = join_lane("runtime", owner);
+    let mut failures = std::mem::take(&mut *control.signals.failures.lock().unwrap());
+    match joined {
+        Ok(result) => failures.result().and(result),
+        Err(error) => {
+            failures.record(error);
+            failures.result()
+        }
+    }
 }
 
 fn join_lane<T>(name: &'static str, lane: JoinHandle<T>) -> Result<T, RuntimeError> {

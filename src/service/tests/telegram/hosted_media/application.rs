@@ -4,7 +4,7 @@ use crate::{
     orchestrator::AdapterAvailability,
     service::{
         runtime::{CheckedArchiveRuntime, RuntimeError, StartupCancellation},
-        tests::runtime::checked,
+        tests::{real_time_archive_fixture, runtime::checked},
     },
     storage::StoragePreflight,
     telegram::{
@@ -56,6 +56,7 @@ fn run(
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
 fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
+    let _capture = real_time_archive_fixture();
     let fixture = Fixture::new();
     let settings = || fixture.archive_settings_with_routes(true, "2002");
     let preflight = checked(&settings());

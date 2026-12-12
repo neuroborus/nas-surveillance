@@ -6,7 +6,7 @@ The Rust library assembles typed control, checked SQLite ownership, capture,
 archive recording and publication, bounded recovery and hosted delivery. Offline
 tests use generated media and fake HTTP. The amd64 package pins the Rust builder
 and Ubuntu runtime with non-root Compose and scoped mounts.
-The production executable, diagnostic and HOST acceptance are pending.
+The synthetic driver is callable in process. The executable and HOST acceptance are pending.
 Schema v11 adds production rollover after the v10 owned-preview grants.
 Hosted transfer workspaces share the checked spool budget. The checked runtime
 owns capture and rollover. Live early-preview binding is the next stage.
@@ -75,20 +75,27 @@ requires stable operator-controlled parents and mounts.
 
 ### Normal startup and shutdown
 
-`cli::Invocation::parse` validates arguments without filesystem access.
-`cli::run_normal` checks inputs and calls `telegram::runtime::start` on the
-existing generic archive runtime. One checked store supplies policy, replay
-and the transfer pool. At `DeliveryReady` the adapter shares one client for
-verification, polling, replies, manual uploads and durable delivery.
+`cli::Invocation::parse` validates arguments without filesystem access. `cli::run_normal` checks inputs and calls
+`telegram::runtime::start` on the existing generic archive runtime. One checked store supplies policy, replay and
+the transfer pool. At `DeliveryReady` the adapter shares one client for verification, polling, replies, manual
+uploads and durable delivery.
 
-The SIGINT/SIGTERM bridge uses an atomic stop bit and a nonblocking pipe. The
-stop bit races admission. The bridge worker cancels pending startup or requests
-root shutdown, including when a signal arrives before control publication.
-Capture can release its source during recorder drain and SQLite stop retry.
-The first typed fatal report stays primary, with cleanup errors kept in the
-chain. A clean signal result requires successful shutdown or bare startup
-cancellation, followed by successful bridge teardown and disposition restore.
+The SIGINT/SIGTERM bridge uses an atomic stop bit and a nonblocking pipe. The stop bit races admission. The
+bridge worker cancels pending startup or requests root shutdown, including when a signal arrives before
+control publication. Capture can release its source during recorder drain and SQLite stop retry. The first
+typed fatal report stays primary, with cleanup errors kept in the chain. A clean signal result requires
+successful shutdown or bare startup cancellation, followed by successful bridge teardown and disposition
+restore.
 [Normal startup fixtures](TESTING.md#normal-startup-fixtures)
+
+The synthetic diagnostic uses the checked owner and signal bridge. It binds four held storage roles
+before admission and copies exact revisions under playback leases into exclusive descriptor-relative
+exports. Typed disarm follows detector confirmation and a committed A/V prefix in the trigger's capture
+generation. Original decode can precede preview readiness. A preview crop survives retries for its
+accepted generation and becomes visible on the ready commit. Paired decode and durable preview
+settlement release the archive job. Both receipts must match within 60 seconds. A stop caught during
+workspace cleanup or the final signal handoff rolls back the exports.
+[Diagnostic fixtures](TESTING.md#synthetic-diagnostic-fixtures)
 
 ## Offline lifecycle
 
@@ -97,34 +104,27 @@ acquisition when it starts armed. It tracks desired intent, actual lifecycle
 state and reported adapter availability independently. `ARM`, `DISARM` and
 status share the same authorization policy for verified actor and route pairs.
 
-The core returns a typed intent write for a state change. It allows one write
-at a time and returns busy for another authorized `ARM` or `DISARM` while the
-write is pending. Status remains available. A matching storage success applies
-the new intent, produces an acknowledgement and returns any media effect due.
-The SQLite adapter completes this effect after the transaction ends. Shutdown
-rejects new intent changes and waits for an accepted write to settle. A late
-successful arm becomes the intent restored on restart. Shutdown suppresses
-acquisition and retries and completes only after teardown and write settlement.
+The core returns a typed intent write for a state change. It allows one write at a time and returns busy for
+another authorized `ARM` or `DISARM` while the write is pending. Status remains available. A matching storage
+success applies the new intent, produces an acknowledgement and returns any media effect due. The SQLite adapter
+completes this effect after the transaction ends. Shutdown rejects new intent changes and waits for an accepted
+write to settle. A late successful arm becomes the intent restored on restart. Shutdown suppresses acquisition and
+retries and completes only after teardown and write settlement.
 
-Media effects carry session and recording operation identifiers. The media
-adapter must clean up partial acquisition or recording-start resources before
-reporting failure. Disarm, shutdown and terminal loss of the current source
-cancel pending acquisition or recording start and wait for the operation's
-result. They release a late acquisition and finalize a late recording start
-under their original identifiers. An active recording is finalized once. The
-adapter closes the recorder even when finalization fails and the core still
-requests session release. The adapter cancels and joins source workers and
-closes session resources before confirming release. A failed release keeps
-teardown pending until the adapter confirms quiescence.
+Media effects carry session and recording operation identifiers. The media adapter must clean up partial
+acquisition or recording-start resources before reporting failure. Disarm, shutdown and terminal loss of the
+current source cancel pending acquisition or recording start and wait for the operation's result. They release a
+late acquisition and finalize a late recording start under their original identifiers. An active recording is
+finalized once. The adapter closes the recorder even when finalization fails and the core still requests session
+release. The adapter cancels and joins source workers and closes session resources before confirming release. A
+failed release keeps teardown pending until the adapter confirms quiescence.
 
-An acquisition failure after cleanup, or terminal source loss after teardown,
-can schedule a new acquisition while desired intent is armed. The session
-retry delays are 100, 200 and 400 ms. Actual state is error during backoff
-and after exhaustion. A successful acquisition clears the last media failure
-and resets the retry budget. Disarm resets the budget for a subsequent arm.
-Disarm and shutdown cancel pending timers. Each timer belongs to the failed
-session and has one effective expiry. Stale timer, source and recording
-reports cannot affect a replacement session.
+An acquisition failure after cleanup, or terminal source loss after teardown, can schedule a new acquisition while
+desired intent is armed. The session retry delays are 100, 200 and 400 ms. Actual state is error during backoff and
+after exhaustion. A successful acquisition clears the last media failure and resets the retry budget. Disarm resets
+the budget for a subsequent arm. Disarm and shutdown cancel pending timers. Each timer belongs to the failed
+session and has one effective expiry. Stale timer, source and recording reports cannot affect a replacement
+session.
 
 ### Service coordinator
 

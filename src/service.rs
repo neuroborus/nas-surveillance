@@ -125,6 +125,7 @@ pub struct SelectionClock {
     active: AtomicBool,
     activity: AtomicU64,
     deferred_parent: Mutex<Option<DeferredRollover>>,
+    confirmation: Mutex<Option<(u64, Duration, Duration)>>,
 }
 
 struct DeferredRollover {
@@ -912,6 +913,22 @@ fn open_source(
     Ok(Box::new(session))
 }
 
+fn open_synthetic_source(
+    capture: &mut Capture<'_>,
+    mode: SourceMode,
+    cancelled: &Arc<AtomicBool>,
+    input: crate::camera::SyntheticInput,
+) -> Result<Box<dyn SourceSession>, CaptureError> {
+    let session = match mode {
+        SourceMode::Surveillance => {
+            capture.start_synthetic_surveillance(input, Arc::clone(cancelled))
+        }
+        SourceMode::Snapshot => capture.start_synthetic_manual(input, false),
+        SourceMode::Clip => capture.start_synthetic_manual(input, true),
+    }?;
+    Ok(Box::new(session))
+}
+
 impl Service {
     /// Open SQLite and restore committed intent before starting any acquisition.
     pub fn start(
@@ -1000,16 +1017,7 @@ impl Service {
             settings,
             recorder,
             publication,
-            move |capture, mode, cancelled| {
-                let session = match mode {
-                    SourceMode::Surveillance => {
-                        capture.start_synthetic_surveillance(input, Arc::clone(cancelled))
-                    }
-                    SourceMode::Snapshot => capture.start_synthetic_manual(input, false),
-                    SourceMode::Clip => capture.start_synthetic_manual(input, true),
-                }?;
-                Ok(Box::new(session))
-            },
+            move |capture, mode, cancelled| open_synthetic_source(capture, mode, cancelled, input),
             |storage, write| storage.commit_intent(write.desired()),
         )
     }
@@ -2193,6 +2201,7 @@ impl Coordinator<'_> {
         {
             let current = source.status().camera;
             let config = self.settings.detection();
+            let confirming_since = media.detector.confirming_since();
             if current.state == TrackState::Running
                 && current.generation == frame.generation
                 && frame.width == config.width
@@ -2234,6 +2243,8 @@ impl Coordinator<'_> {
                         .store(result.active, Ordering::Release);
                 }
                 if result.transition == Some(Transition::Activated) {
+                    *media.selection.confirmation.lock().unwrap() =
+                        confirming_since.map(|since| (frame.generation, since, frame.timestamp));
                     media.trigger = Some(Trigger {
                         at: frame.timestamp,
                         generation: frame.generation,

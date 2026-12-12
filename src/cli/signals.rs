@@ -246,6 +246,12 @@ impl Termination {
         }
     }
 
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| target.phase.load(Acquire) & STOP != 0)
+    }
+
     /// Restore the process dispositions and report whether a signal was seen.
     /// Call after the runtime has joined, including on startup failure.
     pub fn finish(mut self) -> Result<bool, SignalError> {

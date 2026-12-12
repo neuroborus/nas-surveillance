@@ -8036,6 +8036,7 @@ fn automatic_archive_stabilizes_after_pressure_and_keeps_ready_status_during_io(
     fs::remove_file(&path).unwrap();
     fs::rename(&saved, &path).unwrap();
     assert_eq!(file.metadata().unwrap().len(), bytes);
+    drop(file);
 
     let route_jobs = || -> Vec<(i64, i64)> {
         db.prepare("SELECT id, route FROM media_jobs ORDER BY id")
@@ -8160,6 +8161,7 @@ fn stage_interrupted_archive(
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
 fn automatic_archive_recovers_interrupted_video_after_reopen() {
+    let _capture = real_time_archive_fixture();
     let fixture = Fixture::new();
     let settings = fixture.archive_settings(false);
     let store = MediaStorage::open(&settings).unwrap();
@@ -8266,6 +8268,7 @@ fn checked_startup_drains_unlinked_service_writer_around_foreign_final_name() {
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
 fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
+    let _capture = real_time_archive_fixture();
     use crate::{
         service::runtime::{ArchiveRuntime, RuntimeError, StartupCancellation},
         storage::{MediaError, StartupProgress, StoragePreflight},

@@ -123,6 +123,7 @@ struct Declaration {
 pub(super) struct VerifiedPreview {
     pub(super) bytes: u64,
     pub(super) digest: [u8; 32],
+    pub(super) crop: Option<(Request, crate::diagnostics::PreviewCrop)>,
 }
 
 fn engine_error(error: PrepareError) -> MediaError {
@@ -929,6 +930,7 @@ impl PreviewTurn {
         Ok(VerifiedPreview {
             bytes: count,
             digest: hash.finalize().into(),
+            crop: prepared.crop.map(|crop| (request, crop)),
         })
     }
 }
@@ -1300,7 +1302,7 @@ impl MediaStorage {
         attempt: u8,
         keep_prefix: bool,
     ) -> Result<(), MediaError> {
-        self.storage.db.execute(
+        let updated = self.storage.db.execute(
             "UPDATE media SET phase = 'writing', closed_ms = NULL, output_dirty = 1,
              preview_final_attempt = ?2, preview_final_identity = NULL, preview_final_bytes = NULL,
              preview_final_digest = NULL, preview_final_generation = NULL,
@@ -1309,6 +1311,11 @@ impl MediaStorage {
              WHERE id = ?1 AND phase = 'publishing'",
             (id.0, attempt, keep_prefix),
         )?;
+        if updated != 0
+            && let Some(trace) = self.diagnostic_trace.get()
+        {
+            trace.invalidate_preview(id);
+        }
         Ok(())
     }
 }
@@ -2044,6 +2051,15 @@ pub(super) mod tests {
         part: EventPart,
         now: i64,
     ) -> FileTransition {
+        accept_fixture_preview_with_crop(store, part, now, None)
+    }
+
+    fn accept_fixture_preview_with_crop(
+        store: &mut MediaStorage,
+        part: EventPart,
+        now: i64,
+        crop: Option<(Request, crate::diagnostics::PreviewCrop)>,
+    ) -> FileTransition {
         let mut owner = Owner::Local(store);
         let id = owner
             .admit_preview(request().engine(part), PreviewClock::new(now))
@@ -2068,6 +2084,7 @@ pub(super) mod tests {
         let verified = VerifiedPreview {
             bytes: 4,
             digest: Sha256::digest(b"clip").into(),
+            crop,
         };
         owner
             .access(|store| {
@@ -2714,6 +2731,166 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn preview_maintenance_retry_publishes_the_accepted_crop_without_reencoding() {
+        use crate::diagnostics::{Crop, PreviewCrop, Trace};
+
+        let fixture = Fixture::new();
+        let (_, mut store) = open_at_minimum(&fixture);
+        let part = store.start_owned_preview_incident(request()).unwrap();
+        register_fixture_input(&mut store, part);
+        let now = wall_time_ms().unwrap();
+        let trace = Arc::new(Trace::default());
+        assert!(store.diagnostic_trace.set(Arc::clone(&trace)).is_ok());
+        let request = request().engine(part);
+        let crop = PreviewCrop {
+            crop: Crop {
+                video: request.trigger_ns + 62_468_000..request.end_ns,
+                audio: request.trigger_ns + 31_250..request.end_ns + 31_250,
+            },
+            generation: 1,
+        };
+        let candidate =
+            accept_fixture_preview_with_crop(&mut store, part, now, Some((request, crop.clone())));
+        let id = candidate.media.id;
+        let size = candidate.run().unwrap();
+        assert!(trace.observed_preview(id.revision(), Some(1)).is_none());
+        store
+            .storage
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_preview_ready BEFORE UPDATE OF phase ON media
+             WHEN OLD.phase = 'publishing' AND NEW.phase = 'ready'
+             BEGIN SELECT RAISE(ABORT, 'fixture ready commit failure'); END;",
+            )
+            .unwrap();
+        assert!(store.finish_file_transition(&candidate, size).is_err());
+        assert!(store.get(id, "publishing").is_ok());
+        assert!(trace.observed_preview(id.revision(), Some(1)).is_none());
+        drop(candidate);
+        store
+            .storage
+            .db
+            .execute_batch("DROP TRIGGER reject_preview_ready")
+            .unwrap();
+
+        let retry = store
+            .prepare_maintenance_file(FileCandidate::Publication(id), now)
+            .unwrap();
+        let size = retry.run();
+        store
+            .finish_maintenance_file(&retry, size)
+            .unwrap()
+            .run()
+            .unwrap();
+        drop(retry);
+
+        let store = Mutex::new(store);
+        let reader = MediaProducer::new(&store)
+            .open_event_playback(part.incident, id.revision(), true, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.output_generation(), Some(1));
+        let (ready_request, ready_crop) = trace
+            .observed_preview(id.revision(), reader.output_generation())
+            .unwrap();
+        assert_eq!(ready_request, request);
+        assert_eq!(ready_crop.crop, crop.crop);
+        assert_eq!(ready_crop.generation, crop.generation);
+    }
+
+    #[test]
+    fn preview_rebuild_without_crop_cannot_reuse_the_previous_generation() {
+        use crate::diagnostics::{Crop, PreviewCrop, Trace};
+
+        let fixture = Fixture::new();
+        let (_, mut store) = open_at_minimum(&fixture);
+        let part = store.start_owned_preview_incident(request()).unwrap();
+        register_fixture_input(&mut store, part);
+        let now = wall_time_ms().unwrap();
+        let candidate = accept_fixture_preview(&mut store, part, now);
+        let id = candidate.media.id;
+        let trace = Arc::new(Trace::default());
+        assert!(store.diagnostic_trace.set(Arc::clone(&trace)).is_ok());
+        let request = request().engine(part);
+        trace.preview(
+            id,
+            1,
+            request,
+            PreviewCrop {
+                crop: Crop {
+                    video: request.trigger_ns..request.end_ns,
+                    audio: request.trigger_ns..request.end_ns,
+                },
+                generation: 1,
+            },
+        );
+        trace.preview_ready(id, Some(1));
+        assert!(trace.observed_preview(id.revision(), Some(1)).is_some());
+        assert!(trace.observed_preview(id.revision(), Some(2)).is_none());
+
+        // Rebuild the same row through the production reset and ready transitions.
+        fs::remove_file(&candidate.io.output.path).unwrap();
+        store.reset_preview_publication(id, 0, true).unwrap();
+        drop(candidate);
+        assert!(trace.observed_preview(id.revision(), Some(1)).is_none());
+        let mut turn = {
+            let media = store.get(id, "writing").unwrap();
+            let spool = store.writer_budget(Volume::Spool);
+            let space = Arc::clone(&store.spaces[spool.pool]);
+            let mut file = store.select_file_transition(media, RecoveryTransition::Publication);
+            file.preview_clock = Some(PreviewClock::new(now));
+            PreviewTurn { file, spool, space }
+        };
+        Owner::Local(&mut store)
+            .prepare_claim(&mut turn, WriterFile::Output)
+            .unwrap();
+        fs::write(&turn.file.io.output.path, b"next").unwrap();
+        store
+            .storage
+            .db
+            .execute(
+                "UPDATE media SET output_generation = 2, output_dirty = 1 WHERE id = ?",
+                [id.0],
+            )
+            .unwrap();
+        turn.refresh(&store, "writing").unwrap();
+        store
+            .accept_owned_publication(
+                &turn.file.media,
+                now,
+                &VerifiedPreview {
+                    bytes: 4,
+                    digest: Sha256::digest(b"next").into(),
+                    crop: None,
+                },
+            )
+            .unwrap();
+        turn.refresh(&store, "publishing").unwrap();
+        let size = turn.file.run().unwrap();
+        store
+            .finish_file_transition(&turn.file, size)
+            .unwrap()
+            .run()
+            .unwrap();
+        drop(turn);
+
+        let store = Mutex::new(store);
+        let mut reader = MediaProducer::new(&store)
+            .open_event_playback(part.incident, id.revision(), true, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.output_generation(), Some(2));
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"next");
+        assert!(
+            trace
+                .observed_preview(id.revision(), reader.output_generation())
+                .is_none()
+        );
+    }
+
+    #[test]
     fn owned_preview_recovery_preserves_revocation_for_one_route() {
         let fixture = Fixture::new();
         let (_, mut store) = open_at_minimum(&fixture);
@@ -3119,6 +3296,7 @@ pub(super) mod tests {
             let verified = VerifiedPreview {
                 bytes: 4,
                 digest: Sha256::digest(b"clip").into(),
+                crop: None,
             };
             owner
                 .access(|store| {

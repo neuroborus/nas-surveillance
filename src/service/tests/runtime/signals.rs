@@ -65,6 +65,7 @@ fn normal_launch_signal_after_publication() {
 #[test]
 #[ignore = "requires FFmpeg"]
 fn normal_launch_signal_reaps_generated_source() {
+    let _capture = real_time_archive_fixture();
     child(
         "ffmpeg",
         "normal_launch_signal_reaps_generated_source",

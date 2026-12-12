@@ -652,6 +652,46 @@ impl MediaStorage {
         Ok(receipt.and_then(Receipt::new))
     }
 
+    /// Match a diagnostic offer against the checked job, source revision and attempt.
+    /// The same row joins prove durable acceptance when a receipt is supplied.
+    pub(crate) fn diagnostic_dispatch(
+        &self,
+        media: crate::service::EventMedia,
+        route: RouteId,
+        part: TransferPartId,
+        attempt: AttemptId,
+        receipt: Option<&str>,
+    ) -> Result<bool, MediaError> {
+        let kind = match media.kind {
+            crate::service::EventMediaKind::Recording => "archive",
+            crate::service::EventMediaKind::Preview => "preview",
+        };
+        Ok(self.storage.db.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM delivery_attempts a
+                 JOIN media_jobs j ON j.id = a.job
+                 JOIN delivery_parts p ON p.job = a.job AND p.ordinal = a.part
+                 WHERE a.id = ?1 AND a.job = ?2 AND a.part = ?3
+                   AND j.media_key = ?4 AND j.incident_key = ?5 AND j.route = ?6 AND j.kind = ?7
+                   AND p.is_last AND a.dispatched_ms IS NOT NULL AND (
+                       (?8 IS NULL AND a.outcome IS NULL AND p.receipt IS NULL) OR
+                       (a.outcome = 'accepted' AND p.receipt = ?8 AND j.confirmed = 1)
+                   )
+             )",
+            (
+                attempt.0,
+                part.job.0,
+                part.ordinal,
+                media.revision,
+                media.event.0,
+                route.0,
+                kind,
+                receipt,
+            ),
+            |row| row.get(0),
+        )?)
+    }
+
     // The configured limit may have fallen since a retry was recorded.
     pub(super) fn recover_attempt_budget_page(
         &mut self,

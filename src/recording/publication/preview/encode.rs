@@ -130,6 +130,21 @@ impl<'a> Work<'a> {
             bytes: expected.len(),
             selected_ns: window.start..end,
             audio: audio.is_some(),
+            crop: audio.and_then(|audio| {
+                let generation = audio.generation?;
+                if video.source.diagnostic_video_generation() != Some(generation) {
+                    return None;
+                }
+                let first = mp4::ceil_scale(window.start, audio.rate, SECOND);
+                Some(crate::diagnostics::PreviewCrop {
+                    crop: crate::diagnostics::Crop {
+                        video: window.start + first_us * 1_000..end,
+                        audio: crate::encoding::nanos(first, audio.rate)
+                            ..crate::encoding::nanos(first + audio.samples, audio.rate),
+                    },
+                    generation,
+                })
+            }),
         })
     }
 
@@ -183,6 +198,8 @@ impl<'a> Work<'a> {
         let mut pcm = vec![0; pcm_bytes];
         let mut filled = first;
         let mut usable = false;
+        let mut contiguous = true;
+        let mut generation = None;
         // Restart the AAC decoder across lost packets or source generations.
         // Overlap-add state from before a gap is unrelated to the next run.
         for run in packets.chunk_by(|left, right| {
@@ -197,6 +214,8 @@ impl<'a> Work<'a> {
                 let from = (packet.at + packet.priming).max(first).max(filled);
                 let to = (packet.at + AAC_SAMPLES - packet.padding).min(last);
                 if from < to {
+                    let expected = *generation.get_or_insert(packet.fragment.generation);
+                    contiguous &= from == filled && expected == packet.fragment.generation;
                     let target = ((from - first + lead) * 2) as usize;
                     let data =
                         &data[((from - packet.at) * 2) as usize..((to - packet.at) * 2) as usize];
@@ -217,6 +236,7 @@ impl<'a> Work<'a> {
                 rate,
                 samples,
                 lead,
+                generation: generation.filter(|_| contiguous && filled == last),
             },
             artifact,
         )))
@@ -479,6 +499,7 @@ struct AudioPacket<'a> {
 
 #[derive(Clone, Copy)]
 struct AudioWindow {
+    generation: Option<u64>,
     rate: i64,
     samples: i64,
     lead: i64,

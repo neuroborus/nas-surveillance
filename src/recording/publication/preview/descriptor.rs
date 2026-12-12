@@ -161,6 +161,7 @@ pub struct PreparedPreview {
     pub(super) bytes: u64,
     pub identity: Identity,
     pub selected_ns: Range<i64>,
+    pub(crate) crop: Option<crate::diagnostics::PreviewCrop>,
     pub audio: bool,
 }
 

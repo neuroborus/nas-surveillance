@@ -95,6 +95,12 @@ impl MediaStorage {
             .any(|(media, lease)| *media == id && lease.strong_count() > 0)
     }
 
+    pub(super) fn playback_is_leased(&self, id: MediaId) -> bool {
+        self.playbacks
+            .get(&id)
+            .is_some_and(|held| held.strong_count() > 0)
+    }
+
     /// Retire using the current UTC time.
     pub fn retire(&mut self, id: MediaId) -> Result<(), MediaError> {
         self.retire_at(id, super::wall_time_ms()?)
@@ -113,7 +119,7 @@ impl MediaStorage {
         start: bool,
     ) -> Result<super::FileTransition, MediaError> {
         self.require_idle_writer(id)?;
-        if self.is_leased(id) {
+        if self.is_leased(id) || self.playback_is_leased(id) {
             return Err(MediaError::Unavailable);
         }
         if start {
@@ -162,6 +168,10 @@ impl MediaStorage {
     }
 
     pub(super) fn select_retirement(&mut self, id: MediaId, now_ms: i64) -> Result<(), MediaError> {
+        if self.playback_is_leased(id) {
+            return Err(MediaError::Unavailable);
+        }
+
         let cutoff = self.delivery_age_cutoff(now_ms);
         let tx = self.storage.db.transaction()?;
         let selected = tx

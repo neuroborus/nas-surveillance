@@ -221,12 +221,12 @@ impl Location {
     }
 }
 
-struct WalkedDirectory {
+pub(crate) struct WalkedDirectory {
     location: Location,
-    descriptor: OwnedFd,
+    pub(crate) descriptor: OwnedFd,
 }
 
-fn walk_directory(path: &Path) -> Result<WalkedDirectory, PreflightFailure> {
+pub(crate) fn walk_directory(path: &Path) -> Result<WalkedDirectory, PreflightFailure> {
     let mut descriptor = open_at(libc::AT_FDCWD, c"/", libc::O_PATH | libc::O_DIRECTORY)?;
     let mut identity = directory_identity(descriptor.as_fd())?;
     let mut ancestors = Vec::new();
@@ -267,22 +267,7 @@ fn mounted_identity(
     descriptor: BorrowedFd<'_>,
 ) -> Result<(DirectoryIdentity, u64), PreflightFailure> {
     let metadata = stat(descriptor)?;
-    let mut extended = MaybeUninit::<libc::statx>::uninit();
-    // SAFETY: the live descriptor selects the entry and extended is writable.
-    if unsafe {
-        libc::statx(
-            descriptor.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH,
-            libc::STATX_MNT_ID,
-            extended.as_mut_ptr(),
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    // SAFETY: statx succeeded and initialized the buffer.
-    let extended = unsafe { extended.assume_init() };
+    let extended = entry_stat(descriptor, c"", libc::AT_EMPTY_PATH, libc::STATX_MNT_ID)?;
     if extended.stx_mask & libc::STATX_MNT_ID == 0 {
         return Err(PreflightFailure::Inspection);
     }
@@ -290,6 +275,30 @@ fn mounted_identity(
         DirectoryIdentity(metadata.st_dev, metadata.st_ino),
         extended.stx_mnt_id,
     ))
+}
+
+pub(crate) fn entry_stat(
+    parent: BorrowedFd<'_>,
+    name: &CStr,
+    flags: libc::c_int,
+    mask: libc::c_uint,
+) -> io::Result<libc::statx> {
+    let mut metadata = MaybeUninit::uninit();
+    // SAFETY: parent is live, name is NUL-terminated and metadata is writable.
+    if unsafe {
+        libc::statx(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::AT_SYMLINK_NOFOLLOW,
+            mask,
+            metadata.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful statx initialized metadata.
+    Ok(unsafe { metadata.assume_init() })
 }
 
 pub(super) fn require_private_directory(directory: BorrowedFd<'_>) -> Result<(), PreflightFailure> {
@@ -418,7 +427,7 @@ fn inspect_file(state: BorrowedFd<'_>, name: &CStr) -> Result<Option<OwnedFd>, P
     Ok(Some(file))
 }
 
-fn open_at(parent: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+pub(crate) fn open_at(parent: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
     let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | flags;
     // SAFETY: name is NUL-terminated. New files are private from creation.
     let fd = unsafe { libc::openat(parent, name.as_ptr(), flags, libc::mode_t::from(0o600_u16)) };

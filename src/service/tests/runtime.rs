@@ -169,6 +169,7 @@ impl DeliveryAdapter for FakeDelivery {
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
 fn checked_runtime_records_and_revalidates_the_alternate_adapter() {
+    let _capture = real_time_archive_fixture();
     let fixture = Fixture::new();
     let settings = fixture.archive_settings(true);
     let preflight = checked(&settings);
@@ -790,6 +791,7 @@ fn checked_runtime_terminal_poll_failure_leaves_armed_capture_running() {
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
 fn checked_runtime_capture_only_retries_the_replay_writer_after_pressure() {
+    let _capture = real_time_archive_fixture();
     let fixture = Fixture::new();
     let settings = fixture.archive_settings(false);
     let preflight = checked(&settings);
@@ -1374,4 +1376,42 @@ fn fatal_delivery(panic: bool) -> Result<(), RuntimeError> {
     assert!(!joined.is_finished());
     release_attempt.send(()).unwrap();
     joined.join().unwrap()
+}
+
+#[test]
+fn joining_owner_keeps_phase_failure_reported_after_teardown() {
+    for prior_fatal in [false, true] {
+        let fixture = Fixture::new();
+        let settings = fixture.archive_settings(false);
+        let preflight = checked(&settings);
+        let runtime = ArchiveRuntime::start_checked(
+            settings,
+            preflight,
+            StartupCancellation::default(),
+            |_, _, _| Ok(BoundInterface::default()),
+        )
+        .unwrap();
+        let control = runtime.control();
+        if prior_fatal {
+            control.record_runtime_failure(RuntimeError::WorkerStopped("earlier fatal"));
+        }
+        control.record_cleanup(RuntimeError::WorkerStopped("teardown"));
+        control.request_shutdown();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !runtime.owner_finished() {
+            assert!(Instant::now() < deadline, "owner did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+        control.record_runtime_failure(RuntimeError::WorkerStopped("diagnostic phase"));
+        let error = runtime.join().unwrap_err().to_string();
+        let phase = error.find("diagnostic phase").unwrap();
+        let cleanup = error.find("teardown").unwrap();
+        if prior_fatal {
+            assert!(error.find("earlier fatal").unwrap() < phase);
+        } else {
+            assert!(phase < cleanup);
+        }
+        assert_eq!(error.matches("diagnostic phase").count(), 1);
+        assert_eq!(error.matches("teardown").count(), 1);
+    }
 }

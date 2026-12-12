@@ -24,6 +24,10 @@ impl<'a> MediaProducer<'a> {
         Self { storage }
     }
 
+    pub(crate) fn diagnostic_trace(&self) -> Option<Arc<crate::diagnostics::Trace>> {
+        self.storage.lock().ok()?.diagnostic_trace.get().cloned()
+    }
+
     pub(crate) fn run_maintenance_files(
         &self,
         files: Vec<FileCandidate>,

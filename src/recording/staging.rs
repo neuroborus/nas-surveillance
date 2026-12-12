@@ -423,7 +423,7 @@ impl PartStager {
             true,
             monitor.history.audio,
             request,
-            allocation,
+            (allocation, None),
             move |header| {
                 let grant = MediaProducer::new(&storage).open_successor_writer(
                     allocation.media,
@@ -488,7 +488,7 @@ impl PartStager {
             strict_start,
             monitor.history.audio,
             request,
-            allocation,
+            (allocation, producer.diagnostic_trace()),
             move |_| Ok(grant),
         )
     }
@@ -510,7 +510,7 @@ impl PartStager {
         strict_start: bool,
         audio: bool,
         request: ArchiveStageRequest,
-        allocation: RecordingAllocation,
+        (allocation, diagnostic): (RecordingAllocation, Option<Arc<crate::diagnostics::Trace>>),
         initialize: impl FnOnce(&str) -> Result<RecordingGrant, (ArchiveIntake, Arc<()>)>
         + Send
         + 'static,
@@ -540,7 +540,11 @@ impl PartStager {
                     }
                 };
                 let loss = if let Some(grant) = &mut grant {
-                    let result = write_archive_fragments(receiver, grant);
+                    let result = write_archive_fragments(receiver, grant, |info, coverage| {
+                        if let Some(trace) = &diagnostic {
+                            trace.committed(allocation, info, coverage);
+                        }
+                    });
                     writer_committed.store(grant.has_committed_source(), Ordering::Release);
                     result?
                 } else {
@@ -726,6 +730,7 @@ impl PartStager {
             }
             let fragment = Fragment {
                 lease: Arc::clone(&unit.lease),
+                coverage: range,
                 intent,
                 commit,
             };
@@ -1038,6 +1043,7 @@ pub(super) fn create(path: &Path) -> io::Result<File> {
 
 struct Fragment {
     lease: Arc<MediaLease>,
+    coverage: std::ops::Range<i64>,
     intent: String,
     commit: String,
 }
@@ -1192,6 +1198,7 @@ pub(super) fn write_fragment<J: StageFile, S: StageFile>(
 fn write_archive_fragments(
     receiver: Receiver<StageInput>,
     grant: &mut RecordingGrant,
+    committed: impl Fn(UnitInfo, std::ops::Range<i64>),
 ) -> WriterResult {
     let mut buffer = [0; 64 * 1024];
     for input in receiver {
@@ -1222,6 +1229,7 @@ fn write_archive_fragments(
         grant
             .commit_prefixes()
             .map_err(|_| StageError::UncertainCommit)?;
+        committed(info, fragment.coverage);
     }
     Ok(None)
 }

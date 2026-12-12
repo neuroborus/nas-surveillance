@@ -609,6 +609,18 @@ impl Recorder for ArchiveRecorder {
         };
         let config = self.settings.recording();
         let floor = trigger.saturating_sub(Duration::from_secs(config.pre_roll_seconds.into()));
+        let generation = session.selection.generation.load(Ordering::Acquire);
+        if let Some(trace) = producer.diagnostic_trace() {
+            if let Some((generation, since, at)) = *session.selection.confirmation.lock().unwrap() {
+                trace.activated(id.session(), generation, since, at);
+            }
+            trace.allocated(
+                id.session(),
+                generation,
+                trigger,
+                stage.archive_allocation().expect("archive stager"),
+            );
+        }
         self.active = Some(Active {
             id,
             stage,
@@ -617,7 +629,7 @@ impl Recorder for ArchiveRecorder {
             floor,
             planner: CutPlanner::default(),
             successor: false,
-            generation: session.selection.generation.load(Ordering::Acquire),
+            generation,
             activity: session.selection.activity.load(Ordering::Acquire),
             rollover: None,
             rollover_boundary: None,

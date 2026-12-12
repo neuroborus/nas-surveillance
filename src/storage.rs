@@ -21,7 +21,7 @@ use crate::{
 mod delivery_policy;
 pub(crate) use delivery_policy::{DeliveryRoutePolicy, PolicyObserver};
 mod media;
-mod preflight;
+pub(crate) mod preflight;
 #[cfg(test)]
 pub(crate) use media::rollover_full_middle_journal_does_not_stop_later_publication;
 pub(crate) use media::{

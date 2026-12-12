@@ -10,19 +10,15 @@ just check-repo
 python3 tools/check_repository.py
 ```
 
-These are equivalent routes. The checker uses Python 3.9+ and Git. It checks
-maintained Markdown line counts, inline relative links and anchors,
-documentation reachability, skill entry metadata, canonical symlinks and
-representative private-artifact ignore rules and the Runner template. See the [navigation conventions](CONVENTIONS.md#documentation-and-working-data)
-for supported link routes and manual checks. Review external URLs and more
-complex Markdown or YAML separately. When authoring skills, also
-run the platform's general validator when available.
+Both routes use Python 3.9+ and Git to check Markdown limits and routes,
+skill metadata, canonical symlinks, ignore rules and the Runner template.
+Review external URLs and complex Markdown or YAML manually. Run the
+general skill validator when available and consult the [navigation conventions](CONVENTIONS.md#documentation-and-working-data).
 
-The checker combines paths from the HEAD tree and the working tree without
-reading the index. It prunes ignored directories and Git metadata from the
-walk, treats symlinks as leaves, and checks committed paths even under
-ignored directories. An unborn checkout uses an empty HEAD baseline.
-A broken HEAD or branch ref fails the check.
+The checker combines HEAD and working-tree paths without the index, prunes
+ignored directories and Git metadata, and treats symlinks as leaves. It
+includes committed paths under ignored directories, permits unborn HEAD and
+rejects broken refs.
 
 During independent review of inventory changes, run this regression from
 the repository root with the usual index environment. `AGENTS.md` provides
@@ -40,10 +36,8 @@ test "$normal_status" -eq "$alternate_status" && test "$normal" = "$alternate"
 Confirm HEAD and index metadata are unchanged across both runs.
 `git rev-parse --git-path index` locates the usual index in the current checkout.
 
-The application gate applies once the crate exists. Run it for changes to
-Rust, the lockfile or app dependencies. Builds require the Rust toolchain,
-pkg-config, and system SQLite 3.37 or later with development files
-(`libsqlite3-dev` on Debian). `just check-rust` runs the following.
+For Rust or dependency changes, `just check-rust` uses the Rust toolchain,
+pkg-config and SQLite 3.37+ development files (`libsqlite3-dev` on Debian).
 
 ```bash
 cargo fmt --all -- --check
@@ -52,9 +46,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 cargo test --locked --workspace
 ```
 
-`just check` runs both the repository check and the Rust gate for the root
-crate. With the locked dependencies cached, run it offline with
-`CARGO_NET_OFFLINE=true just check`.
+With cached locked dependencies, `CARGO_NET_OFFLINE=true just check` runs
+both repository and Rust gates.
 
 ### Synthetic media gate
 
@@ -65,11 +58,11 @@ video and audio, `-readrate_initial_burst`, libx264 and native AAC, H.264 and AA
 decoding, MPEG-TS and ADTS, seekable `fd` and `subfile`, and raw grayscale and
 PCM output. The preview workspace needs `O_TMPFILE`. The workspace gate ignores media cases.
 
-The gate runs ignored `camera::tests::v4l2_` and `service::tests::` regressions
-before capture and recording. The service group skips `hosted_manual_media_`.
-The serial manual group runs three cases. Automatic delivery runs the prepared-v9,
-canonical, mixed and shared-workspace cases.
-Generated absolute timestamps drive the production V4L2 gate without
+The gate runs the camera timestamp and service groups before capture and
+recording, with hosted manual cases in their own serial group. Automatic
+delivery covers prepared-v9, canonical, mixed and shared-workspace cases.
+Dedicated groups run the held-export verifier and driver fixtures. The imported
+verifier uses typed PCM chunks for Rust 1.100.1. Generated absolute timestamps drive the production V4L2 gate without
 devices. The cases cover startup rejection of zero, missing and implausible
 timestamps, jitter and dropped-frame gaps, the three-period cap at 30 and
 1 fps, and reset latching before both media branches. A capture fixture checks video and grayscale timing against AAC
@@ -744,6 +737,16 @@ Focused offline development passed four preflight, nine hosted application
 and twelve normal-launch cases on Rust 1.96 and FFmpeg 6.1.1.
 [Callable library path](ARCHITECTURE.md#normal-startup-and-shutdown)
 
+### Synthetic diagnostic fixtures
+
+Focused development covered preflight, export custody, source markers, exact
+crops, held decode, playback leases, preview retries and rebuilds, signals and teardown.
+Real-time service fixtures share one capture guard. On v11,
+the original decoded before the 45-second work deadline expired with zero
+acknowledgements or retained exports. The scheduler fixture used `fail_preview`.
+The operator owns v12 paired exports and receipts, repeat decoding against
+fixed HOST schedules, executable signals and reaping, and package/trace proofs.
+
 ### Bounded startup replay
 
 Startup fixtures cover workspace and notice recovery, committed routes, replay pages,
@@ -991,10 +994,7 @@ deployment identity, including a read-only mount of the same inode and
 replacement of a role mount between preflight and admission. The container
 preflight sees only its visible ancestor chains.
 
-The production executable and live delivery acceptance remain pending. Full-service acceptance still includes
-target calibration, capture and A/V behavior, playable recording and delivery,
-deployment, and resource use. The supervising operator owns target validation
-and readiness reporting through the existing Telegram relay, including
-full-duration rollover, long-run A/V sync and five-second automatic preview
-timing.
+The production executable and live acceptance remain pending. The operator owns
+target validation and Telegram relay reporting for calibration, A/V sync, full
+rollover, five-second automatic previews, delivery, deployment and resource use.
 [Initial host observations](NAS_DISCOVERY.md#initial-findings)

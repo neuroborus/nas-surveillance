@@ -116,6 +116,10 @@ impl From<io::Error> for MediaError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MediaId(i64);
 impl MediaId {
+    pub(crate) fn revision(self) -> u64 {
+        self.0 as u64
+    }
+
     pub(crate) fn previous(self) -> Option<Self> {
         (self.0 > 1).then(|| Self(self.0 - 1))
     }
@@ -1648,6 +1652,7 @@ impl PreparedMediaStorage {
 
 /// The synchronous owner issues file handles for workers outside SQLite.
 pub struct MediaStorage {
+    pub(crate) diagnostic_trace: std::sync::OnceLock<Arc<crate::diagnostics::Trace>>,
     storage: Storage,
     archive: Budget,
     spool: Budget,
@@ -1657,7 +1662,7 @@ pub struct MediaStorage {
     closing_owned_preview: Option<(MediaId, Weak<()>)>,
     owned_preview_writer: Option<(IncidentId, Weak<AtomicBool>)>,
     leases: HashMap<MediaJobId, (MediaId, Weak<AtomicBool>)>,
-    preview_playbacks: HashMap<MediaId, Weak<()>>,
+    playbacks: HashMap<MediaId, Weak<()>>,
     cleanup: CleanupCursors,
     publication_replay: Sweep,
     file_operations: HashMap<MediaId, Weak<()>>,
@@ -1733,6 +1738,7 @@ pub(crate) struct ReadySnapshotPage {
 pub(crate) struct ReadyMedia {
     pub(crate) incident: super::Incident,
     id: MediaId,
+    output_generation: Option<u64>,
     pub(crate) duration: Option<Duration>,
     pub(crate) preview: bool,
     claim: SourceClaim,
@@ -1755,21 +1761,30 @@ impl ReadyMedia {
     }
 }
 
-/// A read-only view of a published event. Its preview charge remains live
-/// until the descriptor is closed.
+/// A read-only view of a published event. The checked revision remains
+/// protected from retirement until the descriptor closes.
 pub struct EventReader {
     // Close the descriptor before releasing the retention guard.
     file: File,
     _lease: Option<PlaybackLease>,
+    output_generation: Option<u64>,
 }
 
 impl From<File> for EventReader {
     fn from(file: File) -> Self {
-        Self { file, _lease: None }
+        Self {
+            file,
+            _lease: None,
+            output_generation: None,
+        }
     }
 }
 
 impl EventReader {
+    pub(crate) fn output_generation(&self) -> Option<u64> {
+        self.output_generation
+    }
+
     pub fn metadata(&self) -> io::Result<fs::Metadata> {
         self.file.metadata()
     }
@@ -1818,7 +1833,7 @@ impl MediaProducer<'_> {
             if media.preview != preview || shutdown.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            let lease = preview.then(|| store.lease_preview_playback(media.id));
+            let lease = store.lease_playback(media.id);
             Ok(Some((media, lease)))
         })?;
         let Some((media, lease)) = selected else {
@@ -1828,14 +1843,19 @@ impl MediaProducer<'_> {
             return Ok(None);
         };
         if shutdown.load(Ordering::Acquire)
-            || owner
-                .access(|store| Ok(store.event_ready_media(event, Some(revision))?.is_empty()))?
+            || owner.access(|store| {
+                Ok(!store
+                    .event_ready_media(event, Some(revision))?
+                    .iter()
+                    .any(|current| current.output_generation == media.output_generation))
+            })?
         {
             return Ok(None);
         }
         Ok(Some(EventReader {
             file,
-            _lease: lease,
+            _lease: Some(lease),
+            output_generation: media.output_generation,
         }))
     }
 
@@ -2000,7 +2020,7 @@ impl MediaStorage {
             closing_owned_preview: None,
             owned_preview_writer: None,
             leases: HashMap::new(),
-            preview_playbacks: HashMap::new(),
+            playbacks: HashMap::new(),
             cleanup: CleanupCursors::default(),
             publication_replay: Sweep::default(),
             file_operations: HashMap::new(),
@@ -2043,6 +2063,7 @@ impl MediaStorage {
                 archive_workers: settings.delivery().archive_workers,
             },
             observe_identity,
+            diagnostic_trace: Default::default(),
             #[cfg(test)]
             unlink,
             #[cfg(test)]
@@ -2332,6 +2353,7 @@ impl MediaStorage {
         Ok(ReadyMedia {
             incident,
             id,
+            output_generation: media.output_generation,
             duration: duration.map(Duration::from_nanos),
             preview: media.automatic_preview,
             claim: self.source_claim(&media),
@@ -2734,7 +2756,16 @@ impl MediaStorage {
         closed_ms: i64,
         verified: &owned_preview::VerifiedPreview,
     ) -> Result<(), MediaError> {
-        self.accept_publication_with(media, closed_ms, &[], Some(verified), None)
+        self.accept_publication_with(media, closed_ms, &[], Some(verified), None)?;
+        // Keep the accepted observation across publication retries. Only
+        // the ready commit makes it available to the diagnostic.
+        if let Some(trace) = self.diagnostic_trace.get()
+            && let Some(generation) = media.output_generation
+            && let Some((request, crop)) = &verified.crop
+        {
+            trace.preview(media.id, generation, *request, crop.clone());
+        }
+        Ok(())
     }
 
     fn accept_publication_with_floor(
@@ -3219,10 +3250,9 @@ impl MediaStorage {
         producer::Owner::Local(self).reclaim_preview(id)
     }
 
-    fn lease_preview_playback(&mut self, id: MediaId) -> PlaybackLease {
-        self.preview_playbacks
-            .retain(|_, held| held.strong_count() > 0);
-        let held = self.preview_playbacks.entry(id).or_default();
+    fn lease_playback(&mut self, id: MediaId) -> PlaybackLease {
+        self.playbacks.retain(|_, held| held.strong_count() > 0);
+        let held = self.playbacks.entry(id).or_default();
         let token = held.upgrade().unwrap_or_else(|| {
             let token = Arc::new(());
             *held = Arc::downgrade(&token);
@@ -3247,15 +3277,10 @@ impl MediaStorage {
             [id.0],
         )?;
         // Preserve the retirement intent while a reader still owns the inode.
-        if updated == 0
-            || self
-                .preview_playbacks
-                .get(&id)
-                .is_some_and(|held| held.strong_count() > 0)
-        {
+        if updated == 0 || self.playback_is_leased(id) {
             return Ok(None);
         }
-        self.preview_playbacks.remove(&id);
+        self.playbacks.remove(&id);
         self.get(id, "ready").map(Some)
     }
 
@@ -3401,13 +3426,20 @@ impl MediaStorage {
             });
         }
         match file.transition {
-            RecoveryTransition::Publication => self.commit_publication(
-                media,
-                size,
-                file.ready.get(),
-                file.preview_clock,
-                file.retained.get().copied(),
-            )?,
+            RecoveryTransition::Publication => {
+                self.commit_publication(
+                    media,
+                    size,
+                    file.ready.get(),
+                    file.preview_clock,
+                    file.retained.get().copied(),
+                )?;
+                if media.owned_preview
+                    && let Some(trace) = self.diagnostic_trace.get()
+                {
+                    trace.preview_ready(media.id, media.output_generation);
+                }
+            }
             RecoveryTransition::Retirement => self.commit_retirement(media)?,
             RecoveryTransition::PreviewDeletion => self.commit_preview_deletion(media.id)?,
             RecoveryTransition::ArchivePreviewCleanup => {
@@ -3542,8 +3574,8 @@ impl MediaStorage {
             .into_iter()
             .filter_map(|(id, (preview, handoff, owned))| {
                 let id = MediaId(id);
-                (!(self.defer_owned_preview_replay && owned)
-                    && !self.publication_deferred(id, preview, handoff))
+                (!(self.defer_owned_preview_replay && owned
+                    || self.publication_deferred(id, preview, handoff)))
                 .then_some(id)
             })
             .collect();
@@ -4581,6 +4613,37 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    #[test]
+    fn exact_archive_playback_defers_retirement_until_the_reader_closes() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let closed = 50;
+        let expires = closed + 30 * DAY_MS;
+        let part = legacy_incident(&mut store, 1).unwrap();
+        let id = ready_archive(&mut store, part, closed, &[]);
+        let other_part = store.append_part(part.incident).unwrap();
+        let other = ready_archive(&mut store, other_part, closed, &[]);
+        let store = Mutex::new(store);
+        let mut reader = MediaProducer::new(&store)
+            .open_event_playback(part.incident, id.revision(), false, &AtomicBool::new(false))
+            .unwrap()
+            .unwrap();
+
+        let original = fixture.0.join("recordings").join(part.archive_name());
+        {
+            let mut store = store.lock().unwrap();
+            assert_eq!(store.retire_at(id, expires), Err(MediaError::Unavailable));
+            store.retire_at(other, expires).unwrap();
+        }
+        assert!(original.is_file());
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"clip");
+        drop(reader);
+        store.lock().unwrap().retire_at(id, expires).unwrap();
+        assert!(!original.exists());
     }
 
     #[test]

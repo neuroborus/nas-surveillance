@@ -1936,7 +1936,7 @@ impl<'a> MediaProducer<'a> {
             )?;
             if changed == 0 {
                 tx.rollback()?;
-                if !store.rollover(id)?.is_some_and(|r| r.cut == parent.cut) {
+                if store.rollover(id)?.is_none_or(|r| r.cut != parent.cut) {
                     return Err(MediaError::Unavailable);
                 }
                 return Ok(());

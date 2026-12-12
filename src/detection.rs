@@ -239,6 +239,13 @@ impl Detector {
         })
     }
 
+    pub(crate) fn confirming_since(&self) -> Option<Duration> {
+        match self.state {
+            State::Confirming { since } => Some(since),
+            _ => None,
+        }
+    }
+
     fn has_significant_change(&self, frame: &[u8], reference: &[u8]) -> bool {
         self.count_changed(|index| {
             frame[index].abs_diff(reference[index]) >= self.config.pixel_threshold

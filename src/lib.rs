@@ -5,6 +5,8 @@ pub mod cli;
 pub mod config;
 pub mod delivery;
 pub mod detection;
+mod diagnostic_media;
+pub mod diagnostics;
 mod encoding;
 pub mod orchestrator;
 pub mod recording;

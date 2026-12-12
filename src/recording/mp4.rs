@@ -377,6 +377,31 @@ impl<'a> Selection<'a> {
         !self.audio.is_empty()
     }
 
+    pub(super) fn diagnostic_video_generation(&self) -> Option<u64> {
+        let generation = self.video.first()?.fragment.generation;
+        self.video
+            .iter()
+            .all(|unit| unit.fragment.generation == generation)
+            .then_some(generation)
+    }
+
+    pub(super) fn diagnostic_crop(&self) -> Option<crate::diagnostics::Crop> {
+        let first = self.video.first()?;
+        let last = self.video.last()?;
+        let Format::Video { fps, .. } = first.fragment.format else {
+            return None;
+        };
+        let audio = self.audio.first()?;
+        let Format::Audio { rate, .. } = audio.fragment.format else {
+            return None;
+        };
+        Some(crate::diagnostics::Crop {
+            video: nanos(first.tick, i64::from(fps))
+                ..nanos(last.tick + i64::from(last.count), i64::from(fps)),
+            audio: nanos(audio.tick, i64::from(rate))..nanos(self.audio_end, i64::from(rate)),
+        })
+    }
+
     pub fn packet_timing(&self, video: bool) -> Option<(i64, Range<i64>, usize)> {
         if video {
             let first = self.video[0];

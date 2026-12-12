@@ -1325,6 +1325,11 @@ fn publish_archive_part(
             handoff.save_coverage(&outcome, &coverage_record(&pending.gaps)?)?;
             let ready =
                 handoff.accept_verified_archive(&file, &outcome, pending.floor, &pending.digest)?;
+            if let Some(crop) = pending.crop
+                && let Some(trace) = producer.diagnostic_trace()
+            {
+                trace.original(media, crop);
+            }
             return Ok(archive_accepted(&outcome, ready, Some(pending.gaps)));
         }
         progress.output = None;
@@ -1504,6 +1509,11 @@ fn publish_archive_part(
         } else {
             handoff.accept_archive(&file, &outcome, floor)?
         };
+        if let Some(trace) = producer.diagnostic_trace()
+            && let Some(crop) = selection.diagnostic_crop()
+        {
+            trace.original(media, crop);
+        }
         return Ok(archive_accepted(&outcome, ready, Some(gaps)));
     }
 
@@ -1608,6 +1618,7 @@ fn publish_archive_part(
                             closed_ms,
                             floor,
                             gaps,
+                            crop: selection.diagnostic_crop(),
                         });
                         progress.pending_scan = true;
                         return Err(MediaError::State(crate::storage::StorageError::Busy).into());
@@ -1725,6 +1736,7 @@ struct PendingArchiveOutput {
     closed_ms: i64,
     floor: Option<i64>,
     gaps: ArchiveCoverage,
+    crop: Option<crate::diagnostics::Crop>,
 }
 
 #[derive(Default)]

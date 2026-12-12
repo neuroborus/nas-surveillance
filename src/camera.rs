@@ -503,11 +503,24 @@ pub struct SyntheticInput {
     pub second_video_flash_at: Option<Duration>,
     /// Perturb cut detection during the initial video generation.
     pub video_cuts: SyntheticVideoCuts,
+    /// Use the diagnostic source-clock schedule after an initial stable interval.
+    pub diagnostic_markers: bool,
 }
 
+// This phase leaves at least one 30 fps input period before the next
+// 15 fps output frame. The upward FPS rounding gives a stable flash onset.
+pub(crate) const DIAGNOSTIC_FIRST_FLASH_NS: i64 = 2_420_000_000;
+pub(crate) const DIAGNOSTIC_FLASH_PERIOD_NS: i64 = 1_000_000_000;
+pub(crate) const DIAGNOSTIC_FLASH_WIDTH_NS: i64 = 240_000_000;
+
 fn marker_gate(input: SyntheticInput, clock: &str) -> String {
-    #[cfg(not(test))]
-    let _ = input;
+    if input.diagnostic_markers {
+        let seconds = |ns| std::time::Duration::from_nanos(ns as u64).as_secs_f64();
+        let phase = seconds(DIAGNOSTIC_FIRST_FLASH_NS);
+        let period = seconds(DIAGNOSTIC_FLASH_PERIOD_NS);
+        let width = seconds(DIAGNOSTIC_FLASH_WIDTH_NS);
+        return format!("gte({clock},{phase})*lt(mod({clock}-{phase},{period}),{width})");
+    }
     #[cfg(test)]
     if input.staggered_markers {
         return format!(
