@@ -33,8 +33,8 @@ use std::{
 
 use crate::{
     camera::{
-        Capture, CaptureError, CaptureStatus, EventKind, Gap, MediaLease, Source, SourceFailure,
-        TrackState,
+        Capture, CaptureError, CaptureStatus, EventKind, Gap, LeaseDrain, MediaLease, Source,
+        SourceFailure, TrackState,
     },
     config::Settings,
     detection::{Detector, Transition},
@@ -496,6 +496,19 @@ pub struct Service {
     thread: Option<JoinHandle<()>>,
 }
 
+fn open_source(
+    capture: &mut Capture<'_>,
+    mode: SourceMode,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<Box<dyn SourceSession>, CaptureError> {
+    let session = match mode {
+        SourceMode::Surveillance => capture.start_surveillance(Arc::clone(cancelled)),
+        SourceMode::Snapshot => capture.start_video_only(),
+        SourceMode::Clip => capture.start_manual_clip(),
+    }?;
+    Ok(Box::new(session))
+}
+
 impl Service {
     /// Open SQLite and restore committed intent before starting any acquisition.
     pub fn start(
@@ -507,14 +520,7 @@ impl Service {
             settings,
             recorder,
             publication,
-            |capture, mode, _| {
-                let session = match mode {
-                    SourceMode::Surveillance => capture.start(),
-                    SourceMode::Snapshot => capture.start_video_only(),
-                    SourceMode::Clip => capture.start_manual_clip(),
-                }?;
-                Ok(Box::new(session))
-            },
+            open_source,
             |storage, write| storage.commit_intent(write.desired()),
         )
     }
@@ -530,9 +536,11 @@ impl Service {
             settings,
             recorder,
             publication,
-            move |capture, mode, _| {
+            move |capture, mode, cancelled| {
                 let session = match mode {
-                    SourceMode::Surveillance => capture.start_synthetic(input),
+                    SourceMode::Surveillance => {
+                        capture.start_synthetic_surveillance(input, Arc::clone(cancelled))
+                    }
                     SourceMode::Snapshot => capture.start_synthetic_manual(input, false),
                     SourceMode::Clip => capture.start_synthetic_manual(input, true),
                 }?;
@@ -549,7 +557,7 @@ impl Service {
         source_start: impl FnMut(
             &mut Capture<'_>,
             SourceMode,
-            &AtomicBool,
+            &Arc<AtomicBool>,
         ) -> Result<Box<dyn SourceSession>, CaptureError>
         + Send
         + 'static,
@@ -575,7 +583,7 @@ impl Service {
         source_start: impl FnMut(
             &mut Capture<'_>,
             SourceMode,
-            &AtomicBool,
+            &Arc<AtomicBool>,
         ) -> Result<Box<dyn SourceSession>, CaptureError>
         + Send
         + 'static,
@@ -703,6 +711,13 @@ enum Close {
     Release,
 }
 
+struct SourceTeardown {
+    drain: Arc<LeaseDrain>,
+    // The core can select the completion after a pending recorder operation settles.
+    completion: Option<Close>,
+    source_closed: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecorderCapacity {
     Waiting(RecordingId),
@@ -713,7 +728,7 @@ struct MediaSession {
     id: SessionId,
     cancel_open: Arc<AtomicBool>,
     source: Option<Box<dyn SourceSession>>,
-    stopping: Option<Close>,
+    stopping: Option<SourceTeardown>,
     retry_stop: Option<Instant>,
     detector: Detector,
     tracks: Option<CaptureStatus>,
@@ -816,6 +831,7 @@ impl Coordinator<'_> {
             self.manual.cancel(ManualError::Stopped);
             self.signals.notify(Notice::ShuttingDown, 1);
             let effect = self.core.begin_shutdown();
+            self.quiesce_capture();
             if let Some(MediaEffect::CancelAcquisition(id)) = effect
                 && self.media.is_none()
             {
@@ -861,7 +877,12 @@ impl Coordinator<'_> {
     }
 
     fn status(&self, lifecycle: Status) -> ServiceStatus {
-        let unavailable = if self.media.is_some() || self.manual.owns_source() {
+        let quiesced = self
+            .media
+            .as_ref()
+            .and_then(|media| media.stopping.as_ref())
+            .is_some_and(|stop| stop.drain.sources_stopped() || stop.source_closed);
+        let unavailable = if !quiesced && (self.media.is_some() || self.manual.owns_source()) {
             TrackState::Starting
         } else {
             TrackState::Stopped
@@ -869,6 +890,7 @@ impl Coordinator<'_> {
         let tracks = self
             .media
             .as_ref()
+            .filter(|_| !quiesced)
             .and_then(|media| media.tracks)
             .or_else(|| self.manual.temporary_status());
         let microphone = if self.settings.audio().enabled {
@@ -890,6 +912,11 @@ impl Coordinator<'_> {
     }
 
     fn complete(&mut self, completion: MediaCompletion) {
+        if let MediaCompletion::SourceLost(id) = completion
+            && self.media.as_ref().is_some_and(|media| media.id == id)
+        {
+            self.quiesce_capture();
+        }
         let previous = self.core.status();
         let previous_write_failure = self.core.recording_write_failure();
         let effect = self.core.complete_media(completion);
@@ -955,9 +982,7 @@ impl Coordinator<'_> {
             Some(MediaEffect::CancelAcquisition(id)) => {
                 let media = self.media.as_mut().expect("acquisition session");
                 assert_eq!(media.id, id);
-                media.cancel_open.store(true, Ordering::Release);
-                media.stopping = Some(Close::Acquisition);
-                self.stop_capture();
+                media.stopping.as_mut().unwrap().completion = Some(Close::Acquisition);
             }
             Some(MediaEffect::ScheduleRetry { retry, delay }) => {
                 self.retry = Some((retry, Instant::now() + delay));
@@ -992,35 +1017,56 @@ impl Coordinator<'_> {
                 self.recorder.send(RecordOperation::Finalize(id));
             }
             Some(MediaEffect::Release(id)) => {
-                self.manual.surveillance_stopping();
                 let media = self.media.as_mut().expect("releasing session");
-                media.stopping = Some(Close::Release);
-                media.trigger = None;
-                media.capacity = None;
-                media.pending_unit = None;
-                media.sealing_units.clear();
-                media.sealing_counts = [0; 2];
+                assert_eq!(media.id, id);
+                media.stopping.as_mut().unwrap().completion = Some(Close::Release);
                 self.recorder.send(RecordOperation::Release(id));
+                if media.retry_stop.is_some() {
+                    self.complete(MediaCompletion::Release(id, EffectOutcome::Failed));
+                }
             }
             None => {}
         }
     }
 
-    fn stop_capture(&mut self) {
+    fn quiesce_capture(&mut self) {
+        let Some(media) = &mut self.media else { return };
+        if media.stopping.is_some() {
+            return;
+        }
+        if media.source.is_none() {
+            media.cancel_open.store(true, Ordering::Release);
+        }
+        media.trigger = None;
+        media.capacity = None;
+        media.pending_unit = None;
+        media.sealing_units.clear();
+        media.sealing_counts = [0; 2];
+        media.stopping = Some(SourceTeardown {
+            drain: Arc::new(LeaseDrain::new(!media.ready)),
+            completion: None,
+            source_closed: false,
+        });
+        self.dispatch_quiescence();
+        self.manual.surveillance_stopping();
+    }
+
+    fn dispatch_quiescence(&mut self) {
         if let Some(media) = &mut self.media
             && let Some(source) = media.source.take()
         {
-            media.retry_stop = None;
-            self.source.send(SourceOperation::Close(
-                SourceOwner::Surveillance(media.id),
+            let teardown = media.stopping.as_ref().expect("source teardown");
+            self.source.send(SourceOperation::Quiesce(
+                media.id,
                 source,
+                Arc::clone(&teardown.drain),
             ));
         }
     }
 
     fn finish_capture(&mut self) {
         let media = self.media.take().expect("completed capture");
-        let completion = match media.stopping {
+        let completion = match media.stopping.and_then(|stop| stop.completion) {
             Some(Close::Release) => MediaCompletion::Release(media.id, EffectOutcome::Succeeded),
             Some(Close::Acquisition) => {
                 MediaCompletion::Acquisition(media.id, EffectOutcome::Cancelled)
@@ -1028,6 +1074,19 @@ impl Coordinator<'_> {
             None => MediaCompletion::Acquisition(media.id, EffectOutcome::Failed),
         };
         self.complete(completion);
+    }
+
+    fn finish_teardown(&mut self) {
+        if self
+            .media
+            .as_ref()
+            .and_then(|media| media.stopping.as_ref())
+            .is_some_and(|stop| {
+                stop.source_closed && stop.completion.is_some() && stop.drain.recorder_released()
+            })
+        {
+            self.finish_capture();
+        }
     }
 
     fn poll_workers(&mut self) {
@@ -1104,8 +1163,10 @@ impl Coordinator<'_> {
                     self.complete(MediaCompletion::Finalization(id, result));
                 }
                 RecordReport::Released(id) => {
-                    assert_eq!(self.media.as_ref().map(|media| media.id), Some(id));
-                    self.stop_capture();
+                    let media = self.media.as_ref().expect("releasing session");
+                    assert_eq!(media.id, id);
+                    media.stopping.as_ref().unwrap().drain.release_recorder();
+                    self.finish_teardown();
                 }
             }
         }
@@ -1134,19 +1195,29 @@ impl Coordinator<'_> {
                 assert_eq!(id, media.id);
                 media.source = Some(source);
                 if media.stopping.is_some() {
-                    self.stop_capture();
+                    self.dispatch_quiescence();
                 }
             }
             SourceReport::Opened(_, None) | SourceReport::Closed(_) => {
-                assert_eq!(self.media.as_ref().map(|media| media.id), Some(id));
-                self.finish_capture();
+                let media = self.media.as_mut().expect("closed capture");
+                assert_eq!(media.id, id);
+                if let Some(teardown) = &mut media.stopping {
+                    teardown.source_closed = true;
+                    media.retry_stop = None;
+                    self.finish_teardown();
+                } else {
+                    self.finish_capture();
+                }
             }
             SourceReport::CloseFailed(_, source) => {
                 let media = self.media.as_mut().expect("stopping capture");
                 assert_eq!(media.id, id);
                 media.source = Some(source);
                 media.retry_stop = Some(Instant::now() + WORKER_RETRY);
-                if matches!(media.stopping, Some(Close::Release)) {
+                if matches!(
+                    media.stopping.as_ref().unwrap().completion,
+                    Some(Close::Release)
+                ) {
                     self.complete(MediaCompletion::Release(id, EffectOutcome::Failed));
                 } else {
                     self.signals
@@ -1163,6 +1234,8 @@ impl Coordinator<'_> {
                 IntentCompletion::Acknowledged { desired, media } => {
                     if desired == DesiredState::Armed && self.manual.owns_source() {
                         self.manual.cancel(ManualError::Cancelled);
+                    } else if desired == DesiredState::Disarmed {
+                        self.quiesce_capture();
                     }
                     (Reply::Acknowledged(desired), media)
                 }
@@ -1187,7 +1260,7 @@ impl Coordinator<'_> {
         };
         if media.stopping.is_some() {
             if media.retry_stop.is_some_and(|at| Instant::now() >= at) {
-                self.stop_capture();
+                self.dispatch_quiescence();
             }
             return;
         }

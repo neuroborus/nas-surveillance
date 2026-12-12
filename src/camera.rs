@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdout, Command, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -107,6 +107,7 @@ fn v4l2_timing(origin: i64, input_fps: u32, timeout: Duration) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureError {
     AlreadyActive,
+    Cancelled,
     ScratchUnavailable,
     InvalidSyntheticInput,
     WorkerStart,
@@ -118,6 +119,7 @@ impl fmt::Display for CaptureError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::AlreadyActive => "capture still owns a session",
+            Self::Cancelled => "capture startup was cancelled",
             Self::ScratchUnavailable => "cannot reserve private capture scratch",
             Self::InvalidSyntheticInput => "invalid generated media settings",
             Self::WorkerStart => "cannot start capture worker",
@@ -345,7 +347,7 @@ impl MediaLease {
         let shared = self.shared.upgrade().ok_or_else(revoked)?;
         let draft = {
             let state = shared.lock();
-            if shared.revoked.load(Ordering::Acquire) {
+            if shared.leases_revoked() {
                 return Err(revoked());
             }
             Arc::clone(&state.units.get(&self.id).ok_or_else(revoked)?.1)
@@ -372,12 +374,12 @@ impl MediaLease {
     pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         let revoked = || io::Error::from(io::ErrorKind::BrokenPipe);
         let shared = self.shared.upgrade().ok_or_else(revoked)?;
-        if shared.revoked.load(Ordering::Acquire) {
+        if shared.leases_revoked() {
             return Err(revoked());
         }
         let draft = {
             let state = shared.lock();
-            if shared.revoked.load(Ordering::Acquire) {
+            if shared.leases_revoked() {
                 return Err(revoked());
             }
             Arc::clone(&state.units.get(&self.id).ok_or_else(revoked)?.1)
@@ -395,7 +397,7 @@ impl MediaLease {
             .as_ref()
             .expect("published draft has a file")
             .read_at(&mut buffer[..length], offset);
-        if shared.revoked.load(Ordering::Acquire) {
+        if shared.leases_revoked() {
             return Err(revoked());
         }
         result
@@ -425,7 +427,7 @@ impl LentUnit {
     pub(crate) fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         let revoked = || io::Error::from(io::ErrorKind::BrokenPipe);
         let shared = self.shared.upgrade().ok_or_else(revoked)?;
-        if shared.revoked.load(Ordering::Acquire) {
+        if shared.leases_revoked() {
             return Err(revoked());
         }
         #[cfg(test)]
@@ -433,11 +435,11 @@ impl LentUnit {
             before_read();
         }
         let length = buffer.len().min(MAX_READ);
-        let read = self.file.read_at(&mut buffer[..length], offset)?;
-        if shared.revoked.load(Ordering::Acquire) {
+        let read = self.file.read_at(&mut buffer[..length], offset);
+        if shared.leases_revoked() {
             return Err(revoked());
         }
-        Ok(read)
+        read
     }
 }
 
@@ -509,17 +511,24 @@ impl<'a> Capture<'a> {
     /// Start supervised V4L2 and optional ALSA acquisition. Device startup is
     /// asynchronous. Use the track states or events to observe readiness.
     pub fn start(&mut self) -> Result<CaptureSession, CaptureError> {
-        self.start_with(None, true, true)
+        self.start_surveillance(Arc::default())
+    }
+
+    pub(crate) fn start_surveillance(
+        &mut self,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<CaptureSession, CaptureError> {
+        self.start_with(None, true, true, cancelled)
     }
 
     /// Start temporary video without a microphone or detector stream.
     pub fn start_video_only(&mut self) -> Result<CaptureSession, CaptureError> {
-        self.start_with(None, false, false)
+        self.start_with(None, false, false, Arc::default())
     }
 
     /// Start temporary video and configured audio without a detector stream.
     pub fn start_manual_clip(&mut self) -> Result<CaptureSession, CaptureError> {
-        self.start_with(None, true, false)
+        self.start_with(None, true, false, Arc::default())
     }
 
     /// Start the same capture pipeline with generated inputs and anonymous
@@ -528,7 +537,15 @@ impl<'a> Capture<'a> {
         &mut self,
         input: SyntheticInput,
     ) -> Result<CaptureSession, CaptureError> {
-        self.synthetic(input, true, true)
+        self.start_synthetic_surveillance(input, Arc::default())
+    }
+
+    pub(crate) fn start_synthetic_surveillance(
+        &mut self,
+        input: SyntheticInput,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<CaptureSession, CaptureError> {
+        self.synthetic(input, true, true, cancelled)
     }
 
     /// Start temporary capture with generated video and optional generated audio.
@@ -537,7 +554,7 @@ impl<'a> Capture<'a> {
         input: SyntheticInput,
         audio: bool,
     ) -> Result<CaptureSession, CaptureError> {
-        self.synthetic(input, audio, false)
+        self.synthetic(input, audio, false, Arc::default())
     }
 
     fn synthetic(
@@ -545,6 +562,7 @@ impl<'a> Capture<'a> {
         input: SyntheticInput,
         audio: bool,
         detection: bool,
+        cancelled: Arc<AtomicBool>,
     ) -> Result<CaptureSession, CaptureError> {
         if !(-5_000..=5_000).contains(&input.audio_clock_ppm)
             || input.second_video_flash_at.is_some_and(|start| {
@@ -561,7 +579,7 @@ impl<'a> Capture<'a> {
         {
             return Err(CaptureError::InvalidSyntheticInput);
         }
-        self.start_with(Some(input), audio, detection)
+        self.start_with(Some(input), audio, detection, cancelled)
     }
 
     fn start_with(
@@ -569,7 +587,11 @@ impl<'a> Capture<'a> {
         synthetic: Option<SyntheticInput>,
         with_audio: bool,
         detection: bool,
+        cancelled: Arc<AtomicBool>,
     ) -> Result<CaptureSession, CaptureError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(CaptureError::Cancelled);
+        }
         if self.has_active_session() {
             return Err(CaptureError::AlreadyActive);
         }
@@ -588,8 +610,9 @@ impl<'a> Capture<'a> {
 
         let shared = Arc::new(Shared {
             epoch: Instant::now(),
-            cancelled: AtomicBool::new(false),
+            cancelled,
             revoked: AtomicBool::new(false),
+            drain_deadline: OnceLock::new(),
             lend_units: AtomicBool::new(!detection),
             queue_limits: queue_limits(settings),
             inner: Mutex::new(State::new(
@@ -655,6 +678,43 @@ pub struct CaptureSession {
     video_publication_wait: Duration,
 }
 
+/// Coordinates source stop and the bounded drain of admitted reads.
+pub(crate) struct LeaseDrain {
+    deadline: Instant,
+    recorder_released: AtomicBool,
+    sources_stopped: AtomicBool,
+}
+
+impl LeaseDrain {
+    pub(crate) fn new(recorder_released: bool) -> Self {
+        Self {
+            deadline: Instant::now() + STOP_TIMEOUT,
+            recorder_released: AtomicBool::new(recorder_released),
+            sources_stopped: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn release_recorder(&self) {
+        self.recorder_released.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn recorder_released(&self) -> bool {
+        self.recorder_released.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_sources_stopped(&self) {
+        self.sources_stopped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn sources_stopped(&self) -> bool {
+        self.sources_stopped.load(Ordering::Acquire)
+    }
+
+    fn finished(&self) -> bool {
+        self.recorder_released() || Instant::now() >= self.deadline
+    }
+}
+
 impl CaptureSession {
     #[cfg(test)]
     pub(crate) fn stalled_read_fixture(
@@ -674,8 +734,9 @@ impl CaptureSession {
         });
         let shared = Arc::new(Shared {
             epoch: Instant::now(),
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::default(),
             revoked: AtomicBool::new(false),
+            drain_deadline: OnceLock::new(),
             lend_units: AtomicBool::new(false),
             queue_limits: queue_limits(settings),
             inner: Mutex::new(state),
@@ -703,6 +764,9 @@ impl CaptureSession {
     }
 
     fn spawn(&mut self, worker: Worker) -> Result<(), CaptureError> {
+        if worker.cancelled() {
+            return Err(CaptureError::Cancelled);
+        }
         let completion = WorkerCompletion {
             shared: Arc::clone(&worker.shared),
             source: worker.config.source(),
@@ -785,17 +849,17 @@ impl CaptureSession {
     }
 
     pub(crate) fn leases_revoked(&self) -> bool {
-        self.shared.revoked.load(Ordering::Acquire)
+        self.shared.leases_revoked()
     }
 
     /// Take a complete unit in publication order. Use its timestamps to
     /// order units across independent video and audio delivery.
     pub fn take_unit(&self) -> Option<MediaLease> {
-        if self.shared.revoked.load(Ordering::Acquire) {
+        if self.shared.leases_revoked() {
             return None;
         }
         let mut state = self.shared.lock();
-        if self.shared.revoked.load(Ordering::Acquire) {
+        if self.shared.leases_revoked() {
             return None;
         }
         let (source, id) = state.queue.pop_front()?;
@@ -815,13 +879,49 @@ impl CaptureSession {
         let deadline = Instant::now() + STOP_TIMEOUT;
         self.shared.cancelled.store(true, Ordering::Release);
         self.shared.revoked.store(true, Ordering::Release);
+        self.wait_for_sources(deadline)?;
+        self.shared.reclaim(deadline)?;
+        self.join_sources()
+    }
+
+    /// Stop acquisition without revoking admitted reads before their drain bound.
+    pub(crate) fn quiesce(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError> {
+        self.shared.cancelled.store(true, Ordering::Release);
+        self.shared.drain_deadline.get_or_init(|| drain.deadline);
+        self.wait_for_sources(Instant::now() + STOP_TIMEOUT)?;
+        self.join_sources()?;
+        let queued = {
+            let mut state = self.shared.lock();
+            state.gray = None;
+            state.queued = [0; 2];
+            std::mem::take(&mut state.queue)
+        };
+        for (_, id) in queued {
+            let unit = self.shared.lock().units.remove(&id);
+            drop(unit);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drain(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError> {
+        while !drain.finished() {
+            thread::sleep(POLL);
+        }
+        self.shared.revoked.store(true, Ordering::Release);
+        self.shared.reclaim(Instant::now() + STOP_TIMEOUT)
+    }
+
+    fn wait_for_sources(&self, deadline: Instant) -> Result<(), CaptureError> {
         while self.workers.iter().any(|worker| !worker.is_finished()) {
             if Instant::now() >= deadline {
                 return Err(CaptureError::ShutdownTimeout);
             }
             thread::sleep(POLL);
         }
-        self.shared.reclaim(deadline)?;
+        Ok(())
+    }
+
+    fn join_sources(&mut self) -> Result<(), CaptureError> {
         let mut failed = false;
         for worker in self.workers.drain(..) {
             failed |= worker.join().is_err();
@@ -887,8 +987,9 @@ pub(crate) fn queue_limits(settings: &Settings) -> [usize; 2] {
 
 struct Shared {
     epoch: Instant,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     revoked: AtomicBool,
+    drain_deadline: OnceLock<Instant>,
     lend_units: AtomicBool,
     queue_limits: [usize; 2],
     inner: Mutex<State>,
@@ -974,6 +1075,14 @@ impl State {
 }
 
 impl Shared {
+    fn leases_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+            || self
+                .drain_deadline
+                .get()
+                .is_some_and(|&deadline| Instant::now() >= deadline)
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.inner
             .lock()
@@ -3310,8 +3419,9 @@ pub(crate) mod tests {
         Worker {
             shared: Arc::new(Shared {
                 epoch: Instant::now() - Duration::from_millis(225),
-                cancelled: AtomicBool::new(false),
+                cancelled: Arc::default(),
                 revoked: AtomicBool::new(false),
+                drain_deadline: OnceLock::new(),
                 lend_units: AtomicBool::new(false),
                 queue_limits: [8, 256],
                 inner: Mutex::new(State::new(true, config.encoder, Arc::clone(&scratch))),

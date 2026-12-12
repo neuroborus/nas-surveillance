@@ -66,11 +66,11 @@ decoding, MPEG-TS and ADTS streams, the seekable `fd` protocol, and raw
 grayscale and PCM output. Missing required tools block the media gate.
 The regular workspace gate leaves media cases ignored and requires neither tool.
 
-The gate runs the ignored `camera::tests::v4l2_` unit regressions before the
-capture and recording suites. Generated absolute timestamps drive the
-production V4L2 gate without devices. The cases cover startup rejection of
-zero, missing and implausible timestamps, jitter and dropped-frame gaps,
-the three-period cap at 30 and 1 fps, and reset latching before both media
+The gate runs the ignored `camera::tests::v4l2_` and `service::tests::` unit
+regressions before the capture and recording suites. Generated absolute
+timestamps drive the production V4L2 gate without devices. The cases cover
+startup rejection of zero, missing and implausible timestamps, jitter and
+dropped-frame gaps, the three-period cap at 30 and 1 fps, and reset latching before both media
 branches. A capture fixture checks video and grayscale timing against AAC
 at startup and after reopen, then checks interruption and release after a
 stall, including revocation of held leases. A generated H.264 format switch
@@ -242,6 +242,26 @@ publication handoff, stayed in the fake backlog, and reached publication after
 disarm. A focused capture unit test exercised revocation and
 scratch accounting during an in-flight read. Production composition,
 full-service recording and live delivery require later validation.
+
+Focused quiescence development runs on Rust 1.100.1 passed the cancelled-open,
+late-session, stale-generation, terminal-loss, recorder-pressure, and late
+intent settlement cases. The stalled-read fixture observed lease revocation
+at the two-second deadline and retained scratch until the read exited.
+The production opener also returned cancellation without reserving scratch
+when disarm committed after the source lane admitted its open.
+Both ignored service fixtures passed individually with FFmpeg 6.1.1. They used
+generated video and audio with a controlled detector clock. Each fixture
+received a nonempty AAC lease and a video lease before blocking the recorder.
+Both source workers reaped while the recorder was still blocked, status reported
+stopped tracks, and an admitted video lease stayed readable. Scratch returned
+to zero after recorder release. The fixture runs took 1.33 seconds for the
+blocked seal and 1.25 seconds for the blocked start, including startup and
+shutdown.
+
+Runner FINALIZE passed 254 workspace tests with Rust 1.100.1, alongside
+repository validation, formatting, Clippy and Rustdoc. The two ignored
+service fixtures also passed together in 1.41 seconds in the Native media
+recipe with FFmpeg and FFprobe 6.1.1.
 
 Four focused offline event service tests passed with real SQLite, a fake
 publication port and transport, and synthetic media. They cover the 100-row

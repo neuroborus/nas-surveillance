@@ -10,7 +10,8 @@ use std::{
 
 use crate::{
     camera::{
-        Capture, CaptureError, CaptureEvent, CaptureSession, CaptureStatus, GraySample, MediaLease,
+        Capture, CaptureError, CaptureEvent, CaptureSession, CaptureStatus, GraySample, LeaseDrain,
+        MediaLease,
     },
     config::Settings,
     orchestrator::{EffectOutcome, IntentWrite, RecordingId, RecordingWriteError, SessionId},
@@ -122,6 +123,8 @@ pub(super) trait SourceSession: Send {
     fn take_gray(&self) -> Option<GraySample>;
     fn take_unit(&self) -> Option<MediaLease>;
     fn set_manual_consumer(&self, _active: bool) {}
+    fn quiesce(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError>;
+    fn drain(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError>;
     fn stop(&mut self) -> Result<(), CaptureError>;
 }
 
@@ -147,6 +150,12 @@ impl SourceSession for CaptureSession {
     fn set_manual_consumer(&self, active: bool) {
         self.set_manual_consumer(active);
     }
+    fn quiesce(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError> {
+        self.quiesce(drain)
+    }
+    fn drain(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError> {
+        self.drain(drain)
+    }
     fn stop(&mut self) -> Result<(), CaptureError> {
         self.stop()
     }
@@ -168,6 +177,7 @@ pub(super) enum SourceMode {
 pub(super) enum SourceOperation {
     Open(SourceOwner, SourceMode, Arc<AtomicBool>),
     Close(SourceOwner, Box<dyn SourceSession>),
+    Quiesce(SessionId, Box<dyn SourceSession>, Arc<LeaseDrain>),
 }
 
 pub(super) enum SourceReport {
@@ -190,7 +200,7 @@ pub(super) fn source(
     mut start: impl FnMut(
         &mut Capture<'_>,
         SourceMode,
-        &AtomicBool,
+        &Arc<AtomicBool>,
     ) -> Result<Box<dyn SourceSession>, CaptureError>,
     shutdown: &AtomicBool,
 ) {
@@ -213,18 +223,35 @@ pub(super) fn source(
                 }
                 SourceReport::Opened(id, source)
             }
-            SourceOperation::Close(id, mut source) => {
-                if source.stop().is_ok() {
-                    drop(source);
-                    SourceReport::Closed(id)
+            SourceOperation::Close(id, mut source) => close_report(id, source.stop(), source),
+            SourceOperation::Quiesce(id, mut source, drain) => {
+                let result = if drain.sources_stopped() {
+                    Ok(())
                 } else {
-                    SourceReport::CloseFailed(id, source)
-                }
+                    source
+                        .quiesce(&drain)
+                        .inspect(|()| drain.mark_sources_stopped())
+                };
+                let result = result.and_then(|()| source.drain(&drain));
+                close_report(SourceOwner::Surveillance(id), result, source)
             }
         };
         if port.reports.send(report).is_err() {
             break;
         }
+    }
+}
+
+fn close_report(
+    owner: SourceOwner,
+    result: Result<(), CaptureError>,
+    source: Box<dyn SourceSession>,
+) -> SourceReport {
+    if result.is_ok() {
+        drop(source);
+        SourceReport::Closed(owner)
+    } else {
+        SourceReport::CloseFailed(owner, source)
     }
 }
 

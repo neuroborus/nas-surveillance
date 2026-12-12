@@ -134,45 +134,44 @@ coordinator applies the core's exact-pair policy and rechecks the requester
 when the matching SQLite transaction completes. The reply ticket belongs to that
 requester. The adapter can poll it while continuing to process commands.
 
-Ingress holds 16 commands and there are 32 reply reservations across adapter
-handles. Either limit returns busy before a command enters the queue. An
-intent write reserves its private reply and uses a dedicated storage request
-and completion slot. Other intent changes return busy while it settles.
-Shutdown has its own signal. Retry dispatch and source admission both check
-it, including for queued opens. Starts have operation-scoped cancellation,
-and worker terminal reports have dedicated mailboxes. Status reads the
-coordinator's lifecycle, camera and microphone health, recording phase,
-transport readiness and uptime. It also reports cached SQLite last-event
-metadata and archive free bytes and pending delivery counts supplied by the
-publication port. Unknown publication values remain optional.
+Ingress holds 16 commands and 32 reply reservations across adapter handles.
+Either limit returns busy before enqueueing. An intent write reserves its
+private reply and dedicated storage request and completion slots. Other
+intent changes return busy while it settles. Retry dispatch and source
+admission check the separate shutdown signal, including for queued opens.
+Starts have operation-scoped cancellation and terminal reports have dedicated
+mailboxes. Status reads cached lifecycle, track health, recording phase,
+transport readiness, uptime, SQLite last-event metadata and optional
+publication values for archive free bytes and pending deliveries.
 
-Surveillance remains initializing until video reports running and the
-detector accepts a grayscale sample from the current camera generation.
-Calibration measures from the first video-ready transition recorded by capture
-to acceptance of the seed sample. The configured camera startup timeout also
-bounds that interval, including time before the coordinator sees readiness and
-any track reopen before seeding. Calibration timeout releases the session
-before the orchestrator retries. After calibration the capture
-supervisor handles track reopens, and terminal camera loss reaches the
-orchestrator. Microphone exhaustion leaves video operational.
+Initialization ends when video is running and the detector accepts a
+current-generation grayscale seed. Calibration runs from the first recorded
+video-ready transition to seed acceptance, including coordinator delay and
+any reopen. The camera startup timeout bounds calibration. On timeout, the
+orchestrator waits for release before retrying. Capture supervises later
+reopens and reports terminal camera loss. Microphone exhaustion leaves video
+operational.
 
-The recorder handoff holds one full capture backlog of video fragments and
-AAC units. The coordinator holds one pending unit when the handoff fills,
-signals pressure and pauses dequeueing. Capture applies its existing queue
-and scratch limits while the handoff is stalled. During ordinary sealing, an
-active manual collector still receives new units. Recorder copies wait in
-publication order in a separate queue with the same per-track limits as
-capture. Overflow drops the incoming recorder copy for that track and reports
-pressure. The sealing recording consumes only its previously accepted input.
-Intake stops during teardown. Detector activation supplies the trigger time on the
-capture session's monotonic timeline. An active recorder write failure
-reports its recording identifier, stops input to that recording and starts
-sealing without waiting for stabilization. Each recording's first write
-failure contributes to the pending notice for each destination. Write health
-is separate from source health. Only a confirmed media write to a
-subsequent recording clears a write failure. The camera can continue
-monitoring. Recorder release discards session buffers before source release
-is confirmed.
+The recorder handoff holds one capture backlog of video and AAC. When full,
+the coordinator holds one pending unit, signals pressure and pauses dequeueing.
+Capture keeps its queue and scratch limits. During an ordinary stabilization
+seal, monitoring and manual collection continue. The seal uses previously
+accepted input. New recorder copies queue in publication order within the
+capture per-track limits. Overflow drops the incoming copy and signals pressure.
+Detection supplies the trigger on the capture session's monotonic timeline.
+A write failure reports the recording ID, cuts its input and starts sealing
+immediately. Each recording's first write failure contributes to each
+destination's pending notice. Write health is separate from source health.
+Only a confirmed write in a subsequent recording clears the write fault.
+
+Committed disarm, shutdown and terminal camera loss fence ingress and cancel
+surveillance opens through a flag shared by startup and acquisition workers.
+The source lane stops and reaps acquisition even during blocked recorder
+admission or sealing. Status can show stopped tracks during teardown.
+Admitted leases remain readable until recorder release or the two-second
+deadline. In-flight users keep their scratch charge until they exit.
+Replacement waits for source stop, scratch reclaim and recorder release.
+[Quiescence fixtures](TESTING.md#behavioral-coverage)
 
 Recording admission uses the recorder's bounded local capacity. Capacity
 rejection defers admission through the orchestrator. When the recorder reports
@@ -665,10 +664,10 @@ worth of AAC access units, rounded up per segment. Capture drops new units
 at the size, queue or scratch limit and continues draining its pipes.
 Leases mediate bounded reads and expose no file descriptors. Scratch reads run
 outside the capture state lock and keep their charge until they exit. A read
-that finishes after revocation returns a revoked error. Stop revokes leases,
-reaps source workers and releases scratch before the capture owner allows
-another session. Exhausted startup applies the same cleanup after
-both source workers release their resources. The synthetic entry point uses
+that finishes after revocation returns a revoked error. Standalone stop revokes
+leases immediately, reaps source workers and releases scratch before the
+capture owner allows another session. Exhausted startup applies the same
+cleanup after both source workers release their resources. The synthetic entry point uses
 anonymous kernel tmpfs files under the same budgets. Scratch charges use
 an atomic reservation shared by the audio and video workers.
 [Workstation gate](TESTING.md#synthetic-media-gate)

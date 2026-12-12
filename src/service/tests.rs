@@ -6,7 +6,9 @@ use std::{
 use rusqlite::Connection;
 
 use super::*;
-use crate::camera::{CaptureEvent, GraySample, TrackStatus, VideoEncoder};
+use crate::camera::{
+    CaptureEvent, CaptureSession, GraySample, SyntheticInput, TrackStatus, VideoEncoder,
+};
 use crate::storage::EventPart;
 
 const WAIT: Duration = Duration::from_secs(3);
@@ -47,6 +49,10 @@ impl Fixture {
         Settings::parse(
             &include_str!("../../config.example.toml")
                 .replace("/data/", &format!("{}/", self.0.display()))
+                .replace(
+                    "/run/surveillance/scratch",
+                    self.0.join("scratch").to_str().unwrap(),
+                )
                 .replace(
                     "control = []",
                     "control = [{ actor = 1001, route = 2001 }, { actor = 1002, route = 2002 }]",
@@ -262,6 +268,14 @@ impl SourceSession for TestSource {
         Some(MediaLease::empty_fixture())
     }
 
+    fn quiesce(&mut self, _: &LeaseDrain) -> Result<(), CaptureError> {
+        self.stop()
+    }
+
+    fn drain(&mut self, _: &LeaseDrain) -> Result<(), CaptureError> {
+        Ok(())
+    }
+
     fn stop(&mut self) -> Result<(), CaptureError> {
         self.effects.add("stop");
         {
@@ -312,6 +326,7 @@ struct TestRecorder {
     capacity: Option<Arc<AtomicBool>>,
     starts: Arc<Mutex<Vec<(RecordingId, Duration)>>>,
     read: bool,
+    held_video: Option<Arc<Mutex<Option<MediaLease>>>>,
     writes: VecDeque<Result<RecorderInput, RecordingWriteError>>,
     active: bool,
 }
@@ -327,7 +342,12 @@ impl Recorder for TestRecorder {
         }
         self.effects.add("unit");
         if matches!(unit.info().codec, crate::camera::Codec::H264 { .. }) {
+            if let Some(held) = &self.held_video {
+                held.lock().unwrap().get_or_insert(unit);
+            }
             self.effects.add("video_unit");
+        } else if unit.info().bytes > 0 {
+            self.effects.add("audio_unit");
         }
         if self.active {
             self.writes
@@ -390,6 +410,9 @@ impl Recorder for TestRecorder {
     }
 
     fn release(&mut self, _: SessionId) {
+        if let Some(held) = &self.held_video {
+            held.lock().unwrap().take();
+        }
         self.effects.add("release");
     }
 }
@@ -632,6 +655,102 @@ fn shutdown_rejects_a_queued_open_before_source_admission() {
             SourceReport::Opened(SourceOwner::Surveillance(completed), None) if completed == id
         ));
     });
+}
+
+#[test]
+fn committed_disarm_cancels_an_open_and_drains_its_late_session_before_rearm() {
+    let fixture = Fixture::new();
+    let effects = Effects::default();
+    let (opened, sessions) = mpsc::channel();
+    let return_late = Arc::new(AtomicBool::new(false));
+    let free_late = Arc::new(AtomicBool::new(false));
+    let service = Service::start_with(
+        fixture.settings(),
+        TestRecorder::default(),
+        TestPublication::default(),
+        {
+            let effects = effects.clone();
+            let return_late = Arc::clone(&return_late);
+            let free_late = Arc::clone(&free_late);
+            move |_, _, cancelled| {
+                let first = effects.count("open") == 0;
+                let source =
+                    TestSource::new(effects.clone(), first.then(|| Arc::clone(&free_late)));
+                effects.add("open");
+                opened.send(source.clone()).unwrap();
+                if first {
+                    eventually(|| cancelled.load(Ordering::Acquire).then_some(()));
+                    effects.add("open-cancelled");
+                    eventually(|| return_late.load(Ordering::Acquire).then_some(()));
+                }
+                Ok(Box::new(source))
+            }
+        },
+        |storage, write| storage.commit_intent(write.desired()),
+    )
+    .unwrap();
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let late = sessions.recv_timeout(WAIT).unwrap();
+    transport.intent(Command::Disarm, DesiredState::Disarmed);
+    effects.wait("open-cancelled");
+    late.queue_gray(0, 1, 0, true);
+    transport.intent(Command::Arm, DesiredState::Armed);
+    return_late.store(true, Ordering::Release);
+    effects.wait("stop");
+    transport.actual(ActualState::Stopping);
+    assert!(late.state.lock().unwrap().gray.is_some());
+    assert!(sessions.try_recv().is_err());
+    free_late.store(true, Ordering::Release);
+    let replacement = sessions.recv_timeout(WAIT).unwrap();
+    replacement.gray(0, 0, 0, true);
+    transport.actual(ActualState::Initializing);
+    replacement.gray(200, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    assert_eq!(effects.count("stopped"), 1);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn committed_disarm_cancels_admitted_surveillance_startup() {
+    let fixture = Fixture::new();
+    let settings = fixture.settings();
+    // Missing scratch keeps the production opener offline even if cancellation regresses.
+    assert!(!settings.storage().scratch_path.exists());
+    let (opening, admitted) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    let service = Service::start_with(
+        settings,
+        TestRecorder::default(),
+        TestPublication::default(),
+        move |capture, mode, cancelled| {
+            assert!(matches!(mode, SourceMode::Surveillance));
+            opening.send(()).unwrap();
+            // The source lane has already admitted the open. Let the real
+            // startup entry point observe cancellation before touching scratch.
+            eventually(|| cancelled.load(Ordering::Acquire).then_some(()));
+            let session = open_source(capture, mode, cancelled);
+            finished
+                .send((
+                    session.as_ref().err().copied(),
+                    capture.has_active_session(),
+                ))
+                .unwrap();
+            session
+        },
+        |storage, write| storage.commit_intent(write.desired()),
+    )
+    .unwrap();
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    admitted.recv_timeout(WAIT).unwrap();
+    transport.intent(Command::Disarm, DesiredState::Disarmed);
+    assert_eq!(
+        result.recv_timeout(WAIT).unwrap(),
+        (Some(CaptureError::Cancelled), false)
+    );
+    transport.actual(ActualState::Disarmed);
+    service.shutdown().unwrap();
 }
 
 #[test]
@@ -898,9 +1017,10 @@ fn recorder_pressure_does_not_consume_cancel_or_release_capacity() {
             .last_media_failure,
         None
     );
-    assert!(effects.0.lock().unwrap().starts_with(&[
-        "open", "record", "cancel", "release", "stop", "stop", "stopped", "open",
-    ]));
+    assert_eq!(effects.count("cancel"), 1);
+    assert_eq!(effects.count("release"), 1);
+    assert_eq!(effects.count("stop"), 2);
+    assert_eq!(effects.count("stopped"), 1);
     service.shutdown().unwrap();
 }
 
@@ -1107,6 +1227,10 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
         coordinator.poll_workers();
         let command = recorder_port.commands.try_recv().unwrap();
         if camera_lost {
+            assert!(matches!(
+                source_port.commands.try_recv(),
+                Ok(SourceOperation::Quiesce(id, ..)) if id == session
+            ));
             assert!(matches!(command, RecordOperation::Release(id) if id == session));
             assert!(matches!(
                 recorder_port.commands.try_recv(),
@@ -1217,9 +1341,8 @@ fn source_loss_seals_recording_and_publication_survives_disarm() {
     );
     transport.intent(Command::Disarm, DesiredState::Disarmed);
     transport.actual(ActualState::Disarmed);
-    assert!(effects.0.lock().unwrap().starts_with(&[
-        "open", "record", "seal", "release", "stop", "stopped", "open",
-    ]));
+    assert_eq!(effects.count("release"), 2);
+    assert_eq!(effects.count("stopped"), 2);
 
     assert_eq!(*attempts.lock().unwrap(), vec![part]);
     unblock.store(true, Ordering::Release);
@@ -1276,6 +1399,184 @@ fn stalled_scratch_read_leaves_status_and_shutdown_responsive() {
         if state.lifecycle.actual == ActualState::Armed));
     assert!(matches!(shutting_down.unwrap().result, Reply::Status(state) if state.shutting_down));
     assert_eq!(effects.count("release"), 1);
+}
+
+#[test]
+fn quiescence_deadline_revokes_a_stalled_read_before_reclaiming_scratch() {
+    let fixture = Fixture::new();
+    let (reading, entered) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let mut capture = CaptureSession::stalled_read_fixture(&fixture.settings(), move || {
+        reading.send(()).unwrap();
+        wait.lock().unwrap().recv_timeout(WAIT + WAIT).unwrap();
+    });
+    let lease = capture.take_unit().unwrap();
+    let info = lease.info();
+    let probe = capture.publish_fixture(info, &[42]);
+    let read = thread::spawn(move || lease.read_at(0, &mut [0]));
+    entered.recv_timeout(WAIT).unwrap();
+    let drain = LeaseDrain::new(false);
+    capture.quiesce(&drain).unwrap();
+    assert!(probe.lend().is_ok());
+    let cleanup = thread::spawn(move || {
+        capture.drain(&drain).unwrap();
+        assert_eq!(capture.status().scratch_used, 0);
+    });
+    eventually(|| probe.lend().err());
+    assert!(!cleanup.is_finished(), "the active read still owns scratch");
+    resume.send(()).unwrap();
+    assert_eq!(
+        read.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    cleanup.join().unwrap();
+}
+
+// Use generated encoded units and real source workers with a controlled detector clock.
+struct GeneratedSource {
+    capture: CaptureSession,
+    detector: TestSource,
+}
+
+impl SourceSession for GeneratedSource {
+    fn status(&self) -> CaptureStatus {
+        self.detector.status()
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.detector.elapsed()
+    }
+
+    fn first_video_ready_at(&self) -> Option<Duration> {
+        self.detector.first_video_ready_at()
+    }
+
+    fn take_event(&self) -> Option<CaptureEvent> {
+        self.capture.take_event()
+    }
+
+    fn take_gray(&self) -> Option<GraySample> {
+        self.detector.take_gray()
+    }
+
+    fn take_unit(&self) -> Option<MediaLease> {
+        self.capture.take_unit()
+    }
+
+    fn quiesce(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError> {
+        self.capture.quiesce(drain)?;
+        assert_eq!(self.capture.status().camera.state, TrackState::Stopped);
+        assert_eq!(self.capture.status().microphone.state, TrackState::Stopped);
+        self.detector.effects.add("reaped");
+        Ok(())
+    }
+
+    fn drain(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError> {
+        self.capture.drain(drain)?;
+        assert_eq!(self.capture.status().scratch_used, 0);
+        self.detector.effects.add("scratch-released");
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), CaptureError> {
+        self.capture.stop()
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn shutdown_reaps_generated_capture_during_a_blocked_stabilization_seal() {
+    shutdown_during_blocked_recorder(true);
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn shutdown_reaps_generated_capture_during_a_blocked_recording_start() {
+    shutdown_during_blocked_recorder(false);
+}
+
+fn shutdown_during_blocked_recorder(block_seal: bool) {
+    let fixture = Fixture::new();
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let held = Arc::new(Mutex::new(None));
+    let finish_start = Arc::new(AtomicBool::new(false));
+    let (finish_seal, gate) = mpsc::channel();
+    let service = Service::start_with(
+        fixture.settings(),
+        TestRecorder {
+            effects: effects.clone(),
+            held_video: Some(Arc::clone(&held)),
+            seal_gate: block_seal.then_some(gate),
+            finish_start: (!block_seal).then(|| Arc::clone(&finish_start)),
+            ..Default::default()
+        },
+        TestPublication::default(),
+        {
+            let detector = detector.clone();
+            move |capture, _, cancelled| {
+                let capture = capture.start_synthetic_surveillance(
+                    SyntheticInput::default(),
+                    Arc::clone(cancelled),
+                )?;
+                Ok(Box::new(GeneratedSource {
+                    capture,
+                    detector: detector.clone(),
+                }))
+            }
+        },
+        |storage, write| storage.commit_intent(write.desired()),
+    )
+    .unwrap();
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    effects.wait("video_unit");
+    effects.wait("audio_unit");
+    detector.trigger(200, 1, 100);
+    let blocked = if block_seal {
+        transport.actual(ActualState::Recording);
+        for seconds in 1..=11 {
+            detector.gray(400 + seconds * 1000, 1, 100, true);
+        }
+        effects.wait("sealing");
+        assert_eq!(effects.count("reaped"), 0);
+        RecordingStatus::Sealing
+    } else {
+        effects.wait("record");
+        RecordingStatus::Starting
+    };
+
+    transport.0.request_shutdown();
+    effects.wait("reaped");
+    let status = transport.wait_state(|state| state.camera == TrackState::Stopped);
+    assert!(status.shutting_down);
+    assert_eq!(status.lifecycle.actual, ActualState::Stopping);
+    assert_eq!(status.microphone, TrackState::Stopped);
+    assert_eq!(status.recording, blocked);
+    assert_eq!(effects.count("scratch-released"), 0);
+    assert_eq!(effects.count("release"), 0);
+    assert_eq!(
+        held.lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .read_at(0, &mut [0])
+            .unwrap(),
+        1
+    );
+    if block_seal {
+        finish_seal.send(()).unwrap();
+    } else {
+        finish_start.store(true, Ordering::Release);
+    }
+    service.shutdown().unwrap();
+    assert!(held.lock().unwrap().is_none());
+    assert_eq!(effects.count("reaped"), 1);
+    assert_eq!(effects.count("seal"), 1);
+    assert_eq!(effects.count("scratch-released"), 1);
 }
 
 #[test]
