@@ -74,6 +74,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("storage/recording_handoff.sql"),
     include_str!("storage/owned_previews.sql"),
     include_str!("storage/recording_rollover.sql"),
+    include_str!("storage/live_preview.sql"),
 ];
 
 #[cfg(test)]

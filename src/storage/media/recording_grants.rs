@@ -5566,7 +5566,7 @@ pub(super) mod tests {
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),
-                11
+                12
             );
             assert_eq!(
                 db.query_row(
@@ -7873,7 +7873,7 @@ pub(super) mod tests {
                     .db
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u64>(0))
                     .unwrap(),
-                11
+                12
             );
             assert!(store.storage.restore_orchestrator(&[]).unwrap().1.is_some());
             assert_eq!(store.writers_after(None).unwrap(), [MediaId(1)]);

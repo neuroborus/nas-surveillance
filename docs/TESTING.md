@@ -601,15 +601,14 @@ second publication page is still pending. The retention notice regression
 checks that expiry suppresses new notices for revoked routes and preserves
 existing notices after reauthorization and reopen.
 
-The migration fixtures in `tests/storage.rs` open fresh, populated v3 and
-retention-v4 databases and reject delivery-only, mixed and future schemas.
-They exercise rollback at a blocked migration commit and verify restored
-intent, history, file claims, active grants, pending publications, stable
-jobs and notices across reopens. The cross-component fixtures in
-`tests/storage_delivery.rs` use a controlled clock, synthetic files and a
-fake transport. They exercise destination-specific holds and notice
-acknowledgements, expiry and capacity release, preview deletion replay with
-a foreign replacement, and dispatch interruption across reopens. A live
+`tests/storage.rs` migrates fresh databases and populated v3, v4 and v11
+databases to v12, rejects delivery-only, mixed and future schemas, and checks
+unchanged bytes on v13 refusal and v11 rollback. Reopens preserve legacy
+preview closure timing, intent, history, file claims, active grants, pending
+publications, stable jobs and notices. With a controlled clock, synthetic
+files and fake transport, `tests/storage_delivery.rs` exercises route holds,
+notice acknowledgements, expiry and capacity release, preview deletion replay
+with a foreign replacement, and dispatch interruption across reopens. A live
 archive worker remains active while maintenance advances past a failed page
 and a preview reaches the transport. Its receipt commits on the original
 attempt without an additional dispatch or an ambiguity warning. Additional

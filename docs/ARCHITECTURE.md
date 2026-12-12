@@ -7,9 +7,9 @@ archive recording and publication, bounded recovery and hosted delivery. Offline
 tests use generated media and fake HTTP. The amd64 package pins the Rust builder
 and Ubuntu runtime with non-root Compose and scoped mounts.
 The synthetic driver is callable in process. The executable and HOST acceptance are pending.
-Schema v11 adds production rollover after the v10 owned-preview grants.
+Schema v12 adds live-preview metadata after v11 production rollover.
 Hosted transfer workspaces share the checked spool budget. The checked runtime
-owns capture and rollover. Live early-preview binding is the next stage.
+owns capture and rollover. Live early-preview production remains pending.
 [Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
@@ -258,14 +258,14 @@ requests mode `0700` for directories it creates and rejects final symlinks.
 Use an application volume for state and spool and the HDD for the archive,
 outside the UGOS factory SSD. Target acceptance verifies placement and access.
 
-The adapter uses the system SQLite library through rusqlite and requires
-SQLite 3.37 for strict tables. Foreign keys enforce part ownership and full
-synchronous commits protect acknowledged intent. Storage verifies the application
-ID, version and canonical schema before migrating. One transaction extends
-accounting v3 through retention v4, readiness v5, delivery checkpoints v6,
-scheduler v7, grants v8, handoff v9, owned previews v10 and rollover v11.
-Mixed schemas and unreadable intent fail startup with typed errors. Fresh
-state starts disarmed. Short operations wait up to 100 ms for SQLite locks.
+The adapter uses system SQLite 3.37+ through rusqlite for strict tables.
+Foreign keys enforce part ownership. Full synchronous commits protect intent.
+Storage checks application ID, version and canonical schema before migrating.
+One transaction extends accounting v3 through retention v4, readiness v5,
+delivery checkpoints v6, scheduler v7, grants v8, handoff v9, owned previews
+v10, rollover v11 and live-preview metadata v12. Legacy requests keep closure
+timing and a null capture generation. Invalid schemas or intent yield typed
+startup errors. Fresh state starts disarmed. Lock waits cap at 100 ms.
 
 The service restores intent before acquisition. Its storage worker reports
 commits with the original write identifier. Rejection leaves the previous

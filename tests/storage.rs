@@ -140,7 +140,7 @@ fn storage_migrates_an_empty_database_and_rejects_a_future_schema() {
     };
     assert_eq!(version(), 0);
     let storage = f.open();
-    assert_eq!(version(), 11);
+    assert_eq!(version(), 12);
     let (mut core, effect) = f.restore(&storage);
     assert_eq!(desired(&mut core), DesiredState::Disarmed);
     assert_eq!(effect, None);
@@ -149,12 +149,16 @@ fn storage_migrates_an_empty_database_and_rejects_a_future_schema() {
     assert!(!f.root.join("spool").exists());
     drop(storage);
 
-    raw.pragma_update(None, "user_version", 12).unwrap();
+    raw.pragma_update(None, "user_version", 13).unwrap();
+    let path = f.root.join("state/surveillance.db");
+    let before = fs::read(&path).unwrap();
     assert_eq!(
         Storage::open(&f.settings).err(),
         Some(StorageError::IncompatibleDatabase)
     );
-    assert_eq!(version(), 12);
+    assert_eq!(version(), 13);
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(fs::read_dir(f.root.join("state")).unwrap().count(), 1);
 }
 
 #[test]
@@ -378,6 +382,16 @@ const ACCOUNTING_SCHEMA: &[&str] = &[
 const RETENTION_SCHEMA: &str = include_str!("../src/storage/media_retention.sql");
 const READINESS_SCHEMA: &str = include_str!("../src/storage/delivery_readiness.sql");
 const CHECKPOINT_SCHEMA: &str = include_str!("../src/storage/delivery_checkpoints.sql");
+const V11_EXTENSIONS: &[&str] = &[
+    RETENTION_SCHEMA,
+    READINESS_SCHEMA,
+    CHECKPOINT_SCHEMA,
+    include_str!("../src/storage/delivery_scheduler.sql"),
+    include_str!("../src/storage/recording_grants.sql"),
+    include_str!("../src/storage/recording_handoff.sql"),
+    include_str!("../src/storage/owned_previews.sql"),
+    include_str!("../src/storage/recording_rollover.sql"),
+];
 
 fn historical_storage(f: &Fixture, version: u32, extensions: &[&str]) -> Connection {
     fs::create_dir(f.root.join("state")).unwrap();
@@ -397,6 +411,48 @@ fn historical_storage(f: &Fixture, version: u32, extensions: &[&str]) -> Connect
     )
     .unwrap();
     raw
+}
+
+#[test]
+fn storage_migrates_v11_legacy_preview_after_a_busy_commit() {
+    let f = Fixture::new();
+    let raw = historical_storage(&f, 11, V11_EXTENSIONS);
+    raw.execute_batch(
+        "INSERT INTO owned_preview_requests
+             (incident, first_part, epoch, trigger_ns, end_ns, clock_ns, clock_ms,
+              source_limit, journal_limit, output_limit, custody, closed_ns, expires_ms)
+         VALUES (7, 11, 3, 10, 20, 10, 9, 64, 64, 128, 1, 18, 30);",
+    )
+    .unwrap();
+    let path = f.root.join("state/surveillance.db");
+    let before = fs::read(&path).unwrap();
+    raw.execute_batch("BEGIN; SELECT armed FROM intent")
+        .unwrap();
+    assert_eq!(Storage::open(&f.settings).err(), Some(StorageError::Busy));
+    raw.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(fs::read_dir(f.root.join("state")).unwrap().count(), 1);
+
+    for _ in 0..2 {
+        let storage = f.open();
+        let (mut core, _) = f.restore(&storage);
+        assert_eq!(desired(&mut core), DesiredState::Armed);
+        let version: u32 = raw
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 12);
+        let legacy: bool = raw
+            .query_row(
+                "SELECT first_part = 11 AND closed_ns = 18 AND expires_ms = 30
+                        AND capture_generation IS NULL AND grace_ms IS NULL
+                        AND interrupted = 0 AND retry_ms = 0 AND pair_attempt = 0
+                 FROM owned_preview_requests WHERE incident = 7",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(legacy);
+    }
 }
 
 #[test]
@@ -566,7 +622,7 @@ fn storage_migration_recovers_owned_grants_and_publications() {
 }
 
 #[test]
-fn validated_store_creates_private_state_and_reopens_canonical_v11() {
+fn validated_store_creates_private_state_and_reopens_canonical_v12() {
     let f = Fixture::new();
     f.provision_media_roles();
     let version = || {
@@ -575,7 +631,7 @@ fn validated_store_creates_private_state_and_reopens_canonical_v11() {
             .unwrap()
     };
     let (mut store, intent) = f.prepare().unwrap();
-    assert_eq!(version(), 11);
+    assert_eq!(version(), 12);
     assert_eq!(intent, DesiredState::Disarmed);
     assert_eq!(
         fs::metadata(f.root.join("state/surveillance.db"))
@@ -593,7 +649,7 @@ fn validated_store_creates_private_state_and_reopens_canonical_v11() {
         store.storage().recent_incidents().unwrap()[0].id,
         part.incident
     );
-    assert_eq!(version(), 11);
+    assert_eq!(version(), 12);
 }
 
 #[test]
@@ -629,7 +685,7 @@ fn validated_store_migrates_old_state_and_refuses_incompatible_schema() {
                 connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap(),
-                11
+                12
             );
             assert_eq!(
                 connection
