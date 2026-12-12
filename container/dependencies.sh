@@ -94,9 +94,8 @@ install() {
 case "$1" in
     bootstrap)
         snapshot_sources ubuntu
-        # The minimal base has no CA bundle. APT still checks archive
-        # signatures and the exact InRelease bytes on this bootstrap source.
-        sed -i 's|^URIs: https:|URIs: http:|' /etc/apt/sources.list.d/snapshot.sources
+        printf 'Acquire::https::CAInfo "/run/bootstrap-ca.crt";\n' \
+            > /etc/apt/apt.conf.d/99snapshot-ca
         update ubuntu
         awk -F '\t' '$2 == "ca-certificates"' /locks/ubuntu-packages.tsv > /tmp/ca-packages.tsv
         download /tmp/ca-packages.tsv

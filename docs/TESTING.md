@@ -686,12 +686,14 @@ owned by Native Worker FINALIZE for the assembled candidate.
 
 ## Release package gates
 
-The package-assets step assigns exactly `CARGO_NET_OFFLINE=true just check`,
+The bootstrap repair assigns exactly `CARGO_NET_OFFLINE=true just check`,
 `CARGO_NET_OFFLINE=true just check-media`, and `git diff --check HEAD` to
-Runner Native FINALIZE. The repository validator regression described under
-[local gates](#local-gates) belongs to independent review of the unstaged
-inventory, along with specification byte identity and the per-added-file
-`git diff --no-index --check /dev/null <file>` checks.
+Runner Native FINALIZE. Runner verifies package script syntax separately with
+`sh -n container/dependencies.sh`. Runner uses separate gates for the complete
+tracked and untracked inventory, specification byte identity against the parent,
+and `git diff --no-index --check /dev/null <file>` for each added file outside
+the index. The repository validator regression under [local gates](#local-gates)
+belongs to independent inventory review.
 
 In the earlier supervisor dependency experiments, both pinned bases installed
 their signed, locked downloads from read-only mounts with the build network
@@ -702,7 +704,23 @@ the recorded versions. A separate disposable dual export on Docker Engine
 29.10.1 and Compose v5.8.1 preserved byte-identical image configs from OCI
 export through Docker load and save. The disposable container's image matched
 the verified local tag. These receipts cover dependency experiments and
-image creation identity only. The tracked candidate remains to be verified.
+image creation identity only.
+
+On the exact parent `09aa780ffa032c9adb32212c1314e3f07e8e2fc5`, the
+supervisor built `builder-deps` with six locked changes and verified Rust
+1.100.1 and SQLite 3.40.1. All four production Compose variants passed
+configuration checks. `runtime-deps` failed in `ubuntu-bootstrap` with APT
+exit 100 after the HTTP snapshot redirected to HTTPS and the minimal Ubuntu
+base could not verify the TLS certificate.
+
+In a separate isolated patch experiment, the supervisor mounted the pinned
+Rust CA bundle read-only for bootstrap and verified the signed Ubuntu
+snapshot over HTTPS, including the exact metadata and locked CA package.
+The experiment downloaded and installed all 205 locked Ubuntu packages with
+networking disabled for installation. The installed stock Ubuntu CA package
+supplied runtime trust. The resulting dependency root excluded the bootstrap
+trust mount, downloaded archives and APT list files. Dependency target and
+Compose verification on the exact repaired candidate remain pending.
 
 After Runner releases the candidate, the supervisor builds the exact
 `builder-deps` and `runtime-deps` targets and verifies package identity and

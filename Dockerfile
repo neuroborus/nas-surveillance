@@ -8,6 +8,7 @@ RUN --mount=type=bind,source=container,target=/locks \
 
 FROM ubuntu-base AS ubuntu-bootstrap
 RUN --mount=type=bind,source=container,target=/locks \
+    --mount=type=bind,from=rust-base,source=/etc/ssl/certs/ca-certificates.crt,target=/run/bootstrap-ca.crt \
     sh /locks/dependencies.sh bootstrap
 
 FROM ubuntu-base AS runtime-downloads

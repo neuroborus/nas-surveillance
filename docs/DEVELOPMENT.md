@@ -60,12 +60,19 @@ that rule's implementation workflow.
 builder and minimal Ubuntu 26.04 runtime use signed snapshots from
 `20261211T210000Z`. The [dependency recipe](../container/dependencies.sh)
 checks exact signed metadata and package locks before installing with the
-build network disabled. The Ubuntu resolver uses a temporary HTTPS bundle
-from the separately verified CA package. Fresh pinned bases supply unchanged
-packages. The install steps compare the resulting inventories to those bases
-plus the locked changes. Only the release executable is copied from the build
-stage, which uses `cargo build --release --locked`. Refresh the base, metadata
-and package pins as a separately reviewed candidate with the same gates.
+build network disabled. `ubuntu-bootstrap` uses a read-only bind of the pinned
+Rust base's CA bundle for APT to reach the signed Ubuntu HTTPS snapshot
+directly. APT verifies the TLS peer, hostname and archive signatures.
+The recipe checks the exact `InRelease` hashes and verifies the stock Ubuntu
+CA package by name, SHA-256, architecture and version before extracting its
+certificates for `runtime-downloads`. A fresh Ubuntu base installs the locked
+packages from read-only mounts and gets runtime trust from the installed stock
+CA package. The Rust trust mount, download-stage APT state and package
+archives stay outside the shipped layers. Fresh pinned bases supply unchanged
+packages, and installation verifies the resulting inventory against each base
+plus its locked changes. The build stage uses `cargo build --release --locked`
+and supplies the release executable. Refresh the base, metadata and package
+pins as a separately reviewed candidate with the same gates.
 
 [Production Compose](../docker-compose.yml) requires an explicitly supplied,
 verified local image tag. Use absolute host paths for pre-existing binds.
