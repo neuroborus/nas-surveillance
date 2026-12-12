@@ -15,7 +15,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Take, Write},
     mem::MaybeUninit,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -23,7 +23,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -37,6 +37,7 @@ pub(crate) use checkpoints::PendingSource;
 mod producer;
 pub use producer::MediaProducer;
 mod recording_grants;
+pub(crate) use recording_grants::{HandoffInputs, ValidatedOutput};
 pub use recording_grants::{
     JournalWriter, RecordingAllocation, RecordingCheckpoint, RecordingGrant, RecordingLimits,
     RecordingStart, RecordingState, TransferReservation, TransferWriter,
@@ -141,6 +142,7 @@ pub struct MediaWriter {
     exclusive: bool,
     protected_prefix: u64,
     invalidate_output: bool,
+    handoff_claim: Option<SourceClaim>,
     #[cfg(test)]
     max_write: usize,
     _held: Arc<()>,
@@ -154,7 +156,7 @@ impl MediaWriter {
 
     /// Shorten an owned output without creating holes or changing its cursor.
     pub fn truncate(&mut self, length: u64) -> io::Result<()> {
-        if !self.exclusive || self.key.1 != WriterFile::Output {
+        if !self.exclusive || self.key.1 != WriterFile::Output || self.handoff_claim.is_some() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let mut space = self.space.lock().map_err(|_| io::ErrorKind::Other)?;
@@ -177,6 +179,9 @@ impl MediaWriter {
 
     pub fn sync_all(&self) -> io::Result<()> {
         let mut space = self.space.lock().map_err(|_| io::ErrorKind::Other)?;
+        if let Some(claim) = &self.handoff_claim {
+            return space.handoff_sync(self.key, &self.file, claim, || Ok(()));
+        }
         space.sync_writer(self.key, &self.file)
     }
 }
@@ -218,6 +223,14 @@ impl MediaWriter {
         let unit = self.budget.unit;
         // Appending into a partial block can also replace a COW extent.
         if position < rounded(length, unit) {
+            if let Some(claim) = &self.handoff_claim
+                && space
+                    .files
+                    .get(&self.key)
+                    .is_some_and(|tracked| tracked.dirty)
+            {
+                space.handoff_sync(self.key, &self.file, claim, || Ok(()))?;
+            }
             space.settle(Some(self.key.0))?;
             let needed = if position == length || self.key.1 != WriterFile::Source || self.exclusive
             {
@@ -247,6 +260,18 @@ impl MediaWriter {
             .dirty = true;
         #[cfg(test)]
         let buf = &buf[..buf.len().min(self.max_write)];
+        if let Some(claim) = &self.handoff_claim {
+            return space.handoff_operation(self.key, || {
+                recording_grants::same_entry(claim, &self.file)?;
+                loop {
+                    match file.write(buf) {
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        result => return result,
+                    }
+                }
+            });
+        }
         file.write(buf)
     }
 }
@@ -367,6 +392,14 @@ enum WriterFile {
 
 impl WriterFile {
     const ALL: [Self; 3] = [Self::Source, Self::Output, Self::Journal];
+
+    fn code(self) -> i64 {
+        match self {
+            Self::Source => 1,
+            Self::Output => 2,
+            Self::Journal => 3,
+        }
+    }
 }
 
 struct TrackedFile {
@@ -376,6 +409,7 @@ struct TrackedFile {
     placed: u64,
     dirty: bool,
     owned: bool,
+    handoff: bool,
     failed: bool,
     failure: Option<WritebackFailure>,
     #[cfg(test)]
@@ -489,6 +523,7 @@ impl WriteSpace {
                 placed: 0,
                 dirty: true,
                 owned,
+                handoff: false,
                 failed: false,
                 failure: None,
                 #[cfg(test)]
@@ -503,6 +538,9 @@ impl WriteSpace {
         }
         let mut failure = None;
         for (&(media, _), tracked) in &mut self.files {
+            if tracked.handoff {
+                continue;
+            }
             tracked.persist_failure(&self.failure_db, media)?;
             if !tracked.dirty || (tracked.failed && Some(media) != current) {
                 continue;
@@ -745,6 +783,10 @@ struct Media {
     writeback_failed: bool,
     writeback_pending: bool,
     automatic_preview: bool,
+    handoff: bool,
+    output_generation: Option<u64>,
+    replacement_attempt: u8,
+    validated_bytes: Option<u64>,
 }
 
 impl Media {
@@ -767,6 +809,10 @@ impl Media {
             replay_source_bytes: row.get(14)?,
             replay_journal_bytes: row.get(15)?,
             output_dirty: row.get(16)?,
+            handoff: row.get(17)?,
+            output_generation: row.get(18)?,
+            replacement_attempt: row.get(19)?,
+            validated_bytes: row.get(20)?,
         })
     }
 
@@ -783,7 +829,10 @@ impl Media {
     }
 }
 
-const FIELDS: &str = "id, part, source_bytes, output_bytes, source_identity, output_identity, writeback_failed, writeback_pending, spool_incident, closed_ms, automatic_preview, journal_identity, journal_fragment_bytes, journal_terminal_bytes, replay_source_bytes, replay_journal_bytes, output_dirty";
+const FIELDS: &str = "id, part, source_bytes, output_bytes, source_identity, output_identity, writeback_failed, writeback_pending, spool_incident, closed_ms, automatic_preview, journal_identity, journal_fragment_bytes, journal_terminal_bytes, replay_source_bytes, replay_journal_bytes, output_dirty, handoff, output_generation, replacement_attempt,
+    (SELECT bytes FROM recording_outcomes r WHERE r.media = media.id
+     AND r.claim = media.output_identity AND r.generation = media.output_generation
+     AND (media.phase = 'writing' OR r.closed_ms = media.closed_ms))";
 
 const CLAIM_BYTES: usize = 45;
 
@@ -958,7 +1007,8 @@ impl MediaStorage {
     }
 
     /// Discover up to 32 interrupted publications and staging retirements
-    /// in media ID order. Retry the returned IDs through `publish` or `retire`.
+    /// in media ID order. Maintenance retries all pending work. Standalone
+    /// callers can retry their own IDs through `publish` and `retire`.
     pub fn pending_recovery_after(
         &self,
         after: Option<MediaId>,
@@ -1221,8 +1271,8 @@ impl MediaStorage {
         }
     }
 
-    /// Accept a prepared output. A retry of an accepted publication uses
-    /// the original closure time and routes. Pass an empty route list for an
+    /// Accept a prepared standalone output. A retry of an accepted publication
+    /// uses the original closure time and routes. Pass an empty route list for an
     /// automatic preview. Preview and archive publication use the incident's
     /// registered destinations when available. Recording owns format validation.
     pub fn publish(
@@ -1247,8 +1297,21 @@ impl MediaStorage {
         let tx = self.storage.db.transaction()?;
         let updated = tx.execute(
             "UPDATE media SET phase = 'publishing', closed_ms = ?1, publication_started_ms = ?3
-             WHERE id = ?2 AND phase = 'writing' AND writeback_failed = 0 AND writeback_pending = 0",
-            (closed_ms, id.0, started_ms),
+             WHERE id = ?2 AND phase = 'writing' AND writeback_failed = 0 AND writeback_pending = 0
+               AND (handoff = 0 OR (handoff_failed = 0 AND handoff_pending = 0
+                 AND replacement_pending = 0 AND EXISTS (
+                   SELECT 1 FROM recording_outcomes r WHERE r.media = media.id
+                     AND r.claim = media.output_identity AND r.generation = media.output_generation
+                     AND r.closed_ms = ?1 AND r.bytes = ?4 AND r.bytes <= media.output_bytes
+                     AND r.generation = ?5 AND r.claim = ?6)))",
+            (
+                closed_ms,
+                id.0,
+                started_ms,
+                media.validated_bytes,
+                media.output_generation,
+                &media.output,
+            ),
         )?;
         if updated != 1 {
             return Err(MediaError::File);
@@ -1320,20 +1383,46 @@ impl MediaStorage {
         self.file_io(media).install(media)
     }
 
-    fn commit_publication(&mut self, media: &Media, size: u64) -> Result<(), MediaError> {
+    fn commit_publication(
+        &mut self,
+        media: &Media,
+        size: u64,
+        ready: Option<&ReadyFile>,
+    ) -> Result<(), MediaError> {
         let published_ms = (media.journal_bytes() != 0)
             .then(wall_time_ms)
             .transpose()?;
-        let updated = self.storage.db.execute(
+        let tx = self
+            .storage
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE media SET phase = 'ready', source_bytes = ?1, output_bytes = 0,
                journal_fragment_bytes = 0, journal_terminal_bytes = 0, journal_identity = NULL,
                published_ms = max(publication_started_ms, ?3)
-             WHERE id = ?2 AND phase = 'publishing'",
-            (size, media.id.0, published_ms),
+             WHERE id = ?2 AND phase = 'publishing'
+               AND (handoff = 0 OR (output_identity = ?4 AND output_generation = ?5 AND EXISTS (
+                   SELECT 1 FROM recording_outcomes r WHERE r.media = media.id
+                     AND r.claim = media.output_identity AND r.generation = media.output_generation
+                     AND r.bytes = ?1 AND r.closed_ms = media.closed_ms)))",
+            (
+                size,
+                media.id.0,
+                published_ms,
+                &media.output,
+                media.output_generation,
+            ),
         )?;
         if updated != 1 {
             return Err(MediaError::Unavailable);
         }
+        if media.handoff {
+            let ready = ready.ok_or(MediaError::File)?;
+            if media.validated_bytes != Some(size) || !ready.has_length_and_unchanged_entry(size)? {
+                return Err(MediaError::File);
+            }
+        }
+        tx.commit()?;
         self.wake_delivery();
         self.recovery_failures
             .retain(|failure| failure.media != media.id);
@@ -1700,6 +1789,7 @@ impl MediaStorage {
             io: self.file_io(&media),
             media,
             transition,
+            ready: OnceLock::new(),
             _operation: operation,
         }
     }
@@ -1711,7 +1801,9 @@ impl MediaStorage {
     ) -> Result<FileCleanup<'a>, MediaError> {
         let media = &file.media;
         match file.transition {
-            RecoveryTransition::Publication => self.commit_publication(media, size)?,
+            RecoveryTransition::Publication => {
+                self.commit_publication(media, size, file.ready.get())?
+            }
             RecoveryTransition::Retirement => self.commit_retirement(media)?,
             RecoveryTransition::PreviewDeletion => self.commit_preview_deletion(media.id)?,
             RecoveryTransition::PreviewVerification => {
@@ -1720,7 +1812,7 @@ impl MediaStorage {
         }
         let claims = [
             self.pending_claims.remove(&self.source_path(media)),
-            self.pending_claims.remove(&self.output_path(media.id)),
+            self.pending_claims.remove(&file.io.output.path),
             self.pending_claims.remove(&self.journal_path(media.id)),
         ];
         let grant = (file.transition == RecoveryTransition::Publication
@@ -1756,7 +1848,14 @@ impl MediaStorage {
 
     fn file_io(&self, media: &Media) -> FileIo {
         let source = self.source_path(media);
-        let output = self.output_path(media.id);
+        let output = if media.replacement_attempt == 0 {
+            self.output_path(media.id)
+        } else {
+            self.archive.path.join(format!(
+                "media-{}.output-{}",
+                media.id.0, media.replacement_attempt
+            ))
+        };
         let claim = |path: PathBuf, registered: Option<&Vec<u8>>| {
             let identity = registered.cloned().or_else(|| {
                 self.pending_claims
@@ -1867,12 +1966,13 @@ pub(crate) struct FileTransition {
     media: Media,
     transition: RecoveryTransition,
     io: FileIo,
+    ready: OnceLock<ReadyFile>,
     _operation: FileOperation,
 }
 
 impl FileTransition {
     pub(crate) fn run(&self) -> Result<u64, MediaError> {
-        self.io.run(&self.media, self.transition)
+        self.io.run(&self.media, self.transition, &self.ready)
     }
 }
 
@@ -1938,7 +2038,7 @@ impl FileIo {
                 Some(file) => file,
                 None => {
                     let file = Self::open(&self.output)?.ok_or(MediaError::File)?;
-                    check_output(&file, media.output_bytes)?;
+                    Self::publication_size(media, &file, media.output_bytes)?;
                     install_link(&file, &self.ready.path)?;
                     file
                 }
@@ -1950,8 +2050,16 @@ impl FileIo {
                 media.source_bytes,
             )
         };
-        let size = check_output(&file, limit)?;
+        let size = Self::publication_size(media, &file, limit)?;
         self.directory.sync_all()?;
+        Ok(size)
+    }
+
+    fn publication_size(media: &Media, file: &File, ceiling: u64) -> Result<u64, MediaError> {
+        let size = check_output(file, ceiling)?;
+        if media.handoff && media.validated_bytes != Some(size) {
+            return Err(MediaError::File);
+        }
         Ok(size)
     }
 
@@ -1977,12 +2085,28 @@ impl FileIo {
         Ok(())
     }
 
-    fn run(&self, media: &Media, transition: RecoveryTransition) -> Result<u64, MediaError> {
+    fn run(
+        &self,
+        media: &Media,
+        transition: RecoveryTransition,
+        ready_descriptor: &OnceLock<ReadyFile>,
+    ) -> Result<u64, MediaError> {
         match transition {
             RecoveryTransition::Publication => {
                 let size = self.install(media)?;
                 if media.part.is_some() {
                     self.remove_staging(media)?;
+                }
+                if media.handoff {
+                    let ready = Self::open(&self.ready)?.ok_or(MediaError::File)?;
+                    Self::publication_size(media, &ready, media.output_bytes)?;
+                    let ready = ReadyFile::watch(ready)?;
+                    // Arm the watch before verifying the public name again.
+                    // Subsequent moves or unlink events invalidate this turn.
+                    Self::open(&self.ready)?.ok_or(MediaError::File)?;
+                    ready_descriptor
+                        .set(ready)
+                        .map_err(|_| MediaError::Unavailable)?;
                 }
                 Ok(size)
             }
@@ -2002,6 +2126,7 @@ impl FileIo {
     }
 }
 
+#[derive(Clone)]
 struct SourceClaim {
     path: PathBuf,
     identity: Option<Vec<u8>>,
@@ -2289,6 +2414,80 @@ fn check_output(file: &File, limit: u64) -> Result<u64, MediaError> {
         return Err(MediaError::File);
     }
     Ok(size)
+}
+
+struct ReadyFile {
+    file: File,
+    events: OwnedFd,
+}
+
+impl ReadyFile {
+    fn watch(file: File) -> Result<Self, MediaError> {
+        let path = CString::new(descriptor_path(&file).as_os_str().as_bytes())
+            .map_err(|_| MediaError::File)?;
+        // SAFETY: inotify_init1 takes only flags and returns a fresh descriptor.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: A successful init transferred ownership of fd to this caller.
+        let events = unsafe { OwnedFd::from_raw_fd(fd) };
+        // Watch the pinned inode. IN_MOVE_SELF catches a rename, and IN_ATTRIB
+        // catches the link-count change on unlink or replacement of its name.
+        // SAFETY: The descriptors and C string stay live through the call.
+        if unsafe {
+            libc::inotify_add_watch(
+                events.as_raw_fd(),
+                path.as_ptr(),
+                libc::IN_MOVE_SELF | libc::IN_DELETE_SELF | libc::IN_ATTRIB | libc::IN_MODIFY,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self { file, events })
+    }
+
+    fn has_length_and_unchanged_entry(&self, size: u64) -> Result<bool, MediaError> {
+        if !ready_has_length(&self.file, size)? {
+            return Ok(false);
+        }
+        let mut events = libc::pollfd {
+            fd: self.events.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: events points to one initialized pollfd. A zero timeout
+        // observes queued invalidations without waiting or resolving a path.
+        match unsafe { libc::poll(&mut events, 1, 0) } {
+            0 => Ok(true),
+            -1 => Err(io::Error::last_os_error().into()),
+            _ => Ok(false),
+        }
+    }
+}
+
+// Read the pinned inode's cached metadata at the ready transaction. Path
+// resolution, directory sync, and cleanup have already run off the owner lock.
+fn ready_has_length(file: &File, expected: u64) -> Result<bool, MediaError> {
+    let mut stat = MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: The descriptor stays open and stat points to writable storage.
+    if unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_SIZE | libc::STATX_NLINK,
+            stat.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: A successful statx initialized the result.
+    let stat = unsafe { stat.assume_init() };
+    let required = libc::STATX_SIZE | libc::STATX_NLINK;
+    Ok(stat.stx_mask & required == required && stat.stx_size == expected && stat.stx_nlink != 0)
 }
 
 fn require_absent(path: &Path) -> Result<(), MediaError> {

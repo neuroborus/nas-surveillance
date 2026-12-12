@@ -16,12 +16,14 @@ use std::{
 use super::{
     missing, mp4,
     staging::{
-        PartReservation, StageLossReason, cleanup_name, create, validate_bounds, validate_location,
+        JournalLayout, PartReservation, StageLossReason, archive_layout, cleanup_name, create,
+        validate_bounds, validate_location,
     },
 };
 use crate::{
     camera::Source,
     config::{MAX_RECORDING_SECONDS, Settings},
+    storage::{HandoffInputs, MediaError, MediaId, MediaProducer, ValidatedOutput},
 };
 
 const SECOND: i64 = 1_000_000_000;
@@ -411,7 +413,38 @@ impl Replay {
             .staged_bytes
             .checked_sub(staging_used)
             .ok_or(PublicationError::InvalidJournal)?;
-        let mut reader = BufReader::new(journal);
+        Self::parse(
+            BufReader::new(journal),
+            media,
+            media_len,
+            seal,
+            staging_free,
+            &reservation.layout(),
+        )
+    }
+
+    fn from_handoff(
+        inputs: HandoffInputs,
+        layout: &JournalLayout,
+    ) -> Result<Self, PublicationError> {
+        Self::parse(
+            BufReader::new(inputs.journal.take(inputs.journal_end)),
+            inputs.source,
+            inputs.source_end,
+            inputs.seal,
+            0,
+            layout,
+        )
+    }
+
+    fn parse(
+        mut reader: impl BufRead,
+        media: File,
+        media_len: u64,
+        seal: Option<String>,
+        staging_free: u64,
+        layout: &JournalLayout,
+    ) -> Result<Self, PublicationError> {
         let mut line = String::new();
         if !read_line(&mut reader, &mut line)? {
             return Err(PublicationError::InvalidJournal);
@@ -419,8 +452,8 @@ impl Replay {
         let mut fields = line.split_ascii_whitespace();
         if fields.next() != Some("part")
             || fields.next() != Some("1")
-            || number::<u64>(&mut fields)? != reservation.incident_id
-            || number::<u64>(&mut fields)? != reservation.part_id
+            || number::<u64>(&mut fields)? != layout.incident
+            || number::<u64>(&mut fields)? != layout.part
         {
             return Err(PublicationError::InvalidJournal);
         }
@@ -431,10 +464,10 @@ impl Replay {
             Some("1") => true,
             _ => return Err(PublicationError::InvalidJournal),
         };
-        if fields.next() != Some(&reservation.publication_name)
-            || number::<u64>(&mut fields)? != reservation.staged_bytes
-            || number::<u64>(&mut fields)? != reservation.publication_bytes
-            || number::<usize>(&mut fields)? != reservation.fragment_limit
+        if fields.next() != Some(&layout.name)
+            || number::<u64>(&mut fields)? != layout.staged_bytes
+            || number::<u64>(&mut fields)? != layout.output_bytes
+            || number::<usize>(&mut fields)? != layout.fragment_limit
             || fields.next().is_some()
             || start < 0
             || !(start..i64::MAX / 2).contains(&trigger)
@@ -447,7 +480,7 @@ impl Replay {
         let mut interrupted = None;
         while read_line(&mut reader, &mut line)? {
             let mut fields = line.split_ascii_whitespace();
-            if fields.next() != Some("intent") || fragments.len() == reservation.fragment_limit {
+            if fields.next() != Some("intent") || fragments.len() == layout.fragment_limit {
                 return Err(PublicationError::InvalidJournal);
             }
             let fragment = Fragment::intent(&mut fields)?;
@@ -761,7 +794,8 @@ fn publish_with_sync(
             mp4::Selection::new(&replay.fragments, &replay.selected, cap, limit)
     {
         let file = create(&temporary)?;
-        let result = mp4::write(&selection, &mut replay.media, file, output_bytes, deadline);
+        let result = mp4::write(&selection, &mut replay.media, &file, output_bytes, deadline)
+            .and_then(|()| file.sync_all().map_err(mp4::WriteError::from));
         let mut fallback = selection.earlier_cut();
         let valid = match result {
             Ok(()) => probe(&temporary, &selection, cap, deadline)?,
@@ -772,7 +806,9 @@ fn publish_with_sync(
                 false
             }
             Err(mp4::WriteError::Invalid) => return Err(PublicationError::InvalidJournal),
-            Err(mp4::WriteError::Io) => return Err(PublicationError::Io),
+            Err(mp4::WriteError::Io(_) | mp4::WriteError::Input(_)) => {
+                return Err(PublicationError::Io);
+            }
             Err(mp4::WriteError::Timeout) => return Err(PublicationError::Timeout),
         };
         if valid {
@@ -804,6 +840,220 @@ fn publish_with_sync(
     paths.write_record("outcome", NO_PREFIX)?;
     sync_outcome(&paths.stage)?;
     Ok(no_prefix(reservation, &replay))
+}
+
+/// Durable archive publication result. Readiness is committed by storage
+/// after the accepted inode has been installed and staging has been cleaned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchivePublication {
+    Accepted {
+        playable_ns: Range<i64>,
+        ready: bool,
+    },
+    NoPlayablePrefix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchivePublicationError {
+    Recording(PublicationError),
+    Storage(MediaError),
+}
+
+impl fmt::Display for ArchivePublicationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Recording(error) => error.fmt(formatter),
+            Self::Storage(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for ArchivePublicationError {}
+
+impl From<PublicationError> for ArchivePublicationError {
+    fn from(error: PublicationError) -> Self {
+        Self::Recording(error)
+    }
+}
+
+impl From<MediaError> for ArchivePublicationError {
+    fn from(error: MediaError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+/// Publish one durably discovered archive recording. Call on the publication
+/// lane. The recorder can relinquish the grant once storage accepts the
+/// validated output and its associated route obligations.
+pub fn publish_archive(
+    producer: &MediaProducer<'_>,
+    media: MediaId,
+    settings: &Settings,
+    closed_ms: i64,
+) -> Result<ArchivePublication, ArchivePublicationError> {
+    if closed_ms < 0 {
+        return Err(MediaError::Unavailable.into());
+    }
+    if let Some((outcome, ready)) = producer.handoff_state(media)? {
+        let ready = ready || producer.retry_handoff_install(media).is_ok();
+        return Ok(archive_accepted(&outcome, ready));
+    }
+
+    let mut handoff = producer.begin_handoff(media)?;
+    let Some(inputs) = handoff.inputs()? else {
+        drop(handoff);
+        producer.retire_at(media, closed_ms)?;
+        return Ok(ArchivePublication::NoPlayablePrefix);
+    };
+    let source_end = inputs.source_end;
+    let layout = archive_layout(handoff.allocation()?, handoff.limits());
+    let mut replay = match Replay::from_handoff(inputs, &layout) {
+        Ok(replay) => replay,
+        Err(PublicationError::InvalidJournal) => {
+            drop(handoff);
+            producer.retire_at(media, closed_ms)?;
+            return Ok(ArchivePublication::NoPlayablePrefix);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let (cap, closed_ms) = handoff.publication_intent(
+        i64::from(settings.recording().max_recording_seconds) * SECOND,
+        closed_ms,
+    )?;
+    let deadline = Instant::now()
+        + Duration::from_secs(
+            BASE_JOB_SECONDS
+                + source_end
+                    .div_ceil(SCAN_BYTES_PER_SECOND)
+                    .min(MAX_EXTRA_JOB_SECONDS),
+        );
+    let mut replace = handoff.needs_replacement()?;
+    if !replace
+        && let Some(outcome) = handoff.saved_outcome()?
+        && let Ok(file) = handoff.output()
+        && handoff.verify_outcome(&file, &outcome)?
+        && let Some(selection) = mp4::Selection::new(
+            &replay.fragments,
+            &replay.selected,
+            cap,
+            outcome.selection_limit,
+        )
+        && (selection.start_ns, selection.end_ns) == (outcome.start_ns, outcome.end_ns)
+        && probe_file(
+            file.try_clone().map_err(MediaError::from)?,
+            None,
+            &selection,
+            cap,
+            deadline,
+        )?
+    {
+        let ready = handoff.accept(&file, &outcome)?;
+        return Ok(archive_accepted(&outcome, ready));
+    }
+
+    let mut limit = replay.selected.end;
+    while let Some(selection) = mp4::Selection::new(&replay.fragments, &replay.selected, cap, limit)
+    {
+        let output_bytes = handoff.limits().output;
+        let mut fallback = selection.earlier_cut();
+        if replace {
+            // Validate that the retained bytes can still be muxed before
+            // replacing the failed generation. Stream to a sink for this pass.
+            match mp4::write(
+                &selection,
+                &mut replay.media,
+                io::sink(),
+                output_bytes,
+                deadline,
+            ) {
+                Ok(()) => {}
+                Err(mp4::WriteError::Full(written)) => {
+                    let Some(earlier) = earlier_cut(written, fallback) else {
+                        break;
+                    };
+                    limit = earlier;
+                    continue;
+                }
+                Err(mp4::WriteError::Invalid) => break,
+                Err(mp4::WriteError::Input(error))
+                    if error.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(mp4::WriteError::Input(error)) => return Err(MediaError::from(error).into()),
+                Err(mp4::WriteError::Io(error)) => return Err(MediaError::from(error).into()),
+                Err(mp4::WriteError::Timeout) => return Err(PublicationError::Timeout.into()),
+            }
+            if !handoff.replace_output()? {
+                break;
+            }
+            replace = false;
+        }
+        let mut writer = handoff.reset_output()?;
+        let result = mp4::write(
+            &selection,
+            &mut replay.media,
+            &mut writer,
+            output_bytes,
+            deadline,
+        );
+        match result {
+            Ok(()) => {
+                writer.sync_all().map_err(MediaError::from)?;
+                drop(writer);
+                let file = handoff.output()?;
+                let bytes = file.metadata().map_err(MediaError::from)?.len();
+                let digest = handoff.output_digest(&file, bytes)?;
+                if probe_file(
+                    file.try_clone().map_err(MediaError::from)?,
+                    None,
+                    &selection,
+                    cap,
+                    deadline,
+                )? {
+                    let outcome = handoff.save_outcome(
+                        &file,
+                        bytes,
+                        selection.start_ns..selection.end_ns,
+                        limit,
+                        closed_ms,
+                        digest,
+                    )?;
+                    let ready = handoff.accept(&file, &outcome)?;
+                    return Ok(archive_accepted(&outcome, ready));
+                }
+            }
+            Err(mp4::WriteError::Full(written)) => fallback = earlier_cut(written, fallback),
+            Err(mp4::WriteError::Invalid) => break,
+            Err(mp4::WriteError::Input(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(mp4::WriteError::Input(error)) => return Err(MediaError::from(error).into()),
+            Err(mp4::WriteError::Io(error)) => return Err(MediaError::from(error).into()),
+            Err(mp4::WriteError::Timeout) => return Err(PublicationError::Timeout.into()),
+        }
+        let Some(earlier) = fallback else { break };
+        limit = earlier;
+        if Instant::now() >= deadline {
+            return Err(PublicationError::Timeout.into());
+        }
+    }
+    drop(handoff);
+    producer.retire_at(media, closed_ms)?;
+    Ok(ArchivePublication::NoPlayablePrefix)
+}
+
+fn earlier_cut(written: Option<i64>, earlier: Option<i64>) -> Option<i64> {
+    written
+        .zip(earlier)
+        .map(|(written, earlier)| written.min(earlier))
+}
+
+fn archive_accepted(outcome: &ValidatedOutput, ready: bool) -> ArchivePublication {
+    ArchivePublication::Accepted {
+        playable_ns: outcome.start_ns..outcome.end_ns,
+        ready,
+    }
 }
 
 fn no_prefix(reservation: &PartReservation, replay: &Replay) -> Publication {
@@ -995,30 +1245,50 @@ fn probe(
     cap: i64,
     deadline: Instant,
 ) -> Result<bool, PublicationError> {
+    probe_file(
+        File::open(temporary)?,
+        Some(temporary),
+        selection,
+        cap,
+        deadline,
+    )
+}
+
+fn probe_file(
+    file: File,
+    temporary: Option<&Path>,
+    selection: &mp4::Selection<'_>,
+    cap: i64,
+    deadline: Instant,
+) -> Result<bool, PublicationError> {
     let now = Instant::now();
     if now >= deadline {
         return Err(PublicationError::Timeout);
     }
-    let file = File::open(temporary)?;
-    let deadline = probe_deadline(now, deadline, file.metadata()?.len());
-    let mut child = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-max_alloc",
-            "67108864",
-            "-protocol_whitelist",
-            "file",
-            "-show_entries",
-            "packet=stream_index,pts:stream=index,codec_name,time_base",
-            "-of",
-            "compact=p=1:nk=1",
-            "-f",
-            "mov",
-            "-i",
-        ])
-        .arg(temporary)
-        .stdin(Stdio::null())
+    let bytes = file.metadata()?.len();
+    let deadline = probe_deadline(now, deadline, bytes);
+    let mut command = Command::new("ffprobe");
+    command.args([
+        "-v",
+        "error",
+        "-max_alloc",
+        "67108864",
+        "-protocol_whitelist",
+        if temporary.is_some() { "file" } else { "fd" },
+        "-show_entries",
+        "packet=stream_index,pts:stream=index,codec_name,time_base",
+        "-of",
+        "compact=p=1:nk=1",
+        "-f",
+        "mov",
+        "-i",
+    ]);
+    if let Some(path) = temporary {
+        command.arg(path).stdin(Stdio::null());
+    } else {
+        command.arg("fd:").stdin(Stdio::from(file.try_clone()?));
+    }
+    let mut child = command
         .stderr(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1074,6 +1344,9 @@ fn probe(
                     || read_probe_pipe(&mut stderr, &mut [0])? != Some(0)
                 {
                     return Err(PublicationError::Probe);
+                }
+                if file.metadata()?.len() != bytes {
+                    return Err(PublicationError::Conflict);
                 }
                 let tables = mp4::sample_tables(file, deadline).map_err(|error| {
                     if error.kind() == io::ErrorKind::TimedOut {

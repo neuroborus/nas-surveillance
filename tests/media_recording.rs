@@ -1653,3 +1653,351 @@ fn extend_last_video_sample(path: &std::path::Path) {
         .unwrap();
     file.sync_all().unwrap();
 }
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn archive_handoff_decodes_sealed_av_and_reopened_interrupted_video() {
+    use nas_surveillance::{
+        recording::{ArchivePublication, ArchiveStageRequest, publish_archive},
+        storage::{MediaError, MediaProducer, MediaStorage, RecordingLimits, RecordingStart},
+    };
+    use std::sync::Mutex;
+
+    for (pending, edit_outcome) in [(0, false), (0, true), (1, false), (2, false), (3, false)] {
+        let interrupted = pending != 0;
+        let reset = pending == 2;
+        let archive = Archive::new();
+        let recording_path = archive.0.join("recordings");
+        let state = archive.0.join("state");
+        let spool = archive.0.join("spool");
+        let configuration = |floor| {
+            settings(&[
+                ("/data/recordings", recording_path.to_str().unwrap()),
+                ("/data/state", state.to_str().unwrap()),
+                ("/data/spool", spool.to_str().unwrap()),
+                ("10000000000", floor),
+                (
+                    "enabled = true",
+                    if interrupted {
+                        "enabled = false"
+                    } else {
+                        "enabled = true"
+                    },
+                ),
+            ])
+        };
+        let settings = configuration("1");
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let (mut core, Some(MediaEffect::Acquire(session))) =
+            Orchestrator::new(DesiredState::Armed, &[])
+        else {
+            panic!("expected acquisition");
+        };
+        let capture = Capture::new(&settings)
+            .start_synthetic(SyntheticInput::default())
+            .unwrap();
+        let mut monitor = RecordingMonitor::new(session, capture, &settings);
+        core.complete_media(MediaCompletion::Acquisition(
+            session,
+            EffectOutcome::Succeeded,
+        ));
+        let Some(MediaEffect::StartRecording(recording)) = core.start_recording() else {
+            panic!("expected recording start");
+        };
+        let mut stager = PartStager::start_archive(
+            recording,
+            &monitor,
+            Duration::ZERO,
+            &producer,
+            ArchiveStageRequest {
+                start: RecordingStart::Incident {
+                    triggered_at_ms: 100,
+                },
+                limits: RecordingLimits {
+                    source: 2 * 1024 * 1024,
+                    output: 2 * 1024 * 1024,
+                    journal_fragments: 256 * 1024,
+                    journal_terminal: 256,
+                },
+                now_ms: 100,
+                queue_slots: 256,
+            },
+        )
+        .unwrap();
+        let allocation = stager.archive_allocation().unwrap();
+        let endpoint = seconds(2.5);
+        poll_until(&mut monitor, |monitor, _| {
+            assert_eq!(stager.collect(monitor, endpoint).unwrap(), None);
+            stager.ready_to_seal()
+        });
+        if interrupted {
+            // Draining without a seal simulates interrupted staging. The
+            // complete committed prefix remains available after reopen.
+            drop(stager);
+        } else {
+            assert_eq!(stager.seal_archive(None).unwrap(), allocation);
+        }
+        monitor.stop_capture().unwrap();
+        assert_eq!(
+            producer.publish(allocation.media, 200, &[]),
+            Err(MediaError::Unavailable)
+        );
+        assert_eq!(
+            storage.lock().unwrap().publish(allocation.media, 200, &[]),
+            Err(MediaError::Unavailable)
+        );
+        drop(storage);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let db_path = state.join("surveillance.db");
+        let path = recording_path.join(allocation.part.archive_name());
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        if interrupted {
+            // Recover only the checkpointed bytes after interrupted writeback.
+            db.execute(
+                "UPDATE media SET handoff_pending = ?1, handoff_guard_generation = output_generation",
+                [pending],
+            )
+                .unwrap();
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(recording_path.join("media-1.journal"))
+                .unwrap()
+                .write_all(b"end ")
+                .unwrap();
+        }
+        if reset {
+            // The output inode was already truncated when reset was interrupted.
+            let output = recording_path.join("media-1.output");
+            fs::OpenOptions::new()
+                .write(true)
+                .open(output)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+            fs::write(recording_path.join("media-1.output-1"), b"foreign").unwrap();
+            fs::write(&path, b"foreign destination").unwrap();
+            let pressure = configuration("9223372036854775807");
+            let full = Mutex::new(MediaStorage::open(&pressure).unwrap());
+            for _ in 0..10 {
+                assert!(matches!(
+                    publish_archive(&MediaProducer::new(&full), allocation.media, &pressure, now),
+                    Err(
+                        nas_surveillance::recording::ArchivePublicationError::Storage(
+                            MediaError::Pressure
+                        )
+                    )
+                ));
+            }
+            assert_eq!(
+                full.lock().unwrap().writers_after(None).unwrap(),
+                [allocation.media]
+            );
+            let (attempt, conflicts) = db.query_row(
+                "SELECT replacement_attempt, (SELECT count(*) FROM recording_conflicts) FROM media",
+                [], |row| Ok((row.get::<_, u8>(0)?, row.get::<_, u8>(1)?)),
+            ).unwrap();
+            assert!(attempt <= 1);
+            assert_eq!(conflicts, 0);
+        }
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        if !interrupted {
+            // Fail the transaction after the outcome is synced but before
+            // acceptance. Reopen through the public recorder on the same row.
+            db.execute_batch(
+                "CREATE TRIGGER stop_acceptance BEFORE UPDATE OF phase ON media
+                 WHEN NEW.phase = 'publishing' BEGIN
+                     SELECT raise(ABORT, 'acceptance fixture');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            storage.lock().unwrap().writers_after(None).unwrap(),
+            [allocation.media]
+        );
+        let first = publish_archive(
+            &MediaProducer::new(&storage),
+            allocation.media,
+            &settings,
+            now,
+        );
+        let binding = || {
+            db.query_row(
+                "SELECT generation, claim, bytes, closed_ms FROM recording_outcomes",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, u64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let accepted_binding = binding();
+        if reset {
+            assert!(matches!(
+                first.unwrap(),
+                ArchivePublication::Accepted { ready: false, .. }
+            ));
+            assert_eq!(fs::read(&path).unwrap(), b"foreign destination");
+            assert_eq!(
+                fs::read(recording_path.join("media-1.output-1")).unwrap(),
+                b"foreign"
+            );
+            fs::remove_file(&path).unwrap();
+        } else if interrupted {
+            assert!(matches!(
+                first.unwrap(),
+                ArchivePublication::Accepted { ready: true, .. }
+            ));
+        } else {
+            assert!(first.is_err());
+            assert!(!path.exists());
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM media_jobs", [], |row| row
+                    .get::<_, u64>(0))
+                    .unwrap(),
+                0
+            );
+            assert!(
+                publish_archive(
+                    &MediaProducer::new(&storage),
+                    allocation.media,
+                    &settings,
+                    now + 1
+                )
+                .is_err()
+            );
+            assert_eq!(binding(), accepted_binding);
+            if edit_outcome {
+                // A same-length change to the saved inode invalidates the outcome
+                // even though the claim and length still match.
+                use std::os::unix::fs::FileExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(recording_path.join("media-1.output"))
+                    .unwrap()
+                    .write_all_at(b"x", 4)
+                    .unwrap();
+            }
+            db.execute_batch("DROP TRIGGER stop_acceptance").unwrap();
+        }
+        drop(storage);
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let result = publish_archive(
+            &MediaProducer::new(&storage),
+            allocation.media,
+            &settings,
+            now + 1,
+        )
+        .unwrap();
+        let final_binding = binding();
+        if edit_outcome {
+            assert!(final_binding.0 > accepted_binding.0);
+            assert_eq!(final_binding.1, accepted_binding.1);
+            assert_eq!(final_binding.2, accepted_binding.2);
+            assert_eq!(final_binding.3, accepted_binding.3);
+        } else {
+            assert_eq!(final_binding, accepted_binding);
+        }
+        drop(db);
+        let ArchivePublication::Accepted {
+            playable_ns,
+            ready: true,
+        } = &result
+        else {
+            panic!("expected ready archive, got {result:?}");
+        };
+        assert!(playable_ns.end > playable_ns.start);
+        assert!(!decode_frames(&path).is_empty());
+        let streams = tool(
+            "ffprobe",
+            &[
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "csv=p=0",
+                path.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert_eq!(
+            streams,
+            if interrupted {
+                &b"h264\n"[..]
+            } else {
+                &b"h264\naac\n"[..]
+            }
+        );
+        if !interrupted {
+            let pcm = tool(
+                "ffmpeg",
+                &[
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-i",
+                    path.to_str().unwrap(),
+                    "-map",
+                    "0:a:0",
+                    "-f",
+                    "s16le",
+                    "pipe:1",
+                ],
+                &[],
+            );
+            assert!(!pcm.is_empty());
+        }
+        let mut store = storage.into_inner().unwrap();
+        assert!(store.writers_after(None).unwrap().is_empty());
+        assert!(
+            store
+                .automatic_jobs_after_at(allocation.media, None, now)
+                .unwrap()
+                .is_empty()
+        );
+        store.fail_preview(allocation.part.incident).unwrap();
+        let jobs = store
+            .automatic_jobs_after_at(allocation.media, None, now)
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        drop(store);
+
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        assert_eq!(
+            publish_archive(
+                &MediaProducer::new(&storage),
+                allocation.media,
+                &settings,
+                now + 1
+            )
+            .unwrap(),
+            result
+        );
+        assert_eq!(
+            storage
+                .lock()
+                .unwrap()
+                .automatic_jobs_after_at(allocation.media, None, now)
+                .unwrap(),
+            jobs
+        );
+        let mut store = storage.into_inner().unwrap();
+        let mut preparation = store.begin_delivery(jobs[0].0, now).unwrap();
+        let bytes =
+            std::io::copy(&mut preparation.source().unwrap(), &mut std::io::sink()).unwrap();
+        assert_eq!(bytes, fs::metadata(path).unwrap().len());
+    }
+}

@@ -15,13 +15,14 @@ use crate::{
 mod mp4;
 mod publication;
 pub use publication::{
-    OriginalPublisher, Publication, PublicationError, PublicationLoss, PublicationReport,
-    PublicationTicket,
+    ArchivePublication, ArchivePublicationError, OriginalPublisher, Publication, PublicationError,
+    PublicationLoss, PublicationReport, PublicationTicket, publish_archive,
 };
 
 mod staging;
 pub use staging::{
-    PartReservation, PartStager, SealedPart, StageError, StageLoss, StageLossReason,
+    ArchiveStageError, ArchiveStageRequest, PartReservation, PartStager, SealedPart, StageError,
+    StageLoss, StageLossReason,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

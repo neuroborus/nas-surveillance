@@ -268,7 +268,7 @@ SQLite 3.37 for strict tables. Foreign keys enforce part ownership and full
 synchronous commits protect acknowledged intent. Storage verifies the application
 ID, version and canonical schema before migrating. One transaction extends
 accounting v3 through retention v4, readiness v5, delivery checkpoints v6,
-scheduler v7 and recording grants v8. Delivery-only and mixed schemas fail
+scheduler v7, recording grants v8 and recording handoff v9. Mixed schemas fail
 with a typed error. Fresh state starts disarmed. An unreadable intent fails
 startup. Short operations wait up to 100 ms for SQLite locks.
 
@@ -325,26 +325,30 @@ require closed writers, and retirement respects upload leases.
 File setup retries with the saved media ID. Writers open after the directory
 sync and claim commit. Unverified entries survive interrupted creation.
 The journal reserves separate space for fragment and terminal records.
-Checkpointing syncs all staging descriptors before saving protected source
-and journal offsets and an output generation. Output writes and truncation
-invalidate that generation until another checkpoint. Truncation permits a
-shorter rebuild. Reopen verifies claims and restores credit for writing,
-publishing and retiring grants. A stopped writer can reopen or retire its
-grant. Retirement commits before unlink and replays after restart. Abandoned
-owned parts are pruned while surviving preview and delivery work is retained.
-Legacy grants keep their existing contract. Migrated rows have no recording
-checkpoint or publication timing.
+Standalone checkpointing syncs staging before saving the protected offsets
+and output generation. Standalone grants reopen through their original APIs.
+V9 stamps production rows at admission and saves the source and journal
+offsets with a streaming digest after fragment synchronization. A missing
+or torn seal leaves an interrupted prefix. Recovery verifies exact input
+claims and the digest with read-only descriptors. Confirmed input writeback
+failure or definitive verification failure retires the grant. Read errors
+leave the prefix available to retry. Capacity errors fence the generation
+and recovery checks headroom before selecting replacement names.
+Reset keeps the output ceiling and copy-on-write reservation. Interrupted
+writeback and output failures fence the generation. Recovery records an
+output-only replacement intent and syncs removal of the old claim before
+registering a fresh claim. A durable attempt limit bounds collisions, and
+retirement preserves foreign entries and surviving route work.
 
-The recorder owns format validation and closes its handles before publication.
-Storage syncs the output and commits the closure time and accepted destinations
-before linking the archive name without replacement. It syncs the directory,
-removes owned staging and commits ready media and jobs together. Replay installs
-the staged file or verifies the existing link, reusing the accepted IDs and
-times. Failed entries stay pending while other entries recover.
-`MediaStorage::recovery_failures` keeps up to 32 recent failures.
-`MediaStorage::pending_recovery_after` pages durable publication and retirement
-IDs after diagnostics are evicted. Successful retries clear their diagnostics.
-Live handles retain the media owner lock.
+The recorder probes production output through the exact read-only descriptor.
+It saves a validated outcome bound to the claim, generation, length and
+playable span. Storage accepts the binding, closure time and route jobs
+before installing the archive name without replacement. Replay preserves
+those identities, verifies exact length before install and readiness, syncs
+the directory, and removes exact staging claims. Storage keeps up to 32
+recent recovery diagnostics and pages durable work after eviction.
+Live handles retain the media owner lock. The v9 Native workspace gate
+passed 251 tests. [Replay and decode evidence](TESTING.md#archive-and-durable-delivery)
 
 ### Automatic delivery readiness
 
@@ -802,9 +806,10 @@ reservation name alphabet, so older reservations keep their original
 names. Same-incident successor handoff and preview publication are
 subsequent steps.
 
-Production archive worker composition and full-duration rollover remain
-pending. Hosted transfer preparation currently accepts non-fragmented MP4.
-The delivery integration must account for the original's fragmented layout.
+The archive recorder uses the same parser, selection and muxer with bounded
+storage-owned descriptors and no whole-file copies. Automatic coordinator
+composition and full-duration rollover remain pending. Delivery integration
+must account for the original's fragmented layout.
 [Publication coverage](TESTING.md#synthetic-media-gate)
 
 ## Hosted Telegram transport

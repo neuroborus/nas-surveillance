@@ -27,7 +27,7 @@ impl<'a> MediaProducer<'a> {
         Owner::Shared(self.storage).grow(id, source, output)
     }
 
-    /// Accept or retry a publication, as in [MediaStorage::publish].
+    /// Accept or retry a standalone publication, as in [MediaStorage::publish].
     pub fn publish(
         &self,
         id: MediaId,
@@ -89,8 +89,15 @@ impl Owner<'_> {
         &mut self,
         id: MediaId,
         cancelled: impl Fn() -> bool,
+        handoff: bool,
     ) -> Result<super::RecordingGrant, MediaError> {
-        let mut growth = self.access(|store| store.select_growth(id, 0, 0, true))?;
+        let mut growth = self.access(|store| {
+            let media = store.get(id, "writing")?;
+            if media.handoff != handoff || (handoff && media.replay_journal_bytes != Some(0)) {
+                return Err(MediaError::Unavailable);
+            }
+            store.select_growth(id, 0, 0, true)
+        })?;
         let files = self.prepare_writers(&mut growth, cancelled)?;
         let held = self.access(|store| store.commit_growth(&growth))?;
         let (source, output, journal) = growth.writers(files, &held)?;
@@ -155,6 +162,9 @@ impl Owner<'_> {
                 }
                 Err(error) => return Err(error),
             };
+            if media.handoff {
+                return Err(MediaError::Unavailable);
+            }
             Ok((
                 store.select_file_transition(media, RecoveryTransition::Publication),
                 space,
@@ -465,12 +475,21 @@ impl Growth {
         held: &Arc<()>,
     ) -> Result<(MediaWriter, Option<MediaWriter>, Option<MediaWriter>), MediaError> {
         let mut space = self.space.lock().map_err(|_| MediaError::File)?;
-        let mut writer = |file, limit, kind| {
+        let mut writer = |file, limit, kind| -> Result<_, MediaError> {
             let key = (self.media.id, kind);
             let file = Arc::new(file);
             let exclusive = self.media.journal_bytes() != 0;
-            space.track(key, &file, self.budget.unit, limit, exclusive);
-            MediaWriter {
+            let claim = self.media.handoff.then(|| match kind {
+                WriterFile::Source => self.io.source.clone(),
+                WriterFile::Output => self.io.output.clone(),
+                WriterFile::Journal => self.io.journal.clone(),
+            });
+            if claim.is_some() {
+                space.track_handoff(key, &file, self.budget.unit, limit)?;
+            } else {
+                space.track(key, &file, self.budget.unit, limit, exclusive);
+            }
+            Ok(MediaWriter {
                 file,
                 limit,
                 key,
@@ -485,20 +504,23 @@ impl Growth {
                 invalidate_output: exclusive
                     && kind == WriterFile::Output
                     && !self.media.output_dirty,
+                handoff_claim: claim,
                 #[cfg(test)]
                 max_write: usize::MAX,
                 _held: Arc::clone(held),
                 _owner: Arc::clone(&self.operation.owner),
-            }
+            })
         };
         Ok((
-            writer(files.source, self.source_bytes, WriterFile::Source),
+            writer(files.source, self.source_bytes, WriterFile::Source)?,
             files
                 .output
-                .map(|file| writer(file, self.output_bytes, WriterFile::Output)),
+                .map(|file| writer(file, self.output_bytes, WriterFile::Output))
+                .transpose()?,
             files
                 .journal
-                .map(|file| writer(file, self.media.journal_bytes(), WriterFile::Journal)),
+                .map(|file| writer(file, self.media.journal_bytes(), WriterFile::Journal))
+                .transpose()?,
         ))
     }
 }

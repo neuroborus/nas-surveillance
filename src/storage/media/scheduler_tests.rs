@@ -2165,3 +2165,186 @@ fn producer_waiting_on_pool_leaves_shared_owner_available() {
     drop(pool);
     worker.join().unwrap();
 }
+
+#[test]
+fn handoff_binding_fences_changed_outputs_and_replays_completed_cleanup() {
+    use super::{
+        FileCandidate, MediaError, MediaProducer, RecordingLimits, RecordingStart,
+        RecoveryTransition,
+    };
+    use std::{fs, path::Path};
+
+    fn shorten_after_link(path: &Path) -> io::Result<()> {
+        // Only the fixture's staging cleanup uses this hook.
+        if path.file_name().unwrap() == "media-1.stage" {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path.with_file_name("part-1.mp4"))?
+                .set_len(3)?;
+        }
+        fs::remove_file(path)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Interruption {
+        ShortBeforeLink,
+        ShortAfterLink,
+        ShortAfterFileRun,
+        RenameAfterFileRun,
+        ReplaceAfterFileRun,
+        BeforeReady,
+    }
+    for interruption in [
+        Interruption::ShortBeforeLink,
+        Interruption::ShortAfterLink,
+        Interruption::ShortAfterFileRun,
+        Interruption::RenameAfterFileRun,
+        Interruption::ReplaceAfterFileRun,
+        Interruption::BeforeReady,
+    ] {
+        let fixture = Fixture::new();
+        let now = wall_time_ms().unwrap();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let allocation = producer
+            .reserve_handoff(
+                RecordingStart::Incident {
+                    triggered_at_ms: now,
+                },
+                RecordingLimits {
+                    source: 16,
+                    output: 16,
+                    journal_fragments: 512,
+                    journal_terminal: 256,
+                },
+                now,
+            )
+            .unwrap();
+        let id = allocation.media;
+        let mut grant = producer.open_handoff_writer(id).unwrap();
+        let (source, _, _) = grant.files();
+        source.write_all(b"source").unwrap();
+        source.sync_all().unwrap();
+        drop(grant);
+
+        // Inject at the existing storage acceptance boundary. Playability is
+        // exercised with generated media through the recorder integration test.
+        let mut handoff = producer.begin_handoff(id).unwrap();
+        let mut output = handoff.reset_output().unwrap();
+        output.write_all(b"verified").unwrap();
+        output.sync_all().unwrap();
+        drop(output);
+        let file = handoff.output().unwrap();
+        let digest = handoff.output_digest(&file, 8).unwrap();
+        handoff
+            .save_outcome(&file, 8, 0..1, 1, now, digest)
+            .unwrap();
+        drop(handoff);
+
+        let mut store = storage.into_inner().unwrap();
+        let mut media = store.get(id, "writing").unwrap();
+        media.validated_bytes = Some(8);
+        store.accept_publication(&media, now, &[]).unwrap();
+        let job = job_for(&store, id, ROUTE);
+        store.fail_preview(allocation.part.incident).unwrap();
+        match interruption {
+            Interruption::ShortBeforeLink => fs::OpenOptions::new()
+                .write(true)
+                .open(store.output_path(id))
+                .unwrap()
+                .set_len(3)
+                .unwrap(),
+            Interruption::ShortAfterLink => store.unlink = shorten_after_link,
+            Interruption::ReplaceAfterFileRun => {
+                let ready = store.ready_path(&media);
+                fs::hard_link(store.output_path(id), ready.with_extension("alias")).unwrap();
+            }
+            Interruption::BeforeReady
+            | Interruption::ShortAfterFileRun
+            | Interruption::RenameAfterFileRun => {}
+        }
+        let transition = store
+            .prepare_maintenance_file(FileCandidate::Publication(id), now)
+            .unwrap();
+        let result = transition.run();
+        if matches!(interruption, Interruption::BeforeReady) {
+            assert_eq!(result, Ok(8));
+            // The namespace is durable and staging is gone. Simulate exit
+            // before the database phase and pool cleanup are committed.
+            drop(transition);
+            drop(store);
+            let mut store = fixture.open();
+            assert!(store.pending_recovery_after(None).unwrap().is_empty());
+            assert_eq!(job_for(&store, id, ROUTE), job);
+            assert!(store.begin_delivery(job, now).is_ok());
+            continue;
+        }
+        let ready_path = store.ready_path(&media);
+        match interruption {
+            Interruption::ShortAfterFileRun => {
+                assert_eq!(result, Ok(8));
+                // The file worker finished before the owner can commit readiness.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&ready_path)
+                    .unwrap()
+                    .set_len(3)
+                    .unwrap();
+            }
+            Interruption::RenameAfterFileRun => {
+                assert_eq!(result, Ok(8));
+                let moved = ready_path.with_extension("moved");
+                fs::rename(&ready_path, &moved).unwrap();
+                assert_eq!(fs::read(moved).unwrap(), b"verified");
+            }
+            Interruption::ReplaceAfterFileRun => {
+                assert_eq!(result, Ok(8));
+                let foreign = ready_path.with_extension("foreign");
+                fs::write(&foreign, b"foreign!").unwrap();
+                fs::rename(foreign, &ready_path).unwrap();
+                assert_eq!(
+                    fs::read(ready_path.with_extension("alias")).unwrap(),
+                    b"verified"
+                );
+            }
+            _ => assert_eq!(result, Err(MediaError::File)),
+        }
+        assert!(store.finish_maintenance_file(&transition, result).is_none());
+        assert!(
+            store
+                .automatic_jobs_after_at(id, None, now)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.begin_delivery(job, now).err(),
+            Some(MediaError::Unavailable)
+        );
+        assert_eq!(
+            store.ready_path(&media).exists(),
+            matches!(
+                interruption,
+                Interruption::ShortAfterLink
+                    | Interruption::ShortAfterFileRun
+                    | Interruption::ReplaceAfterFileRun
+            )
+        );
+        drop(transition);
+        drop(store);
+        let mut store = fixture.open();
+        assert_eq!(
+            store.pending_recovery_after(None).unwrap(),
+            [(id, RecoveryTransition::Publication)]
+        );
+        assert!(
+            store
+                .automatic_jobs_after_at(id, None, now)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.begin_delivery(job, now).err(),
+            Some(MediaError::Unavailable)
+        );
+    }
+}

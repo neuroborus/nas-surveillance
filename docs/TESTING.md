@@ -62,9 +62,9 @@ Run `CARGO_NET_OFFLINE=true just check-media` at Runner FINALIZE for capture,
 recording and video preparation changes. It requires FFmpeg and FFprobe on
 Linux. FFmpeg must support lavfi synthetic video and audio sources,
 `-readrate_initial_burst`, libx264 and native AAC encoding, H.264 and AAC
-decoding, MPEG-TS and ADTS streams, and raw grayscale and PCM output. Missing
-required tools block the media gate. The regular workspace gate leaves media
-cases ignored and requires neither tool.
+decoding, MPEG-TS and ADTS streams, the seekable `fd` protocol, and raw
+grayscale and PCM output. Missing required tools block the media gate.
+The regular workspace gate leaves media cases ignored and requires neither tool.
 
 The gate runs the ignored `camera::tests::v4l2_` unit regressions before the
 capture and recording suites. Generated absolute timestamps drive the
@@ -402,6 +402,32 @@ integration passed repository validation, formatting, Clippy, Rustdoc and
 238 tests, including populated v7 migration and stalled-I/O receipt settlement.
 Deployment-identity mount acceptance remains assigned to the supervising
 operator.
+
+Focused v9 development tests with Rust 1.100.1 passed recording-grant,
+scheduler, fresh-schema migration and mux input-error regressions. Storage
+fixtures cover populated v8 standalone replay, exact-headroom reset,
+substituted claims, confirmed input failure and prefix mismatch, and recovery
+after a transient read error. Replacement cases cover durable intent before
+unlink, interrupted creation before claim registration, exhaustion, and an
+equal-length destination linked to the old inode. Repeated quota failures
+keep the same replacement name available. The live owner retries directory
+sync and claim registration on the same inode. A live unregistered inode
+with an extra hard link is skipped and both entries are preserved.
+Maintenance fences accepted output shortened, renamed or replaced after the
+file run succeeds, and startup replay recovers completed staging cleanup.
+
+The generated archive fixture with FFmpeg and FFprobe 6.1.1 decoded sealed
+A/V and interrupted video-only media through the recorder and storage entry
+points. It covered a torn seal, pending source and journal sync, interrupted
+reset, repeated pressure followed by publication of the same recording,
+and an occupied destination. Before acceptance, reopen reused the intact
+validated binding and rebuilt a separately edited same-length output. After
+acceptance, replay retained the binding and stable route jobs.
+
+The v9 Native workspace gate with Rust 1.100.1 passed repository validation,
+formatting, Clippy, Rustdoc and 251 tests. The Native synthetic media gate
+passed all 35 fixtures with FFmpeg and FFprobe 6.1.1, including 3 V4L2 timing,
+8 capture, 12 recording and 12 transfer tests.
 
 Automatic delivery readiness fixtures migrate a populated v3 database and
 verify intent, history, file claims, accounting, job identities and terminal

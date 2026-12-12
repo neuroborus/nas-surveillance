@@ -268,7 +268,8 @@ impl<'a> Selection<'a> {
 pub(super) enum WriteError {
     Full(Option<i64>),
     Invalid,
-    Io,
+    Io(io::Error),
+    Input(io::Error),
     Timeout,
 }
 
@@ -282,8 +283,8 @@ impl WriteError {
 }
 
 impl From<io::Error> for WriteError {
-    fn from(_: io::Error) -> Self {
-        Self::Io
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
     }
 }
 
@@ -304,6 +305,7 @@ pub(super) struct TrackSamples {
 /// compressed payloads and keep only the bounds and count for each track.
 pub(super) fn sample_tables(mut file: File, deadline: Instant) -> io::Result<[TrackSamples; 2]> {
     let len = file.metadata()?.len();
+    file.rewind()?;
     let mut position = 0;
     for kind in [b"ftyp", b"moov"] {
         position += u64::from(read_box_header(&mut file, kind)?);
@@ -408,14 +410,14 @@ fn read_sample_run(
     Ok(payload)
 }
 
-struct Output {
-    file: File,
+struct Output<W> {
+    file: W,
     remaining: u64,
     deadline: Instant,
     sequence: u32,
 }
 
-impl Output {
+impl<W: Write> Output<W> {
     fn append(&mut self, data: &[u8]) -> Result<()> {
         if Instant::now() >= self.deadline {
             return Err(WriteError::Timeout);
@@ -515,19 +517,21 @@ struct VideoData {
     pps: Vec<u8>,
 }
 
-fn read_video(media: &mut File, unit: Unit<'_>) -> Result<VideoData> {
+fn read_video(media: &mut (impl Read + Seek), unit: Unit<'_>) -> Result<VideoData> {
     let fragment = unit.fragment;
     let Format::Video { fps, .. } = fragment.format else {
         unreachable!()
     };
-    media.seek(SeekFrom::Start(fragment.offset))?;
+    media
+        .seek(SeekFrom::Start(fragment.offset))
+        .map_err(WriteError::Input)?;
     let mut packets = media.take(fragment.bytes);
     let mut output = VideoData::default();
     let mut picture = Vec::new();
     let mut bytes = [0; TS_SIZE];
     let mut started = false;
     while packets.limit() > 0 && output.samples.len() < unit.count as usize {
-        packets.read_exact(&mut bytes)?;
+        packets.read_exact(&mut bytes).map_err(WriteError::Input)?;
         let packet = Packet::parse(&bytes).ok_or(WriteError::Invalid)?;
         if packet.pid != STREAM_PID || packet.payload.is_empty() {
             continue;
@@ -612,14 +616,22 @@ impl VideoData {
     }
 }
 
-fn read_audio(media: &mut File, units: &[Unit<'_>], rate: u32) -> Result<(Vec<Sample>, Vec<u8>)> {
+fn read_audio(
+    media: &mut (impl Read + Seek),
+    units: &[Unit<'_>],
+    rate: u32,
+) -> Result<(Vec<Sample>, Vec<u8>)> {
     let mut samples = Vec::with_capacity(units.len());
     let mut data = Vec::new();
     let mut buffer = [0u8; 8191];
     for unit in units {
         let size = unit.fragment.bytes as usize;
-        media.seek(SeekFrom::Start(unit.fragment.offset))?;
-        media.read_exact(&mut buffer[..size])?;
+        media
+            .seek(SeekFrom::Start(unit.fragment.offset))
+            .map_err(WriteError::Input)?;
+        media
+            .read_exact(&mut buffer[..size])
+            .map_err(WriteError::Input)?;
         if adts_length(&buffer[..size], rate) != Some(size) {
             return Err(WriteError::Invalid);
         }
@@ -783,8 +795,8 @@ impl Track<'_> {
 
 pub(super) fn write(
     selection: &Selection<'_>,
-    media: &mut File,
-    file: File,
+    media: &mut (impl Read + Seek),
+    file: impl Write,
     bytes: u64,
     deadline: Instant,
 ) -> Result<()> {
@@ -912,13 +924,63 @@ pub(super) fn write(
             audio = rest;
         }
     }
-    output.file.sync_all()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mux_preserves_input_seek_and_read_errors() {
+        struct BrokenInput {
+            fail_seek: bool,
+        }
+
+        impl Read for BrokenInput {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+
+        impl Seek for BrokenInput {
+            fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+                if self.fail_seek {
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+
+        let fragments = [Fragment {
+            offset: 0,
+            bytes: TS_SIZE as u64,
+            generation: 1,
+            start: 0,
+            end: NS,
+            coverage: 0..NS,
+            format: Format::Video {
+                width: 160,
+                height: 90,
+                fps: 1,
+                frames: 1,
+            },
+        }];
+        let selection = Selection::new(&fragments, &(0..NS), NS, NS).unwrap();
+        for fail_seek in [false, true] {
+            let result = write(
+                &selection,
+                &mut BrokenInput { fail_seek },
+                io::sink(),
+                4096,
+                Instant::now() + std::time::Duration::from_secs(1),
+            );
+            assert!(
+                matches!(result, Err(WriteError::Input(error)) if error.raw_os_error() == Some(libc::EIO))
+            );
+        }
+    }
 
     #[test]
     fn cap_counts_leading_audio_and_the_verified_gop_tail_at_one_hour() {

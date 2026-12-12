@@ -27,6 +27,7 @@ pub use media::{
     RecordingLimits, RecordingStart, RecordingState, RecoveryFailure, RecoveryTransition,
     TransferReservation, TransferWriter, UploadLease, WriteGrant,
 };
+pub(crate) use media::{HandoffInputs, ValidatedOutput};
 pub use preflight::{PreflightError, PreflightFailure, StoragePreflight, StorageRole};
 
 const DATABASE_NAME: &std::ffi::CStr = c"surveillance.db";
@@ -58,6 +59,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("storage/delivery_checkpoints.sql"),
     include_str!("storage/delivery_scheduler.sql"),
     include_str!("storage/recording_grants.sql"),
+    include_str!("storage/recording_handoff.sql"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +108,12 @@ impl IncidentId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EventPartId(i64);
+
+impl EventPartId {
+    pub(crate) fn get(self) -> i64 {
+        self.0
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Incident {
