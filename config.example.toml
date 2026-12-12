@@ -76,8 +76,10 @@ retry_max_seconds = 900
 attempt_timeout_seconds = 120
 
 [authorization]
-# Enter verified numeric sender/chat pairs separately from delivery routes.
-# Illustrative only: control = [{ actor = 1001, route = 2001 }]
+# Replace the empty list with verified numeric pairs. Use the Telegram user_id
+# for actor and the private control chat_id for route.
+# control = [{ actor = 1001, route = 2001 }]
 control = []
-# Illustrative only: delivery_routes = [2001]
+# Enter each verified private destination chat_id in the separate delivery list.
+# delivery_routes = [3001]
 delivery_routes = []

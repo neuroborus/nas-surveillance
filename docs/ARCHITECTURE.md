@@ -34,11 +34,11 @@ private-chat identifiers. The adapter verifies chat privacy, control checks
 exact pairs, and delivery-route eligibility covers automatic media and notices.
 See the [reviewed requirements](product/REQUIREMENTS.md#configuration-interpretations).
 
-Export exactly one of `TELEGRAM_BOT_TOKEN` and `TELEGRAM_BOT_TOKEN_FILE` from
-[.env.example](../.env.example). An absolute token file must be regular,
-readable at mode `0400` or `0600` and held under administrator-controlled
-parents. The loader rejects final symlinks, accepts one trailing line ending
-and redacts inputs and errors. Rotate credentials through deployment.
+For direct binary startup, export exactly one of `TELEGRAM_BOT_TOKEN` and
+`TELEGRAM_BOT_TOKEN_FILE` in the protected environment. Use an absolute regular
+file readable at mode `0400` or `0600` under administrator-controlled parents.
+The loader rejects final symlinks, accepts one trailing line ending and redacts
+inputs and errors. Rotate credentials through deployment.
 
 `StartupConfig::load` bounds configuration and secret reads, rejects unknown
 keys and validates path and budget relationships. Linux open flags reject

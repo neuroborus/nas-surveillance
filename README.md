@@ -39,3 +39,25 @@ Application performance measurements are pending.
 Run `CARGO_NET_OFFLINE=true just check` with the
 [local gate prerequisites](docs/TESTING.md#local-gates) installed. The
 [synthetic media gate](docs/TESTING.md#synthetic-media-gate) runs separately.
+
+## Telegram setup
+
+For Compose, use [.env.example](.env.example) to set the host token file path.
+Replace the example path with an absolute path to your protected token file.
+[Compose file and permission requirements](docs/DEVELOPMENT.md#release-package-assets)
+
+```dotenv
+SURVEILLANCE_TOKEN_FILE=/etc/nas-surveillance/secrets/telegram_bot_token
+```
+
+Copy [config.example.toml](config.example.toml) to a private configuration file.
+Under `[authorization]`, set `actor` to the Telegram `user_id` and `route` to
+the private control `chat_id`. Add each private destination `chat_id` to
+`delivery_routes`. Both lists start empty and must be populated before startup.
+Replace these synthetic values with verified IDs in your private copy.
+
+```toml
+[authorization]
+control = [{ actor = 1001, route = 2001 }]
+delivery_routes = [3001]
+```
