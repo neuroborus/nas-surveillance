@@ -795,14 +795,14 @@ pins keep staging charged until checked custody or durable disposition.
 The live worker assembles a verified source and journal pair on spool, credits
 any funded successor allowance, and converts its producer grant once.
 
-The recorder cuts at verified closed GOPs, assigns whole AAC packets and caps the
-full A/V span. The fixed stop survives seal and retry.
-One cut interval stays in byte-bounded history through a deferred slot wait
-and successor claim retries. The successor resumes the incident at the committed
-floor. Publication frees the writer slot and retains the prefix charge through
-expiry until disposition. The publisher resumes service writers after startup.
-Pair descriptors close before unlink, sync and charge release. Shutdown preserves
-guarded checkpoints and gives pending stop writes bounded retries on SQLite contention.
+The recorder cuts at verified closed GOPs, assigns whole AAC packets and caps the full A/V span.
+The fixed stop survives seal and retry. History expiration preserves disjoint cut intervals under one
+byte cap. Service ingress passes one cut interval through slot and claim retries. Successors resume
+at the committed floor. Handoff preparation rechecks cancellation and prefix paths after acquiring the SQLite write lock.
+Publication frees the writer slot and retains prefix charges through expiry until disposition.
+The publisher resumes service writers after startup. Pair descriptors close before unlink, sync
+and charge release. Shutdown preserves guarded checkpoints and retries pending stop writes
+within a bounded window on SQLite contention.
 [Publication coverage](TESTING.md#synthetic-media-gate) ·
 [Owned preview fixtures and source receipts](TESTING.md#bounded-startup-replay)
 

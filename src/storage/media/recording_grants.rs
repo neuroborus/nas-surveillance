@@ -2171,6 +2171,47 @@ impl<'a> MediaProducer<'a> {
         parent: ArchiveParent,
         checked: Option<&HashProgress>,
     ) -> Result<(), MediaError> {
+        self.prepare_rollover_bound(parent, |prefix| prefix.bind_entries(checked), &|| Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_rollover_turn(
+        &self,
+        parent: ArchiveParent,
+        checked: &mut HandoffVerification,
+        budget: &mut u64,
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        self.prepare_rollover_bound(
+            parent,
+            |prefix| {
+                let source = FileIo::open(&prefix.source)?.ok_or(MediaError::File)?;
+                let journal = FileIo::open(&prefix.journal)?.ok_or(MediaError::File)?;
+                let verified = checked.prefix.verify(
+                    &source,
+                    Some(&journal),
+                    prefix.ends,
+                    &prefix.digest,
+                    budget,
+                    check,
+                );
+                check()?;
+                if !verified? {
+                    return Err(MediaError::File);
+                }
+                prefix.bind_entries(Some(&checked.prefix))
+            },
+            check,
+        )
+    }
+
+    fn prepare_rollover_bound(
+        &self,
+        parent: ArchiveParent,
+        bind: impl FnOnce(&mut BoundPrefix) -> Result<(), MediaError>,
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        check()?;
         if !(0..i64::MAX / 2).contains(&parent.cut) {
             return Err(MediaError::Unavailable);
         }
@@ -2216,9 +2257,15 @@ impl<'a> MediaProducer<'a> {
             }
             Ok((media, prefix))
         })?;
-        prefix.bind_entries(checked)?;
+        bind(&mut prefix)?;
         owner.access(|store| {
-            let tx = store.storage.db.transaction()?;
+            check()?;
+            let tx = store
+                .storage
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            check()?;
+            prefix.check_paths()?;
             let changed = tx.execute(
                 "INSERT INTO recording_rollovers(parent, source_claim, journal_claim,
                      source_end, journal_end, digest, cut_ns, output_limit,
@@ -5329,6 +5376,130 @@ pub(super) mod tests {
             );
             assert_ledger(&storage.lock().unwrap());
         }
+    }
+
+    #[test]
+    fn preview_link_verification_yields_cancels_and_survives_write_contention() {
+        thread_local! {
+            static ON_BUSY: Cell<Option<Box<dyn FnOnce() -> bool>>> = const { Cell::new(None) };
+            static WAITED: Cell<bool> = const { Cell::new(false) };
+        }
+
+        const TURN: u64 = 8 * 1024 * 1024;
+        let fixture = Fixture::new();
+        let settings = crate::config::Settings::parse(
+            &fixture.settings_text("delivery_routes = [2001]").replace(
+                "max_archive_bytes = 1048576",
+                "max_archive_bytes = 33554432",
+            ),
+        )
+        .unwrap();
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let allocation = producer
+            .reserve_handoff(
+                FIRST,
+                RecordingLimits {
+                    source: TURN + 1,
+                    ..PRODUCTION_LIMITS
+                },
+                1,
+            )
+            .unwrap();
+        let mut grant = producer.open_handoff_writer(allocation.media).unwrap();
+        let (source, _, journal) = grant.files();
+        source.write_all(&vec![7; (TURN + 1) as usize]).unwrap();
+        source.sync_all().unwrap();
+        journal.write_all(b"checkpoint").unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        drop(grant);
+
+        let parent = ArchiveParent {
+            allocation,
+            cut: 900_000_000,
+        };
+        let busy = Err(MediaError::State(StorageError::Busy));
+        let mut progress = HandoffVerification::default();
+        let mut budget = TURN;
+        assert_eq!(
+            producer.prepare_rollover_turn(parent, &mut progress, &mut budget, &|| Ok(())),
+            busy
+        );
+        assert_eq!(budget, 0);
+        assert_eq!(progress.prefix.hashes.source_end, TURN);
+        assert!(producer.rollover(allocation.media).unwrap().is_none());
+
+        let checks = Cell::new(0);
+        let mut budget = TURN;
+        assert_eq!(
+            producer.prepare_rollover_turn(parent, &mut progress, &mut budget, &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() >= 2 {
+                    Err(MediaError::Unavailable)
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(MediaError::Unavailable)
+        );
+        assert_eq!(progress.prefix.hashes.source_end, TURN);
+        assert!(producer.rollover(allocation.media).unwrap().is_none());
+
+        let other = Storage::open(&settings).unwrap();
+        other.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut budget = TURN;
+        assert_eq!(
+            producer.prepare_rollover_turn(parent, &mut progress, &mut budget, &|| Ok(())),
+            busy
+        );
+        assert_eq!(budget, TURN - 11);
+        assert!(producer.rollover(allocation.media).unwrap().is_none());
+        other.db.execute_batch("ROLLBACK").unwrap();
+
+        let journal = storage.lock().unwrap().journal_path(allocation.media);
+        let alias = journal.with_extension("alias");
+        storage.lock().unwrap().set_test_busy_handler(|_| {
+            ON_BUSY.take().is_some_and(|release| {
+                let released = release();
+                WAITED.set(released);
+                released
+            })
+        });
+        for change_path in [false, true] {
+            let other = Storage::open(&settings).unwrap();
+            other.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let paths = change_path.then(|| (journal.clone(), alias.clone()));
+            WAITED.set(false);
+            ON_BUSY.set(Some(Box::new(move || {
+                // Change eligibility while SQLite is waiting for the writer.
+                let changed =
+                    paths.is_none_or(|(journal, alias)| fs::hard_link(journal, alias).is_ok());
+                let released = other.db.execute_batch("ROLLBACK").is_ok();
+                changed && released
+            })));
+            let mut budget = 0;
+            assert_eq!(
+                producer.prepare_rollover_turn(parent, &mut progress, &mut budget, &|| {
+                    if !change_path && WAITED.get() {
+                        return Err(MediaError::Unavailable);
+                    }
+                    Ok(())
+                }),
+                Err(MediaError::Unavailable)
+            );
+            assert!(WAITED.get());
+            assert!(producer.rollover(allocation.media).unwrap().is_none());
+        }
+        fs::remove_file(alias).unwrap();
+        let mut budget = TURN + 11;
+        producer
+            .prepare_rollover_turn(parent, &mut progress, &mut budget, &|| Ok(()))
+            .unwrap();
+        assert_eq!(
+            producer.rollover(allocation.media).unwrap().unwrap().cut,
+            parent.cut
+        );
     }
 
     #[test]

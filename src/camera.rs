@@ -337,6 +337,18 @@ impl MediaLease {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn history_fixture(at: Duration) -> Self {
+        let mut lease = Self::empty_fixture();
+        let at = i64::try_from(at.as_nanos()).unwrap();
+        lease.info.timing.presentation_ns = at;
+        lease.info.timing.decode_ns = at;
+        lease.info.timing.playable_duration = Duration::from_secs(1);
+        lease.info.bytes = 1;
+        lease.scratch_bytes = 1;
+        lease
+    }
+
     pub fn info(&self) -> UnitInfo {
         self.info
     }

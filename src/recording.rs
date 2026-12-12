@@ -144,8 +144,9 @@ impl RecordingMonitor {
     ) {
         let now = ns(now);
         if !interrupted {
+            let boundaries = rollover_boundary.map_or(&[][..], std::slice::from_ref);
             self.history
-                .expire_with_boundary(now, rollover_boundary, &mut Vec::new());
+                .expire_with_boundaries(now, boundaries, &mut Vec::new());
         }
         self.history.advance(now, interrupted);
     }
@@ -434,23 +435,25 @@ impl History {
     }
 
     fn expire(&mut self, now: i64, losses: &mut Vec<CoverageLoss>) {
-        self.expire_with_boundary(now, None, losses);
+        self.expire_with_boundaries(now, &[], losses);
     }
 
-    fn expire_with_boundary(
+    fn expire_with_boundaries(
         &mut self,
         now: i64,
-        boundary: Option<&Range<i64>>,
+        boundaries: &[Range<i64>],
         losses: &mut Vec<CoverageLoss>,
     ) {
         let cutoff = now - self.history_ns;
-        if let Some(window) = boundary.filter(|window| window.start < cutoff) {
+        if boundaries.iter().any(|window| window.start < cutoff) {
             for track in &mut self.tracks {
                 track.retain(|unit| {
                     let info = unit.lease.info();
                     let end = playable_end(info);
                     let keep = end > cutoff
-                        || (end > window.start && info.timing.presentation_ns < window.end);
+                        || boundaries.iter().any(|window| {
+                            end > window.start && info.timing.presentation_ns < window.end
+                        });
                     if !keep {
                         self.bytes -= unit.lease.scratch_bytes();
                         losses.push(CoverageLoss {
@@ -600,6 +603,42 @@ mod tests {
             observe(6700, 2, vec![0; 16]).transition,
             Some(Transition::Activated)
         );
+    }
+
+    #[test]
+    fn history_retains_disjoint_preview_and_rollover_boundaries_within_budget() {
+        let second = Duration::from_secs(1);
+        let mut history = History::new(second, Duration::ZERO, Duration::ZERO, false, 3);
+        let mut losses = Vec::new();
+        for at in [1, 3, 5] {
+            let at = at * second;
+            history.retain(MediaLease::history_fixture(at), ns(at), &mut losses);
+        }
+        let preview = ns(second)..ns(2 * second);
+        let rollover = ns(5 * second)..ns(6 * second);
+        history.expire_with_boundaries(
+            ns(8 * second),
+            &[preview.clone(), rollover.clone()],
+            &mut losses,
+        );
+        assert_eq!(losses.len(), 1);
+        assert_eq!(losses[0].reason, LossReason::HistoryExpired);
+        assert_eq!(losses[0].unit.timing.presentation_ns, ns(3 * second));
+        assert_eq!(history.bytes, 2);
+
+        for at in [8, 9] {
+            let at = at * second;
+            history.retain(MediaLease::history_fixture(at), ns(at), &mut losses);
+        }
+        assert_eq!(losses.len(), 2);
+        assert_eq!(losses[1].reason, LossReason::HistoryBytes);
+        assert_eq!(losses[1].unit.timing.presentation_ns, preview.start);
+        assert_eq!(history.bytes, history.limit);
+
+        history.expire_with_boundaries(ns(11 * second), &[rollover], &mut losses);
+        assert_eq!(history.bytes, 1);
+        history.expire(ns(11 * second), &mut losses);
+        assert_eq!(history.bytes, 0);
     }
 
     #[test]
