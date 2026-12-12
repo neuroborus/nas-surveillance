@@ -26,8 +26,7 @@ pub(super) fn unnamed(directory: &File) -> io::Result<File> {
     unnamed_file(directory, libc::O_EXCL)
 }
 
-#[cfg(test)]
-pub(super) fn assembly_file(directory: &File) -> io::Result<File> {
+pub(crate) fn assembly_file(directory: &File) -> io::Result<File> {
     unnamed_file(directory, 0)
 }
 

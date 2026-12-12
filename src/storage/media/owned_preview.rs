@@ -16,6 +16,8 @@ use crate::{
     },
 };
 
+pub(super) mod live;
+
 /// Selects whether archive staging contributes to the declared preview window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewCustody {
@@ -151,6 +153,9 @@ struct Declaration {
     part: EventPart,
     closed_ns: Option<i64>,
     grace_ms: Option<i64>,
+    interrupted: bool,
+    pair_attempt: u8,
+    audio_at_close: Option<bool>,
     input: Option<CheckedInput>,
     source_identity: Option<Vec<u8>>,
     journal_identity: Option<Vec<u8>>,
@@ -348,7 +353,8 @@ impl MediaStorage {
                 "SELECT first_part, epoch, trigger_ns, end_ns, clock_ns, clock_ms, source_limit,
                     journal_limit, output_limit, custody, closed_ns, input_digest, input_source_end,
                     input_journal_start, input_journal_end, input_end_ns, input_interrupted,
-                    input_source_identity, input_journal_identity, capture_generation, grace_ms, capture_audio
+                    input_source_identity, input_journal_identity, capture_generation, grace_ms, capture_audio,
+                    interrupted, pair_attempt, audio_at_close
              FROM owned_preview_requests WHERE incident = ?",
                 [incident.0],
                 |row| {
@@ -389,6 +395,9 @@ impl MediaStorage {
                         },
                         closed_ns: row.get(10)?,
                         grace_ms: row.get(20)?,
+                        interrupted: row.get(22)?,
+                        pair_attempt: row.get(23)?,
+                        audio_at_close: row.get(24)?,
                         input,
                         source_identity: row.get(17)?,
                         journal_identity: row.get(18)?,
@@ -567,7 +576,14 @@ impl MediaProducer<'_> {
         deadline: Instant,
         cancel: &AtomicBool,
     ) -> Result<MediaId, MediaError> {
-        Owner::Shared(self.storage).produce_preview(incident, input, now_ms, deadline, cancel)
+        Owner::Shared(self.storage).produce_preview(
+            incident,
+            input,
+            PreviewClock::new(now_ms),
+            deadline,
+            cancel,
+            false,
+        )
     }
 }
 
@@ -576,14 +592,14 @@ impl Owner<'_> {
         &mut self,
         incident: IncidentId,
         input: Option<OwnedPreviewInput<'_>>,
-        now: i64,
+        clock: PreviewClock,
         deadline: Instant,
         cancel: &AtomicBool,
+        live: bool,
     ) -> Result<MediaId, MediaError> {
-        if now < 0 {
+        if clock.initial_ms < 0 {
             return Err(MediaError::Unavailable);
         }
-        let clock = PreviewClock::new(now);
         let terminal = Arc::new(AtomicBool::new(false));
         let cancelled = || cancel.load(Ordering::Acquire) || terminal.load(Ordering::Acquire);
         let (declaration, allocation, observe_identity) = self.access(|store| {
@@ -596,7 +612,7 @@ impl Owner<'_> {
                 store.observe_identity,
             ))
         })?;
-        if matches!(declaration.request.custody, PreviewCustody::Live { .. }) {
+        if matches!(declaration.request.custody, PreviewCustody::Live { .. }) != live {
             return Err(MediaError::Unavailable);
         }
         if let Some((id, phase)) = &allocation
@@ -617,7 +633,9 @@ impl Owner<'_> {
                     return Err(MediaError::Unavailable);
                 }
                 check_progress(deadline, &cancelled)?;
-                let checked = match check_input(input) {
+                let verified = check_input(input, &|| check_progress(deadline, &cancelled));
+                check_progress(deadline, &cancelled)?;
+                let checked = match verified {
                     Ok(checked) => checked,
                     Err(PrepareError::Failed(PreviewFailure::NoPlayablePrefix))
                         if declaration.closed_ns.is_some() && allocation.is_none() =>
@@ -661,7 +679,15 @@ impl Owner<'_> {
         };
         let (id, phase) = match allocation {
             Some(allocation) => allocation,
-            None if input.is_some() => (self.admit_preview(request, clock)?, "writing".into()),
+            None if input.is_some() => {
+                let id = if live {
+                    self.access(|store| store.convert_live_preview(request, clock))?
+                        .ok_or(MediaError::Unavailable)?
+                } else {
+                    self.admit_preview(request, clock)?
+                };
+                (id, "writing".into())
+            }
             None => return Err(MediaError::Unavailable),
         };
         let mut turn = self.access(|store| {
@@ -702,7 +728,11 @@ impl Owner<'_> {
                     Ok(())
                 })?;
             }
-            let Some((source, journal)) = turn.checked_files(&checked)? else {
+            let files = checked_files(&turn.file.io, &checked, &|| {
+                check_progress(deadline, &cancelled)
+            });
+            check_progress(deadline, &cancelled)?;
+            let Some((source, journal)) = files? else {
                 // A missing checked copy can be supplied again by its keeper.
                 self.access(|store| {
                     store.storage.db.execute("UPDATE media SET replay_source_bytes = NULL, replay_journal_bytes = NULL WHERE id = ?", [id.0])?;
@@ -742,6 +772,7 @@ impl Owner<'_> {
             self.access(|store| {
                 store.eligible_owned_preview(incident, clock.now())?;
                 let closed_ms = declaration.request.wall_time(checked.end_ns)?;
+                check_progress(deadline, &cancelled)?;
                 store.accept_owned_publication(&turn.file.media, closed_ms, &verified)?;
                 turn.refresh(store, "publishing")
             })?;
@@ -752,6 +783,7 @@ impl Owner<'_> {
             .run_checked(&|| check_progress(deadline, &cancelled))?;
         let cleanup = self.access(|store| {
             store.eligible_owned_preview(incident, clock.now())?;
+            check_progress(deadline, &cancelled)?;
             store.finish_file_transition(&turn.file, size)
         })?;
         cleanup.run()?;
@@ -975,10 +1007,6 @@ impl PreviewTurn {
         Ok(())
     }
 
-    fn checked_files(&self, checked: &CheckedInput) -> Result<Option<(File, File)>, MediaError> {
-        checked_files(&self.file.io, checked, &|| Ok(()))
-    }
-
     fn encode(
         &self,
         request: Request,
@@ -1111,7 +1139,10 @@ fn writable_claim(claim: &SourceClaim) -> Result<File, MediaError> {
     Ok(file)
 }
 
-fn check_input(input: &OwnedPreviewInput<'_>) -> Result<CheckedInput, PrepareError> {
+fn check_input(
+    input: &OwnedPreviewInput<'_>,
+    check: &impl Fn() -> Result<(), MediaError>,
+) -> Result<CheckedInput, PrepareError> {
     let request = input.request;
     let end = input.coverage_end_ns;
     let records = &input.journal_records;
@@ -1132,7 +1163,7 @@ fn check_input(input: &OwnedPreviewInput<'_>) -> Result<CheckedInput, PrepareErr
         input.journal,
         input.source_end,
         records.end,
-        &|| Ok(()),
+        check,
     )?
     .to_vec();
     engine::check_coverage(

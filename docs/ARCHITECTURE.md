@@ -9,7 +9,7 @@ and Ubuntu runtime with non-root Compose and scoped mounts.
 The synthetic driver is callable in process. The executable and HOST acceptance are pending.
 Schema v12 adds live-preview metadata after v11 production rollover.
 Hosted transfer workspaces share the checked spool budget. The checked runtime
-owns capture and rollover. Live early-preview production remains pending.
+owns capture and rollover. The live preview producer awaits runtime activation.
 [Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
@@ -788,12 +788,12 @@ any staging references, and acknowledges the outcome. The worker detaches
 the staging directory durably before reclaiming it. Cleanup can resume
 after a restart. Detached directories use a namespace outside the
 reservation name alphabet, so older reservations keep their original
-names. The descriptor preview engine uses the same checked owner and one
-spool grant for staged inputs, output and transient work. Synced staging
-cleanup and pool settlement precede ready offers. When a preview requires
-archive coverage, archive publication releases the writer slot while the
-files stay charged until checked custody or durable disposition. Exact live
-range pins also protect staging from retirement.
+names. The descriptor preview engine uses the same checked owner. One spool
+grant covers staged inputs, output and transient work through synced cleanup and
+settlement before ready offers. Archive publication frees the writer slot. Preview
+pins keep staging charged until checked custody or durable disposition.
+The live worker assembles a verified source and journal pair on spool, credits
+any funded successor allowance, and converts its producer grant once.
 
 The recorder cuts at verified closed GOPs, assigns whole AAC packets and caps the
 full A/V span. The fixed stop survives seal and retry.

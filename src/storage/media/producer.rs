@@ -473,6 +473,14 @@ impl PoolReservation {
         self.capture_credit.1 = 0;
     }
 
+    pub(super) fn commit_releasing(self, released: u64) -> Result<(), MediaError> {
+        if released != 0 {
+            self.space.lock().map_err(|_| MediaError::File)?.reserved -= u128::from(released);
+        }
+        self.commit();
+        Ok(())
+    }
+
     pub(super) fn reserve(
         space: &Arc<Mutex<WriteSpace>>,
         budget: &WriterBudget,

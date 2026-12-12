@@ -159,8 +159,8 @@ interval and unknown end, and decodes 15 frames. It retries at the validated
 temporary, rejects a mismatched cut and resumes cleanup after detachment.
 [Original publication](ARCHITECTURE.md#original-publication)
 
-Offline preview range fixtures verify held unnamed journals, checkpoint byte
-bounds, frame-aligned crops and AAC ownership across the committed cut.
+Range fixtures check held unnamed journals, checkpoint bounds, crop alignment and
+AAC ownership. Materialization checks exact saved pair bytes, grant reuse and one charge.
 
 The supervisor ran all 11 synthetic recording tests from the reviewed
 publication component `c2e4bae` in the official Ubuntu 26.04 container with

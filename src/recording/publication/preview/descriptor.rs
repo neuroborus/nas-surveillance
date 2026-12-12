@@ -361,34 +361,35 @@ fn read_fragments(
     Ok(prefix.fragments)
 }
 
-#[cfg(test)]
+pub(crate) use super::workspace::assembly_file;
+
 #[derive(Debug, PartialEq, Eq)]
-struct Contribution {
-    source: Range<u64>,
-    journal: Range<u64>,
-    coverage: Range<i64>,
-    records: Vec<u8>,
+pub(crate) struct Contribution {
+    pub source: Range<u64>,
+    pub journal: Range<u64>,
+    pub coverage: Range<i64>,
+    pub records: Vec<u8>,
 }
 
 /// Selects media ranges by parsing the journal of a guarded archive checkpoint.
-#[cfg(test)]
-struct Assembly {
+pub(crate) struct Assembly {
     units: Vec<(usize, super::super::Fragment, Range<u64>)>,
+    audio_end: Option<i64>,
     awaiting_handoff: std::collections::HashSet<(bool, u64, i64, i64)>,
     no_prefix_parts: std::collections::HashSet<usize>,
 }
 
-#[cfg(test)]
 impl Assembly {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             units: Vec::new(),
+            audio_end: None,
             awaiting_handoff: Default::default(),
             no_prefix_parts: Default::default(),
         }
     }
 
-    fn add(
+    pub(crate) fn add(
         &mut self,
         part: usize,
         checkpoint: (&File, (u64, u64)),
@@ -444,6 +445,12 @@ impl Assembly {
             let preroll = if fragment.video() {
                 0
             } else {
+                if owned {
+                    self.audio_end = Some(
+                        self.audio_end
+                            .map_or(fragment.end, |end| end.max(fragment.end)),
+                    );
+                }
                 // The AAC decoder uses one previous packet at the window edge.
                 2 * crate::encoding::AAC_SAMPLES * SECOND / 16_000
             };
@@ -482,7 +489,7 @@ impl Assembly {
         Ok(())
     }
 
-    fn bounds(&mut self, window: Range<i64>) -> Result<((u64, u64), i64), PrepareError> {
+    pub(crate) fn bounds(&mut self, window: Range<i64>) -> Result<((u64, u64), i64), PrepareError> {
         use super::super::mp4::PreviewVideo;
         self.units.sort_by_key(|(part, unit, _)| {
             (
@@ -511,7 +518,7 @@ impl Assembly {
         Ok((ends, coverage))
     }
 
-    fn contributions(&self, count: usize) -> Vec<Option<Contribution>> {
+    pub(crate) fn contributions(&self, count: usize) -> Vec<Option<Contribution>> {
         let mut result: Vec<Option<Contribution>> = (0..count).map(|_| None).collect();
         for (part, unit, journal) in &self.units {
             let source = unit.offset..unit.offset + unit.bytes;
@@ -546,6 +553,40 @@ impl Assembly {
         }
         result
     }
+
+    pub(crate) fn audio_end(&self) -> Option<i64> {
+        self.audio_end
+    }
+
+    pub(crate) fn copy(
+        &self,
+        sources: &[File],
+        mut source: &File,
+        mut journal: &File,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::{io::Write, os::unix::fs::FileExt};
+        let mut buffer = [0; 64 * 1024];
+        let mut offset = 0;
+        for (part, unit, _) in &self.units {
+            check()?;
+            let mut copied = 0;
+            while copied < unit.bytes {
+                check()?;
+                let count = (unit.bytes - copied).min(buffer.len() as u64) as usize;
+                sources[*part].read_exact_at(&mut buffer[..count], unit.offset + copied)?;
+                source.write_all(&buffer[..count])?;
+                copied += count as u64;
+            }
+            journal.write_all(unit.rebase_intent(offset).as_bytes())?;
+            writeln!(journal, "commit {offset}")?;
+            offset += unit.bytes;
+        }
+        check()?;
+        source.sync_all()?;
+        check()?;
+        journal.sync_all()
+    }
 }
 
 /// Verify the selector can cover the submitted window from this journal prefix.
@@ -576,7 +617,7 @@ pub(crate) fn check_coverage(
 mod assembly_tests {
     use std::io::Write;
 
-    use super::super::{super::tests::test_directory, workspace::assembly_file};
+    use super::super::super::tests::test_directory;
     use super::*;
 
     const HEADER: &str = "part 1 fixture\n";
@@ -714,6 +755,26 @@ mod assembly_tests {
         let claims = assembly.contributions(2);
         assert_eq!(claims[0].as_ref().unwrap().source, 0..1);
         assert_eq!(claims[1].as_ref().unwrap().source, 0..2);
+        assert_eq!(assembly.audio_end(), Some(1_044_000_000));
+        let parent_source = assembly_file(&directory).unwrap();
+        let successor_source = assembly_file(&directory).unwrap();
+        (&parent_source).write_all(b"ABC").unwrap();
+        (&successor_source).write_all(b"bc").unwrap();
+        let source = assembly_file(&directory).unwrap();
+        let journal = assembly_file(&directory).unwrap();
+        assembly
+            .copy(
+                &[parent_source, successor_source],
+                &source,
+                &journal,
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(alias(&source)).unwrap(), b"Abc");
+        let expected = format!(
+            "intent 0 1 1 {before}\ncommit 0\nintent 1 1 1 {packet}\ncommit 1\nintent 2 1 1 {after}\ncommit 2\n"
+        );
+        assert_eq!(std::fs::read_to_string(alias(&journal)).unwrap(), expected);
 
         let window = 0..2 * SECOND;
         let mut recovered = Assembly::new();
