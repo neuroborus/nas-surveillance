@@ -1680,6 +1680,7 @@ fn quiescence_deadline_revokes_a_stalled_read_before_reclaiming_scratch() {
 struct GeneratedSource {
     capture: CaptureSession,
     detector: TestSource,
+    use_capture_clock: bool,
 }
 
 impl SourceSession for GeneratedSource {
@@ -1688,7 +1689,11 @@ impl SourceSession for GeneratedSource {
     }
 
     fn elapsed(&self) -> Duration {
-        self.detector.elapsed()
+        if self.use_capture_clock {
+            self.capture.elapsed()
+        } else {
+            self.detector.elapsed()
+        }
     }
 
     fn video_publication_wait(&self) -> Duration {
@@ -1814,6 +1819,7 @@ fn shutdown_during_blocked_recorder(block_seal: bool) {
                 Ok(Box::new(GeneratedSource {
                     capture,
                     detector: detector.clone(),
+                    use_capture_clock: false,
                 }))
             }
         },
@@ -5671,6 +5677,7 @@ fn archived_fixture_with_input(
         Ok(Box::new(GeneratedSource {
             capture,
             detector: detector.clone(),
+            use_capture_clock: false,
         }))
     })
     .unwrap()
@@ -8880,45 +8887,126 @@ async fn match_live_preview_send(
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
 fn checked_runtime_live_preview_sends_while_previous_archive_is_stalled() {
+    run_checked_live_preview(LivePreviewCase::StalledArchive);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_assembles_several_short_parts_at_spool_minimum() {
+    run_checked_live_preview(LivePreviewCase::ShortParts);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_completes_competing_rollovers_at_spool_minimum() {
+    run_checked_live_preview(LivePreviewCase::CompetingParts);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_preserves_the_original_quiet_stop() {
+    run_checked_live_preview(LivePreviewCase::QuietTail);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_continues_after_quiet_one_slot_journal_pressure() {
+    run_checked_live_preview(LivePreviewCase::QuietPressure);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_defers_before_creating_the_input_pair() {
+    run_checked_live_preview(LivePreviewCase::Pressure);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LivePreviewCase {
+    StalledArchive,
+    ShortParts,
+    CompetingParts,
+    QuietTail,
+    QuietPressure,
+    Pressure,
+}
+
+const PREVIEW_MOTION_MS: u64 = 650;
+const PREVIEW_CONFIRM_MS: u64 = PREVIEW_MOTION_MS + 200;
+const PREVIEW_TRIGGER_NS: i64 = PREVIEW_CONFIRM_MS as i64 * 1_000_000;
+const PREVIEW_END_NS: i64 = PREVIEW_TRIGGER_NS + 5_000_000_000;
+
+fn run_checked_live_preview(case: LivePreviewCase) {
     use crate::{
         service::runtime::{CheckedArchiveRuntime as ArchiveRuntime, StartupCancellation},
+        storage::MediaError,
         telegram::runtime::HostedClient,
         telegram::tests::{async_response, lookup_client, use_storage_policy, with_mock_send},
     };
 
     let _capture = real_time_archive_fixture();
     let fixture = Fixture::new();
-    let settings = || {
-        Settings::parse(
-            &fixture
-                .archive_settings_text(true, "2001", 30, 2)
-                .replace("output_fps = 10", "output_fps = 15")
-                .replace("quiet_seconds = 1", "quiet_seconds = 10"),
-        )
-        .unwrap()
+    let quiet_pressure = case == LivePreviewCase::QuietPressure;
+    let quiet = case == LivePreviewCase::QuietTail || quiet_pressure;
+    let competing = case == LivePreviewCase::CompetingParts;
+    let short = case == LivePreviewCase::ShortParts;
+    let stalled = case == LivePreviewCase::StalledArchive;
+    let pressure = case == LivePreviewCase::Pressure;
+    let cap = match case {
+        LivePreviewCase::ShortParts => 2,
+        LivePreviewCase::QuietTail | LivePreviewCase::CompetingParts => 5,
+        _ => 30,
     };
-    let checked = runtime::checked(&settings());
-    let (db, _, previous, _) = stage_interrupted_archive(
-        &fixture,
-        settings(),
-        MediaStorage::open(&settings()).unwrap(),
-        TestSource::new(Effects::default(), None),
-    );
-    let settings = settings();
+    let settings_for = |spool| {
+        let mut text = fixture
+            .archive_settings_text(true, "2001", cap, if quiet { 1 } else { 2 })
+            .replace("output_fps = 10", "output_fps = 15")
+            .replace("spool_bytes = 536870912", &format!("spool_bytes = {spool}"));
+        if !quiet {
+            text = text.replace("quiet_seconds = 1", "quiet_seconds = 10");
+        }
+        if short {
+            text = text
+                .replace("pre_roll_seconds = 3", "pre_roll_seconds = 0")
+                .replace("pre_roll_bytes = 4194304", "pre_roll_bytes = 0");
+        }
+        Settings::parse(&text).unwrap()
+    };
+    let (minimum, allowance) = {
+        let store = MediaStorage::open(&settings_for(536_870_912)).unwrap();
+        let minimum = store.live_preview_spool_minimum();
+        (minimum, minimum - store.owned_preview_spool_minimum())
+    };
+    let settings = settings_for(minimum);
+    let checked = runtime::checked(&settings);
+    let previous = stalled.then(|| {
+        stage_interrupted_archive(
+            &fixture,
+            settings_for(minimum),
+            MediaStorage::open(&settings).unwrap(),
+            TestSource::new(Effects::default(), None),
+        )
+        .2
+    });
     let replay = MediaStorage::prepare(&settings, checked)
         .unwrap()
         .startup_replay();
     let store = replay.shared_storage();
+    let db = fixture.connect();
     let (mux_entered, mux_wait) = mpsc::channel();
     let (release_mux, mux_gate) = mpsc::channel::<()>();
     let (preview_entered, preview_wait) = mpsc::channel();
     let (release_preview, preview_gate) = mpsc::channel::<()>();
     {
-        let store = &mut *store.lock().unwrap();
-        store.stall_next_mux(move || {
-            mux_entered.send(()).unwrap();
-            let _ = mux_gate.recv_timeout(ARCHIVE_WAIT);
-        });
+        let mut store = store.lock().unwrap();
+        if quiet_pressure {
+            store.initial_archive_journal_limit = Some(3_200);
+        }
+        if stalled || quiet_pressure {
+            store.stall_next_mux(move || {
+                mux_entered.send(()).unwrap();
+                let _ = mux_gate.recv_timeout(ARCHIVE_WAIT);
+            });
+        }
         store.stall_next_preview_ready(move |stop| {
             preview_entered.send(()).unwrap();
             while !stop.load(Ordering::Acquire)
@@ -8928,11 +9016,11 @@ fn checked_runtime_live_preview_sends_while_previous_archive_is_stalled() {
         });
     }
 
+    let max_video = settings.delivery().video_max_bytes;
+    let preview_source = settings.recording().preview_source_bytes();
     let detector = TestSource::new(Effects::default(), None);
     let (capture_started, capture_wait) = mpsc::channel();
     let (send_entered, send_wait) = mpsc::channel();
-    let (release_send, send_gate) = tokio::sync::oneshot::channel::<()>();
-    let send_gate = Arc::new(Mutex::new(Some(send_gate)));
     let startup = StartupCancellation::default();
     startup.claim().unwrap();
     let database = fixture.0.join("state/surveillance.db");
@@ -8946,7 +9034,10 @@ fn checked_runtime_live_preview_sends_while_previous_archive_is_stalled() {
             move |capture, mode, cancelled| {
                 assert!(matches!(mode, SourceMode::Surveillance));
                 let capture = capture.start_synthetic_surveillance(
-                    SyntheticInput::default(),
+                    SyntheticInput {
+                        staggered_markers: true,
+                        ..SyntheticInput::default()
+                    },
                     Arc::clone(cancelled),
                 )?;
                 capture_started
@@ -8955,6 +9046,7 @@ fn checked_runtime_live_preview_sends_while_previous_archive_is_stalled() {
                 Ok(Box::new(GeneratedSource {
                     capture,
                     detector: detector.clone(),
+                    use_capture_clock: true,
                 }))
             }
         },
@@ -8964,11 +9056,10 @@ fn checked_runtime_live_preview_sends_while_previous_archive_is_stalled() {
             let (client, _) = with_mock_send(client, move |request| {
                 let database = database.clone();
                 let send_entered = send_entered.clone();
-                let send_gate = Arc::clone(&send_gate);
                 async move {
                     if let Some(send) = match_live_preview_send(request, &database).await? {
-                        let gate = send_gate.lock().unwrap().take().expect("one preview send");
-                        send_entered.send(send).unwrap();
+                        let (release_send, gate) = tokio::sync::oneshot::channel();
+                        send_entered.send((send, release_send)).unwrap();
                         gate.await.map_err(|_| crate::telegram::Failure::Exchange)?;
                     }
                     Ok(async_response(
@@ -8981,132 +9072,506 @@ fn checked_runtime_live_preview_sends_while_previous_archive_is_stalled() {
         },
     )
     .unwrap();
-    let (release_mux, release_preview, release_send) = (release_mux, release_preview, release_send);
-    mux_wait.recv_timeout(ARCHIVE_WAIT).unwrap();
-    let start = capture_wait.recv_timeout(ARCHIVE_WAIT).unwrap();
+    let (release_mux, release_preview) = (release_mux, release_preview);
     let transport = Transport(runtime.control());
-    detector.gray(0, 1, 0, true);
-    transport.actual(ActualState::Armed);
-    thread::sleep(Duration::from_millis(650).saturating_sub(start.elapsed()));
-    detector.trigger(650, 1, 100);
-    transport.actual(ActualState::Recording);
-
-    eventually_within(Duration::from_secs(10), || {
-        let now = start.elapsed().as_millis() as u64;
-        if now >= detector.elapsed().as_millis() as u64 + 200 {
-            detector.gray(now, 1, 100, true);
-        }
-        preview_wait.try_recv().ok()
-    });
-    let (incident, original, trigger, end, closed, phase, seal): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        String,
-        i64,
-    ) = archive_query(|| {
-        db.query_row(
-            "SELECT r.incident, m.id, r.trigger_ns, r.end_ns, r.closed_ns, m.phase, m.seal_bytes
-                 FROM owned_preview_requests r JOIN media m ON m.part = r.first_part",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            },
-        )
-    });
-    assert_eq!(end - trigger, 5_000_000_000);
-    assert_eq!(closed, end);
-    assert_eq!((phase.as_str(), seal), ("writing", 0));
-    assert!(send_wait.try_recv().is_err());
-    let ready: i64 = archive_query(|| {
-        db.query_row(
-            "SELECT count(*) FROM ready_media_jobs WHERE kind = 'preview'",
-            [],
-            |row| row.get(0),
-        )
-    });
-    assert_eq!(ready, 0);
-    release_preview.send(()).unwrap();
-    let sent = send_wait.recv_timeout(WAIT).unwrap_or_else(|error| {
-        let jobs: Vec<String> = archive_query(|| {
-            db.prepare(
-                "SELECT printf('%s job %d: attempts=%d failure=%s', kind, id, attempt_count, delivery_failure)
-                 FROM media_jobs",
-            )?
-            .query_map([], |row| row.get(0))?
-            .collect()
+    let control = |command, desired| {
+        eventually(|| match transport.reply(ALICE, command) {
+            Reply::Acknowledged(state) if state == desired => Some(()),
+            Reply::WriteFailed(StorageError::Busy) | Reply::Busy => None,
+            result => panic!("unexpected intent result {result:?}"),
         });
-        panic!("live preview was not sent: {error}, {jobs:?}");
+    };
+    let start_motion = || {
+        let start = capture_wait.recv_timeout(ARCHIVE_WAIT).unwrap();
+        detector.gray(0, 1, 0, true);
+        transport.actual(ActualState::Armed);
+        thread::sleep(Duration::from_millis(PREVIEW_MOTION_MS).saturating_sub(start.elapsed()));
+        detector.gray(PREVIEW_MOTION_MS, 1, 100, true);
+        let triggered = Instant::now();
+        detector.gray(PREVIEW_CONFIRM_MS, 1, 100, true);
+        transport.actual(ActualState::Recording);
+        (start, triggered)
+    };
+    if stalled {
+        mux_wait.recv_timeout(ARCHIVE_WAIT).unwrap();
+    } else {
+        control(Command::Arm, DesiredState::Armed);
+    }
+    // Occupy the archive transfer lane and leave enough space for writer
+    // allowances but too little for the joint source pair and producer grant.
+    let transfer = (pressure || competing).then(|| {
+        let spool = store.lock().unwrap().checked_transfer_spool();
+        eventually(|| {
+            match spool.reserve_shared(
+                crate::storage::TransferLane::Archive,
+                Instant::now() + ARCHIVE_WAIT,
+            ) {
+                Ok(reservation) => Some(reservation),
+                Err(MediaError::Unavailable) => None,
+                Err(error) => panic!("fixture could not reserve archive transfer: {error}"),
+            }
+        })
     });
-    assert_eq!(sent.incident, incident);
-    let writing: i64 = archive_query(|| {
-        db.query_row(
-            "SELECT count(*) FROM media WHERE (id = ?1 AND phase = 'writing' AND seal_bytes = 0)
-                   OR (id = ?2 AND phase != 'ready')",
-            (original, previous),
-            |row| row.get(0),
+    let filler = (pressure || competing).then(|| {
+        let withheld = if competing {
+            2 * allowance
+        } else {
+            preview_source
+        };
+        let mut store = store.lock().unwrap();
+        let id = store.begin_spool(None).unwrap();
+        drop(
+            store
+                .grow(id, minimum - max_video * 2 - withheld - 512 * 1024, 0)
+                .unwrap(),
+        );
+        id
+    });
+    let (mut start, triggered) = start_motion();
+    let brightness = std::cell::Cell::new(100);
+    let feed = |start: Instant| {
+        let ms = start.elapsed().as_millis() as u64;
+        let last = detector.elapsed().as_millis() as u64;
+        if ms >= last + 200 {
+            let level = if !quiet {
+                100
+            } else if ms >= if quiet_pressure { 3_700 } else { 2_500 } {
+                0
+            } else if brightness.get() == 180 {
+                60
+            } else {
+                180
+            };
+            brightness.set(level);
+            detector.gray(ms, 1, level, true);
+        }
+    };
+    let incident_after = |previous| {
+        eventually(|| {
+            db.query_row(
+            "SELECT incident FROM owned_preview_requests WHERE incident > ? ORDER BY incident LIMIT 1",
+            [previous],
+            |row| row.get::<_, i64>(0),
+        ).ok()
+        })
+    };
+    let first = incident_after(0);
+    let assert_ineligible = |incident| {
+        assert_eq!(
+            archive_query(|| {
+                db.query_row(
+            "SELECT (SELECT count(*) FROM ready_media_jobs r JOIN media_jobs j ON j.id = r.id WHERE j.kind = 'preview' AND j.incident_key = ?1),
+                    (SELECT count(*) FROM delivery_attempts a JOIN media_jobs j ON j.id = a.job
+                     WHERE j.kind = 'preview' AND j.incident_key = ?1)",
+            [incident],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
         )
-    });
-    assert_eq!(writing, 2);
-    assert_eq!(transport.state().lifecycle.actual, ActualState::Recording);
-    assert_preview_payload(&fixture, &sent.payload);
-    release_send.send(()).unwrap();
-    eventually(|| {
-        db.query_row(
+            }),
+            (0, 0)
+        );
+        assert!(send_wait.try_recv().is_err());
+    };
+    if quiet_pressure {
+        let mut mux_stalled = false;
+        eventually_within(ARCHIVE_WAIT, || {
+            feed(start);
+            mux_stalled |= mux_wait.try_recv().is_ok();
+            if !mux_stalled {
+                return None;
+            }
+            db.query_row(
+                "SELECT 1 FROM owned_preview_requests p JOIN media m ON m.part = p.first_part
+                 JOIN recording_rollovers r ON r.parent = m.id
+                 WHERE p.incident = ? AND r.successor IS NULL AND m.recording_stop_ns < p.closed_ns
+                   AND p.closed_ns = p.end_ns
+                   AND NOT EXISTS (SELECT 1 FROM live_preview_reservations s WHERE s.incident = p.incident)",
+                [first], |_| Ok(()),
+            ).ok()
+        });
+        assert_ineligible(first);
+        release_mux.send(()).unwrap();
+    }
+    let wait_for_refusal = |incident, start| {
+        eventually_within(ARCHIVE_WAIT, || {
+            feed(start);
+            db.query_row(
+                "SELECT 1 FROM owned_preview_requests r
+                 WHERE r.incident = ?1 AND r.closed_ns = r.end_ns AND r.retry_ms > 0
+                   AND r.custody_acquired = 0 AND r.terminal = 0 AND r.pair_attempt = 0
+                   AND (SELECT count(*) FROM live_preview_ranges l WHERE l.incident = r.incident) >= ?2
+                   AND NOT EXISTS (SELECT 1 FROM live_preview_reservations s WHERE s.incident = r.incident)
+                   AND NOT EXISTS (SELECT 1 FROM media m WHERE m.spool_incident = r.incident AND m.owned_preview = 1)",
+                (incident, if competing { 2 } else { 1 }), |_| Ok(()),
+            ).ok()
+        });
+        assert_ineligible(incident);
+        let prefix = format!("live-preview-{incident}-");
+        assert!(
+            !fs::read_dir(fixture.0.join("spool")).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+        );
+    };
+    if filler.is_some() {
+        wait_for_refusal(first, start);
+    }
+    let mut expected = vec![first];
+    if competing {
+        assert!(archive_query(|| db.query_row(
+            "SELECT funded FROM live_preview_handoffs WHERE incident = ?",
+            [first],
+            |row| row.get::<_, bool>(0),
+        )));
+        control(Command::Disarm, DesiredState::Disarmed);
+        transport.wait_state(|status| status.camera == TrackState::Stopped);
+        eventually_within(ARCHIVE_WAIT, || {
+            db.query_row(
+                "SELECT 1 WHERE NOT EXISTS (
+                    SELECT 1 FROM media m JOIN event_parts p ON p.id = m.part
+                    WHERE p.incident_id = ? AND m.phase IN ('writing', 'publishing')
+                )",
+                [first],
+                |_| Ok(()),
+            )
+            .ok()
+        });
+        control(Command::Arm, DesiredState::Armed);
+        (start, _) = start_motion();
+        let second = incident_after(first);
+        wait_for_refusal(second, start);
+        assert!(archive_query(|| {
+            db.query_row(
+            "SELECT count(*) = 2 AND sum(funded) <= 1 FROM live_preview_handoffs WHERE incident IN (?1, ?2)",
+            (first, second), |row| row.get::<_, bool>(0),
+        )
+        }));
+        expected.push(second);
+    }
+    if let Some(filler) = filler {
+        let producer = crate::storage::MediaProducer::new(&store);
+        eventually(|| match producer.retire_at(filler, clock_ms()) {
+            Ok(()) => Some(()),
+            Err(MediaError::Unavailable) => db
+                .query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM media WHERE id = ?)",
+                    [filler.revision()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .ok()?
+                .then_some(()),
+            Err(MediaError::State(StorageError::Busy)) => None,
+            Err(error) => panic!("fixture could not return spool capacity: {error}"),
+        });
+    }
+    let readiness_deadline = triggered + Duration::from_secs(7);
+    eventually_within(
+        if stalled {
+            readiness_deadline.saturating_duration_since(Instant::now())
+        } else {
+            ARCHIVE_WAIT
+        },
+        || {
+            feed(start);
+            preview_wait.try_recv().ok()
+        },
+    );
+    let (paused_incident, paused_media, sources, pair, handoff): (i64, i64, u64, u64, Option<u64>) =
+        archive_query(|| {
+            db.query_row(
+                "SELECT s.incident, m.id,
+                    (SELECT count(*) FROM live_preview_ranges l JOIN media a ON a.id = l.media
+                     JOIN event_parts p ON p.id = a.part AND p.incident_id = s.incident
+                     WHERE l.incident = s.incident),
+                    s.pair_bytes, s.handoff_bytes
+             FROM live_preview_reservations s JOIN media m ON m.spool_incident = s.incident
+             WHERE m.owned_preview = 1 AND s.producer_bytes = 0",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+        });
+    assert!(expected.contains(&paused_incident));
+    assert_ineligible(paused_incident);
+    let min_sources = if short {
+        3
+    } else if quiet_pressure || competing {
+        2
+    } else {
+        1
+    };
+    assert!(
+        sources >= min_sources && pair > 0,
+        "{case:?}: {sources} contributors, {pair} bytes, {:?}",
+        archive_rollover_state(&db)
+    );
+    if competing || short {
+        assert_eq!(handoff, Some(allowance));
+        assert!(pair <= allowance);
+    }
+    if quiet {
+        assert!(archive_query(|| {
+            db.query_row(
+                "SELECT r.trigger_ns < m.recording_stop_ns
+                    AND m.recording_stop_ns < r.closed_ns AND r.closed_ns = r.end_ns
+                    AND (m.live_preview_tail = 1 OR ?2)
+             FROM owned_preview_requests r JOIN media m ON m.part = r.first_part
+             WHERE r.incident = ?1",
+                (first, quiet_pressure),
+                |row| row.get::<_, bool>(0),
+            )
+        }));
+    }
+    release_preview.send(()).unwrap();
+    if let Some(previous) = previous {
+        assert_eq!(paused_incident, first);
+        eventually_within(
+            readiness_deadline.saturating_duration_since(Instant::now()),
+            || {
+                feed(start);
+                db.query_row(
+                    "SELECT 1 FROM ready_media_jobs r JOIN media_jobs j ON j.id = r.id
+                     WHERE j.media = ?1 AND j.incident_key = ?2 AND j.route = 2001
+                       AND j.kind = 'preview'
+                       AND EXISTS (SELECT 1 FROM media WHERE id = ?3 AND phase != 'ready')",
+                    (paused_media, first, previous),
+                    |_| Ok(()),
+                )
+                .ok()
+            },
+        );
+        assert!(
+            Instant::now() <= readiness_deadline,
+            "preview readiness committed after the seven-second deadline"
+        );
+    }
+
+    while !expected.is_empty() {
+        let (sent, release_send) = eventually_within(ARCHIVE_WAIT, || {
+            feed(start);
+            send_wait.try_recv().ok()
+        });
+        let index = expected
+            .iter()
+            .position(|&id| id == sent.incident)
+            .expect("one send per expected incident");
+        expected.remove(index);
+        let (trigger, end, published, dispatched) = archive_query(|| {
+            db.query_row(
+            "SELECT r.trigger_ns, r.end_ns, m.published_ms, a.dispatched_ms
+             FROM owned_preview_requests r JOIN media m ON m.spool_incident = r.incident
+             JOIN media_jobs j ON j.media = m.id AND j.incident_key = r.incident
+             JOIN delivery_attempts a ON a.job = j.id
+             WHERE r.incident = ?1 AND m.id = ?2 AND j.id = ?3 AND a.id = ?4
+               AND j.route = 2001 AND m.phase = 'ready' AND r.custody_acquired = 1 AND r.closed_ns = r.end_ns
+               AND r.input_end_ns = r.end_ns AND r.input_interrupted = 0
+               AND a.outcome IS NULL AND a.deadline_ms > ?5",
+            (sent.incident, sent.media, sent.job, sent.attempt, clock_ms()),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?)),
+        )
+        });
+        assert_eq!((trigger, end), (PREVIEW_TRIGGER_NS, PREVIEW_END_NS));
+        assert!((0..=2_000).contains(&(dispatched - published)));
+        assert_preview_payload(&fixture, &sent.payload, PREVIEW_TRIGGER_NS, PREVIEW_END_NS);
+        if let Some(previous) = previous {
+            assert_eq!(sent.media, paused_media);
+            let checkpoint = || {
+                archive_query(|| {
+                    db.query_row(
+                "SELECT m.replay_source_bytes FROM media m JOIN owned_preview_requests r ON r.first_part = m.part
+                 WHERE r.incident = ?1 AND m.phase = 'writing' AND m.seal_bytes = 0
+                   AND EXISTS (SELECT 1 FROM media WHERE id = ?2 AND phase != 'ready')",
+                (sent.incident, previous), |row| row.get::<_, u64>(0),
+            )
+                })
+            };
+            let before = checkpoint();
+            eventually(|| {
+                feed(start);
+                (checkpoint() > before).then_some(())
+            });
+            assert_eq!(transport.state().lifecycle.actual, ActualState::Recording);
+        }
+        release_send.send(()).unwrap();
+        eventually(|| {
+            db.query_row(
             "SELECT 1 FROM delivery_attempts a JOIN delivery_parts p ON p.job = a.job AND p.ordinal = a.part
              JOIN media_jobs j ON j.id = a.job
              WHERE a.id = ?1 AND j.id = ?2 AND j.media_key = ?3 AND j.incident_key = ?4
-               AND a.outcome = 'accepted' AND j.confirmed = 1 AND p.receipt = '63'",
-            (sent.attempt, sent.job, sent.media, incident),
+               AND j.route = 2001 AND a.outcome = 'accepted' AND j.confirmed = 1 AND p.receipt = '63'",
+            (sent.attempt, sent.job, sent.media, sent.incident),
             |_| Ok(()),
-        )
-        .ok()
-    });
-    release_mux.send(()).unwrap();
+        ).ok()
+        });
+        assert!((0..=15_000).contains(&(clock_ms() - published)));
+    }
+    assert!(send_wait.try_recv().is_err());
+    drop(release_mux);
+    drop(transfer);
     runtime.shutdown().unwrap();
 }
 
-fn assert_preview_payload(fixture: &Fixture, bytes: &[u8]) {
+fn assert_preview_payload(fixture: &Fixture, bytes: &[u8], trigger_ns: i64, end_ns: i64) {
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        streams: Vec<Stream>,
+        frames: Vec<Frame>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Stream {
+        time_base: String,
+        start_pts: i64,
+        duration_ts: i64,
+        sample_rate: Option<String>,
+        channels: Option<u32>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Frame {
+        pts: i64,
+        nb_samples: Option<i64>,
+    }
+
     let path = fixture.0.join("sent-preview.mp4");
     fs::write(&path, bytes).unwrap();
-    let probe = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(probe.status.success());
-    let seconds: f64 = std::str::from_utf8(&probe.stdout)
-        .unwrap()
-        .trim()
+    let probe = |args: &[&str]| {
+        let output = std::process::Command::new("ffprobe")
+            .args(["-v", "error"])
+            .args(args)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let seconds: f64 = probe(&["-show_entries", "format=duration", "-of", "csv=p=0"])
         .parse()
         .unwrap();
     assert!((seconds - 5.0).abs() <= 0.140, "preview duration {seconds}");
-    let decode = std::process::Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-xerror", "-i"])
-        .arg(path)
-        .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
-        .output()
-        .unwrap();
-    assert!(
-        decode.status.success(),
-        "{}",
-        String::from_utf8_lossy(&decode.stderr)
+
+    let cadence = 15;
+    let first_tick = (trigger_ns * cadence + 999_999_999) / 1_000_000_000;
+    let first_ns = first_tick * 1_000_000_000 / cadence - trigger_ns;
+    let timeline = |track| -> Probe {
+        serde_json::from_str(&probe(&[
+            "-select_streams",
+            track,
+            "-show_streams",
+            "-show_frames",
+            "-show_entries",
+            "stream=time_base,start_pts,duration_ts,sample_rate,channels:frame=pts,nb_samples",
+            "-of",
+            "json",
+        ]))
+        .unwrap()
+    };
+    let pictures = timeline("v:0");
+    let [picture_stream] = pictures.streams.as_slice() else {
+        panic!("expected one video stream");
+    };
+    assert_eq!(picture_stream.time_base, "1/1000000");
+    assert_eq!(picture_stream.start_pts, first_ns / 1_000);
+    assert_eq!(
+        picture_stream.start_pts + picture_stream.duration_ts,
+        (end_ns - trigger_ns) / 1_000
     );
+    assert_eq!(pictures.frames.len(), 75);
+    for (index, frame) in pictures.frames.iter().enumerate() {
+        let expected = (first_ns * cadence + index as i64 * 1_000_000_000) / (cadence * 1_000);
+        assert_eq!(frame.pts, expected, "video frame {index}");
+    }
+    let sound = timeline("a:0");
+    let [sound_stream] = sound.streams.as_slice() else {
+        panic!("expected one audio stream");
+    };
+    assert_eq!(sound_stream.time_base, "1/16000");
+    assert_eq!(sound_stream.sample_rate.as_deref(), Some("16000"));
+    assert_eq!(sound_stream.channels, Some(1));
+    assert_eq!(sound_stream.start_pts, 0);
+    assert_eq!(sound_stream.duration_ts, 80_000);
+    let mut samples = 0;
+    for frame in sound.frames {
+        assert_eq!(frame.pts, samples, "native audio sample position");
+        let count = frame.nb_samples.unwrap();
+        assert!(count > 0);
+        samples += count;
+    }
+    assert_eq!(samples, 80_000);
+    let decode = |args: &[&str]| {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+            .arg(&path)
+            .args(args)
+            .arg("pipe:1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let audio = decode(&["-map", "0:a:0", "-f", "s16le"]);
+    let video = decode(&[
+        "-map",
+        "0:v:0",
+        "-vf",
+        "scale=1:1,format=gray",
+        "-fps_mode",
+        "passthrough",
+        "-f",
+        "rawvideo",
+    ]);
+    assert_eq!(audio.len(), 80_000 * 2);
+    assert_eq!(video.len(), 75);
+
+    let amplitude = |at: usize| {
+        audio[(at - 160) * 2..(at + 160) * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u64::from(i16::from_le_bytes(pair).unsigned_abs()))
+            .sum::<u64>()
+            / 320
+    };
+    for marker_ns in [
+        1_500_000_000,
+        2_120_000_000,
+        3_500_000_000,
+        4_120_000_000,
+        5_500_000_000,
+    ] {
+        assert!(marker_ns + 80_000_000 < end_ns);
+        let picture = ((marker_ns * cadence + 500_000_000) / 1_000_000_000 - first_tick) as usize;
+        assert!(
+            video[picture] > 200,
+            "missing picture marker at {marker_ns}"
+        );
+        let middle = ((marker_ns - trigger_ns) * 16_000 / 1_000_000_000) as usize;
+        assert!(
+            amplitude(middle) > 2_000,
+            "missing tone marker at {marker_ns}"
+        );
+        assert!(
+            amplitude(middle - 4_800) < 400,
+            "tone leads marker at {marker_ns}"
+        );
+    }
 }

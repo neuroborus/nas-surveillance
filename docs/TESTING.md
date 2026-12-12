@@ -767,12 +767,12 @@ The r500 fixture verified leases at 2, 4 and 5 seconds before and after deferred
 #### Checked interface lifecycle
 
 The typed substitute decodes generated A/V, denies unauthorized control, settles a receipt and skips revoked routes.
-The hosted fake received and independently decoded a five-second preview while its original was open and an older archive mux was stalled.
-The matched attempt settled its receipt on FFmpeg and FFprobe 6.1.1. Under SQLite lock contention, shutdown left both producer and maintenance retries in `publishing` until reopen.
-Startup covers rollback, notice proof withdrawal, polling loss, scratch rejection and spool revocation. Capture-only checks cover source protection, first writer and maintenance.
-Shutdown fixtures fence fresh admission and manual handoff.
-The initial import passed 36 focused development tests. Combined Native FINALIZE
-passed 389 workspace and 62 media tests on Rust 1.100.1 and FFmpeg 6.1.1-3ubuntu5.
+Six focused `checked_runtime_live_preview_` cases passed on Rust 1.100.1 and FFmpeg and FFprobe 6.1.1. They covered short and competing parts at minimum spool capacity, quiet stops with and without journal pressure, and capacity refusal before creating the input pair.
+Each sent preview covered the five seconds from motion confirmation, with all 75 video presentation timestamps on the 15 fps grid, 80,000 contiguous native mono audio samples at 16 kHz, and the expected source-clock markers.
+Committed preview readiness was observed within seven seconds of the trigger while an older mux was stalled. Each dispatch started within two seconds of readiness and settled its matching receipt within 15 seconds. The open original advanced during the held preview send.
+Under SQLite lock contention, shutdown left both producer and maintenance retries in `publishing` until reopen.
+Startup covers rollback, notice proof withdrawal, polling loss, scratch rejection and spool revocation. Capture-only checks cover source protection, first writer and maintenance. Shutdown fixtures fence fresh admission and manual handoff.
+The initial import passed 36 focused development tests. Combined Native FINALIZE passed 389 workspace and 62 media tests on Rust 1.100.1 and FFmpeg 6.1.1-3ubuntu5.
 
 ### Accepted release source receipts
 

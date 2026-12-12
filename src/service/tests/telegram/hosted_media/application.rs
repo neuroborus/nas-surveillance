@@ -177,6 +177,7 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
                 Ok(Box::new(GeneratedSource {
                     capture,
                     detector: detector.clone(),
+                    use_capture_clock: false,
                 }))
             }
         },

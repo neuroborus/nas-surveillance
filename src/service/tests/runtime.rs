@@ -200,6 +200,7 @@ fn checked_runtime_records_and_revalidates_the_alternate_adapter() {
                 Ok(Box::new(GeneratedSource {
                     capture,
                     detector: detector.clone(),
+                    use_capture_clock: false,
                 }))
             }
         },

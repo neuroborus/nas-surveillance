@@ -355,6 +355,7 @@ fn clean_stop(case: &'static str) {
                             return Ok(Box::new(GeneratedSource {
                                 capture,
                                 detector: source.clone(),
+                                use_capture_clock: false,
                             }));
                         }
                         Ok(Box::new(source.clone()))
@@ -885,6 +886,7 @@ fn run_recording(
                         Ok(Box::new(GeneratedSource {
                             capture,
                             detector: source.clone(),
+                            use_capture_clock: false,
                         }))
                     },
                     move |_, control, store| Ok(bind(control, store)),
