@@ -5,7 +5,7 @@ use super::{
     MediaProducer, MediaStorage, MediaWriter, OptionalExtension, OwnedPreviewRequest,
     RecoveryTransition, SourceClaim, Storage, Volume, WriteSpace, WriterBudget, WriterFile,
     descriptor_path, filesystem_pool, grant_blocks, observed_blocks,
-    producer::{Owner, PoolReservation},
+    producer::{Owner, PoolReservation, check_cancelled},
     retention::{CleanupCursors, RetirementPage},
     rounded, writeback_unverified,
 };
@@ -532,7 +532,13 @@ impl MediaStorage {
     ) -> Result<RecordingAllocation, MediaError> {
         // Both limits can change while the pool lock is being acquired.
         self.check_recording_capacity(total)?;
-        let tx = self.storage.db.transaction()?;
+        let tx = self
+            .storage
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Check after acquiring the transaction so a start delayed in the
+        // pool or SQLite cannot allocate after the shutdown fence closes.
+        check_cancelled(&|| self.owner.admission.is_closed())?;
         let part = match start {
             RecordingStart::Incident { triggered_at_ms } => {
                 Storage::insert_incident(&tx, triggered_at_ms, &self.storage.delivery_routes)?
@@ -642,6 +648,7 @@ impl Owner<'_> {
         {
             return Err(MediaError::Unavailable);
         }
+        self.access(|store| check_cancelled(&|| store.owner.admission.is_closed()))?;
         self.reclaim_for_recording(now_ms)?;
         let (budget, space) = self.access(|store| {
             store.check_recording_capacity(total)?;
@@ -656,6 +663,10 @@ impl Owner<'_> {
             budget.unit,
         );
         let reservation = PoolReservation::reserve(&space, &budget, blocks, None)?;
+        #[cfg(test)]
+        if let Some(stall) = self.access(|store| Ok(store.stall_admission.take()))? {
+            stall();
+        }
         let allocation =
             self.access(|store| store.allocate_recording(start, limits, total, handoff))?;
         reservation.commit();

@@ -249,6 +249,7 @@ impl MediaStorage {
     pub(crate) fn attach_delivery(
         storage: &std::sync::Mutex<Self>,
         signal: &Arc<DeliverySignal>,
+        recover_notice: bool,
     ) -> Result<(usize, Duration), MediaError> {
         let mut owner = Owner::Shared(storage);
         let limits = owner.access(|store| {
@@ -260,7 +261,9 @@ impl MediaStorage {
             store.delivery_signal = Arc::downgrade(signal);
             Ok((store.archive_workers, store.lease_time))
         })?;
-        owner.recover_notice_retry()?;
+        if recover_notice {
+            owner.recover_notice_retry()?;
+        }
         Ok(limits)
     }
 

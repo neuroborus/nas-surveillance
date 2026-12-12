@@ -1,3 +1,4 @@
+mod runtime;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -712,7 +713,7 @@ fn shutdown_rejects_a_queued_open_before_source_admission() {
         });
         assert!(matches!(
             eventually(|| worker.receive()),
-            SourceReport::Opened(SourceOwner::Surveillance(completed), None) if completed == id
+            SourceReport::Opened(SourceOwner::Surveillance(completed), Err(CaptureError::Cancelled)) if completed == id
         ));
     });
 }
@@ -1368,7 +1369,7 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
                 .reports
                 .try_send(SourceReport::Opened(
                     SourceOwner::Surveillance(session),
-                    Some(Box::new(source.clone())),
+                    Ok(Box::new(source.clone())),
                 ))
                 .is_ok()
         );
@@ -3442,6 +3443,7 @@ fn archive_snapshot_completes_with_full_recorder_ingress_during_seal() {
         (
             ServiceStorage::Archive(store),
             |storage: &mut Storage, write: IntentWrite| storage.commit_intent(write.desired()),
+            false,
         ),
         ManualBuilder {
             windows,
@@ -6096,8 +6098,9 @@ fn automatic_archive_recovers_interrupted_video_after_reopen() {
 #[ignore = "requires FFmpeg and FFprobe"]
 fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
     use crate::{
-        service::runtime::{ArchiveRuntime, RuntimeError},
+        service::runtime::{ArchiveRuntime, RuntimeError, StartupCancellation},
         storage::{MediaError, StartupProgress, StoragePreflight},
+        telegram::runtime::HostedClient,
         telegram::tests::{
             async_response, lookup_client, request_bytes, use_storage_policy, with_mock_send,
         },
@@ -6200,9 +6203,14 @@ fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
         });
         drop(owner);
 
-        let runtime = ArchiveRuntime::start_replay(
+        let startup = StartupCancellation::default();
+        startup.claim().unwrap();
+        let hosted = HostedClient::default();
+        let runtime: ArchiveRuntime = ArchiveRuntime::start_replay(
             settings(),
             replay,
+            startup,
+            hosted.clone(),
             {
                 let effects = effects.clone();
                 move |capture, mode, cancelled| {
@@ -6229,7 +6237,7 @@ fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
             },
             {
                 let settings = settings();
-                move |store| {
+                move |_, _, store| {
                     let mut client = lookup_client(&settings);
                     use_storage_policy(&mut client, store);
                     let (client, _) = with_mock_send(client, |request| async move {
@@ -6243,7 +6251,7 @@ fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
                             r#"{"ok":true,"result":{"message_id":62,"chat":{"id":2001}}}"#,
                         ))
                     });
-                    Ok(client)
+                    Ok(hosted.bind(client, store))
                 }
             },
         )

@@ -15,6 +15,10 @@ use std::sync::{
 pub(crate) struct StartupAdmission(Arc<AtomicU8>);
 
 impl StartupAdmission {
+    pub(super) fn is_closed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == StartupProgress::Cancelled as u8
+    }
+
     pub(crate) fn delivery_ready(&self) -> bool {
         let state = self.0.load(Ordering::Acquire);
         state == StartupProgress::DeliveryReady as u8 || state == StartupProgress::Complete as u8

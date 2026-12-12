@@ -435,6 +435,7 @@ mod scheduler;
 pub(crate) use scheduler::Checkpoint;
 pub(crate) use scheduler::DeliverySignal;
 pub use scheduler::{
-    DeliveryAdapter, DeliveryHandle, DeliveryLoop, DeliveryNotice, NoticeKind, NoticeOutcome,
-    Operation, PartRequest, PayloadIo, PreparedPart, PreparedReader, PreviewFailure,
+    CheckedDeliveryAdapter, DeliveryAdapter, DeliveryHandle, DeliveryLoop, DeliveryNotice,
+    NoticeKind, NoticeOutcome, Operation, PartRequest, PayloadIo, PreparedPart, PreparedReader,
+    PreviewFailure,
 };

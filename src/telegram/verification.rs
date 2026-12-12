@@ -265,7 +265,7 @@ impl State {
     }
 
     fn next_lookup(&self) -> Option<(Instant, usize)> {
-        if self.in_flight {
+        if self.in_flight || self.delivery_stopped() {
             return None;
         }
         self.routes
@@ -274,6 +274,12 @@ impl State {
             .filter_map(|(index, route)| Some((route.next_check?, index)))
             .min()
             .map(|(at, index)| (self.next_start.map_or(at, |start| start.max(at)), index))
+    }
+
+    fn delivery_stopped(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .is_some_and(DeliveryHandle::is_stopped)
     }
 
     fn matching(&self, lookup: Lookup) -> Option<usize> {
@@ -354,7 +360,7 @@ impl PrivateChatVerification {
 
     fn begin(&self, lookup: Lookup) -> bool {
         let mut state = self.0.state.lock().unwrap();
-        if state.stopped || state.matching(lookup).is_none() {
+        if state.stopped || state.delivery_stopped() || state.matching(lookup).is_none() {
             return false;
         }
         state.next_start = Some(self.now() + START_INTERVAL);

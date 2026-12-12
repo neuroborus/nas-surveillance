@@ -1,26 +1,38 @@
-//! Own the checked archive coordinator, startup replay and hosted delivery.
+//! Own the checked archive coordinator, startup replay and interface lanes.
 
-use super::{Control, POLL, Service, StartError, open_source, workers::SourceMode};
+use super::{Control, POLL, Service, StartError, open_source, workers::SourceSession};
 use crate::{
     camera::{Capture, CaptureError},
-    config::{BotToken, Settings},
-    delivery::DeliveryLoop,
-    storage::{MediaError, MediaStorage, StartupProgress, StartupReplay, StoragePreflight},
-    telegram::{self, BotClient, DeliveryVerifier, HostedDelivery},
+    config::Settings,
+    delivery::{CheckedDeliveryAdapter, DeliveryHandle, DeliveryLoop},
+    storage::{
+        MediaError, MediaStorage, StartupAdmission, StartupProgress, StartupReplay,
+        StoragePreflight, TransferSpool,
+    },
 };
 use std::{
+    error::Error,
     fmt, io,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
 };
+
+use super::workers::SourceMode;
+
+pub type InterfaceError = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug)]
 pub enum RuntimeError {
     Prepare(MediaError),
     Coordinator(StartError),
     Replay(MediaError),
-    Hosted(telegram::Error),
+    Interface(InterfaceError),
     Delivery(MediaError),
+    Cancelled,
     Thread(io::ErrorKind),
     WorkerStopped(&'static str),
     Teardown {
@@ -35,8 +47,9 @@ impl fmt::Display for RuntimeError {
             Self::Prepare(error) => write!(f, "storage preparation failed ({error})"),
             Self::Coordinator(error) => error.fmt(f),
             Self::Replay(error) => write!(f, "startup replay failed ({error})"),
-            Self::Hosted(error) => write!(f, "hosted client setup failed ({error})"),
+            Self::Interface(error) => write!(f, "archive interface failed ({error})"),
             Self::Delivery(error) => write!(f, "delivery failed ({error})"),
+            Self::Cancelled => f.write_str("archive startup was cancelled or already used"),
             Self::Thread(kind) => write!(f, "cannot start a runtime thread ({kind})"),
             Self::WorkerStopped(worker) => write!(f, "{worker} stopped unexpectedly"),
             Self::Teardown { primary, cleanup } => write!(f, "{primary}, then {cleanup}"),
@@ -44,151 +57,263 @@ impl fmt::Display for RuntimeError {
     }
 }
 
-impl std::error::Error for RuntimeError {}
-
-/// Library ownership of offline recovery and the hosted delivery lane.
-/// The caller owns control input and may request shutdown through [Control].
-pub struct ArchiveRuntime {
-    control: Control,
-    hosted: Arc<Mutex<Option<Arc<BotClient>>>>,
-    owner: Option<JoinHandle<Result<(), RuntimeError>>>,
+impl Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Prepare(error) | Self::Replay(error) | Self::Delivery(error) => Some(error),
+            Self::Coordinator(error) => Some(error),
+            Self::Interface(error) => Some(error.as_ref()),
+            Self::Teardown { primary, .. } => Some(primary),
+            _ => None,
+        }
+    }
 }
 
-impl ArchiveRuntime {
-    /// Start control under the checked owner while startup replay proceeds.
-    pub fn start(
-        settings: Settings,
-        checked: StoragePreflight,
-        token: BotToken,
-    ) -> Result<Self, RuntimeError> {
-        let prepared = MediaStorage::prepare(&settings, checked).map_err(RuntimeError::Prepare)?;
-        let settings = Arc::new(settings);
-        let hosted_settings = Arc::clone(&settings);
-        Self::start_replay(
-            settings,
-            prepared.startup_replay(),
-            open_source,
-            move |store| BotClient::new(&token, &hosted_settings, store),
-        )
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Startup {
+    #[default]
+    Fresh,
+    Starting,
+    Committed,
+    Cancelled,
+}
+
+/// A one-use fence for caller cancellation before startup admission.
+#[derive(Clone, Default)]
+pub struct StartupCancellation(Arc<(Mutex<Startup>, Condvar)>);
+
+impl StartupCancellation {
+    /// Returns whether cancellation won before admission committed.
+    pub fn cancel(&self) -> bool {
+        let (state, changed) = &*self.0;
+        let mut state = state.lock().unwrap();
+        if matches!(*state, Startup::Fresh | Startup::Starting) {
+            *state = Startup::Cancelled;
+            changed.notify_all();
+            return true;
+        }
+        false
     }
 
-    pub(super) fn start_replay(
-        settings: impl Into<Arc<Settings>>,
-        mut replay: StartupReplay,
+    pub(super) fn claim(&self) -> Result<(), RuntimeError> {
+        let mut state = self.0.as_ref().0.lock().unwrap();
+        if *state != Startup::Fresh {
+            return Err(RuntimeError::Cancelled);
+        }
+        *state = Startup::Starting;
+        Ok(())
+    }
+
+    fn commit(&self, control: &Control) -> Result<(), RuntimeError> {
+        let (state, changed) = &*self.0;
+        let mut state = state.lock().unwrap();
+        if *state != Startup::Starting || !control.commit_startup() {
+            return Err(RuntimeError::Cancelled);
+        }
+        *state = Startup::Committed;
+        changed.notify_all();
+        Ok(())
+    }
+
+    fn wait(&self) -> bool {
+        let (state, changed) = &*self.0;
+        *changed
+            .wait_while(state.lock().unwrap(), |state| *state == Startup::Starting)
+            .unwrap()
+            == Startup::Committed
+    }
+}
+
+type Lane = JoinHandle<Result<(), RuntimeError>>;
+type RunDelivery = Box<dyn FnOnce(Control) -> Result<(), MediaError> + Send>;
+type AttachDelivery = Box<
+    dyn FnOnce(Arc<Mutex<MediaStorage>>) -> Result<(DeliveryHandle, RunDelivery), MediaError>
+        + Send,
+>;
+type RunInterface =
+    Box<dyn FnOnce(Control, Option<DeliveryHandle>) -> Result<(), InterfaceError> + Send>;
+
+/// Locally bound interface roles. An empty binding runs capture and storage alone.
+#[derive(Default)]
+pub struct BoundInterface {
+    delivery: Option<AttachDelivery>,
+    session: Option<RunInterface>,
+}
+
+impl BoundInterface {
+    pub fn with_delivery(mut self, adapter: impl CheckedDeliveryAdapter) -> Self {
+        self.delivery = Some(Box::new(move |storage| {
+            let delivery = DeliveryLoop::checked(storage, adapter)?;
+            Ok((
+                delivery.handle(),
+                Box::new(move |stop| delivery.run_notifying(|| stop.request_shutdown())),
+            ))
+        }));
+        self
+    }
+
+    /// Run adapter-owned control or verification after delivery readiness.
+    /// The session must use bounded I/O, observe control shutdown, and join
+    /// any workers it starts before returning. A clean return ends the session
+    /// and marks transport unavailable. A returned error is a fatal lane fault.
+    pub fn with_session(
+        mut self,
+        run: impl FnOnce(Control, Option<DeliveryHandle>) -> Result<(), InterfaceError> + Send + 'static,
+    ) -> Self {
+        self.session = Some(Box::new(run));
+        self
+    }
+}
+
+/// One checked archive owner. The type parameter carries optional
+/// adapter-specific handles for hosted callers.
+pub struct ArchiveRuntime<H = ()> {
+    control: Control,
+    pub(crate) interface: H,
+    owner: Option<Lane>,
+}
+
+impl ArchiveRuntime<()> {
+    /// Bind local policy against fenced control and an inactive transfer spool.
+    /// The factory must perform no external I/O or start interface lanes.
+    /// Control can submit work once admission commits, while bounded replay proceeds.
+    pub fn start_checked(
+        settings: Settings,
+        checked: StoragePreflight,
+        startup: StartupCancellation,
+        bind: impl FnOnce(&Settings, Control, TransferSpool) -> Result<BoundInterface, InterfaceError>
+        + Send
+        + 'static,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_physical(
+            settings,
+            checked,
+            startup,
+            (),
+            move |settings, control, store| bind(settings, control, store.checked_transfer_spool()),
+        )
+    }
+}
+
+impl<H> ArchiveRuntime<H> {
+    pub(crate) fn start_physical(
+        settings: Settings,
+        checked: StoragePreflight,
+        startup: StartupCancellation,
+        interface: H,
+        bind: impl FnOnce(&Settings, Control, &MediaStorage) -> Result<BoundInterface, InterfaceError>
+        + Send
+        + 'static,
+    ) -> Result<Self, RuntimeError> {
+        Self::start_composed(settings, checked, startup, interface, open_source, bind)
+    }
+
+    pub(super) fn start_composed(
+        settings: Settings,
+        checked: StoragePreflight,
+        startup: StartupCancellation,
+        interface: H,
         open: impl FnMut(
             &mut Capture<'_>,
             SourceMode,
             &Arc<AtomicBool>,
-        ) -> Result<Box<dyn super::workers::SourceSession>, CaptureError>
+        ) -> Result<Box<dyn SourceSession>, CaptureError>
         + Send
         + 'static,
-        client: impl FnOnce(&MediaStorage) -> Result<BotClient, telegram::Error> + Send + 'static,
+        bind: impl FnOnce(&Settings, Control, &MediaStorage) -> Result<BoundInterface, InterfaceError>
+        + Send
+        + 'static,
+    ) -> Result<Self, RuntimeError> {
+        startup.claim()?;
+        let prepared = MediaStorage::prepare(&settings, checked).map_err(RuntimeError::Prepare);
+        let result = prepared.and_then(|prepared| {
+            Self::start_replay(
+                settings,
+                prepared.startup_replay(),
+                startup.clone(),
+                interface,
+                open,
+                bind,
+            )
+        });
+        if result.is_err() {
+            startup.cancel();
+        }
+        result
+    }
+
+    pub(super) fn start_replay(
+        settings: Settings,
+        replay: StartupReplay,
+        startup: StartupCancellation,
+        interface: H,
+        open: impl FnMut(
+            &mut Capture<'_>,
+            SourceMode,
+            &Arc<AtomicBool>,
+        ) -> Result<Box<dyn SourceSession>, CaptureError>
+        + Send
+        + 'static,
+        bind: impl FnOnce(&Settings, Control, &MediaStorage) -> Result<BoundInterface, InterfaceError>
+        + Send
+        + 'static,
     ) -> Result<Self, RuntimeError> {
         replay
             .protect_hosted_workspace()
             .map_err(RuntimeError::Prepare)?;
+        let settings = Arc::new(settings);
         let storage = replay.shared_storage();
         let admission = storage.lock().unwrap().startup_admission().unwrap();
-        let service = Service::with_archive_source(settings, Arc::clone(&storage), open)
-            .map_err(RuntimeError::Coordinator)?;
+        let service =
+            Service::with_archive_startup(Arc::clone(&settings), Arc::clone(&storage), open, true)
+                .map_err(RuntimeError::Coordinator)?;
         let control = service.control();
-        let stop = control.clone();
-        let hosted = Arc::new(Mutex::new(None));
-        let ready_client = Arc::clone(&hosted);
+        let mut supervisor = Supervisor {
+            service: Some(service),
+            control: control.clone(),
+            startup,
+            admission,
+            replay: None,
+            delivery: None,
+            session: None,
+        };
+        let (committed, ready) = mpsc::sync_channel(1);
         let owner = thread::Builder::new()
             .name("archive-runtime".into())
             .spawn(move || {
-                let replay_stop = stop.clone();
-                let mut replay = Some(
-                    thread::Builder::new()
-                        .name("startup-replay".into())
-                        .spawn(move || {
-                            loop {
-                                match replay.advance_durable(|| replay_stop.is_shutting_down()) {
-                                    Ok(StartupProgress::Cancelled | StartupProgress::Complete) => {
-                                        return Ok(());
-                                    }
-                                    Ok(
-                                        StartupProgress::Pending | StartupProgress::DeliveryReady,
-                                    ) => {}
-                                    Err(error) => {
-                                        replay_stop.request_shutdown();
-                                        return Err(error);
-                                    }
-                                }
-                            }
-                        })
-                        .map_err(|error| RuntimeError::Thread(error.kind()))?,
-                );
-                let mut client = Some(client);
-                let mut delivery = None;
-                let mut result = (|| {
-                    while !stop.is_shutting_down() {
-                        if replay.as_ref().is_some_and(JoinHandle::is_finished) {
-                            join_replay(replay.take().unwrap())?;
-                        }
-                        if service.thread.as_ref().is_some_and(JoinHandle::is_finished) {
-                            return Err(RuntimeError::WorkerStopped("coordinator"));
-                        }
-                        if delivery.as_ref().is_some_and(DeliveryWorker::is_finished) {
-                            return delivery
-                                .take()
-                                .unwrap()
-                                .join()
-                                .and(Err(RuntimeError::WorkerStopped("delivery")));
-                        }
-                        if admission.delivery_ready()
-                            && let Some(client) = client.take()
-                        {
-                            delivery = DeliveryWorker::start(&storage, &stop, client)?;
-                            if let Some(worker) = &delivery {
-                                *ready_client.lock().unwrap() = Some(Arc::clone(&worker.client));
-                            }
-                        }
-                        thread::sleep(POLL);
+                let _ = supervisor.control.signals.runtime.set(thread::current());
+                let result = (|| {
+                    let bound = {
+                        let store = storage
+                            .lock()
+                            .map_err(|_| RuntimeError::WorkerStopped("storage"))?;
+                        bind(&settings, supervisor.control.clone(), &store)
+                            .map_err(RuntimeError::Interface)?
+                    };
+                    supervisor.start_lanes(replay, storage, bound)?;
+                    supervisor.startup.commit(&supervisor.control)?;
+                    if committed.send(()).is_err() {
+                        return Ok(());
                     }
-                    Ok(())
+                    supervisor.monitor()
                 })();
-
-                admission.close();
-                stop.request_shutdown();
-                ready_client.lock().unwrap().take();
-                if let Some(delivery) = &delivery {
-                    delivery.verifier.stop();
-                }
-                if let Some(replay) = replay {
-                    result = combine(join_replay(replay), result);
-                }
-                if let Some(delivery) = delivery {
-                    result = combine(result, delivery.join());
-                }
-                combine(
-                    result,
-                    service
-                        .shutdown()
-                        .map_err(|_| RuntimeError::WorkerStopped("coordinator")),
-                )
+                combine(result, supervisor.teardown())
             })
             .map_err(|error| RuntimeError::Thread(error.kind()))?;
-        Ok(Self {
+        let mut runtime = Self {
             control,
-            hosted,
+            interface,
             owner: Some(owner),
-        })
+        };
+        if ready.recv().is_err() {
+            runtime.join_owner()?;
+            return Err(RuntimeError::Cancelled);
+        }
+        Ok(runtime)
     }
 
     pub fn control(&self) -> Control {
         self.control.clone()
-    }
-
-    /// The client shared by automatic delivery and an optional hosted control
-    /// adapter. It becomes available after recovery enables hosted delivery.
-    pub fn hosted_client(&self) -> Option<Arc<BotClient>> {
-        let client = self.hosted.lock().unwrap();
-        if self.control.is_shutting_down() {
-            return None;
-        }
-        client.clone()
     }
 
     pub fn shutdown(self) -> Result<(), RuntimeError> {
@@ -202,79 +327,193 @@ impl ArchiveRuntime {
     }
 
     fn join_owner(&mut self) -> Result<(), RuntimeError> {
-        self.owner.take().map_or(Ok(()), |owner| {
-            owner
-                .join()
-                .map_err(|_| RuntimeError::WorkerStopped("runtime"))?
-        })
+        self.owner
+            .take()
+            .map_or(Ok(()), |owner| join_lane("runtime", owner))
     }
 }
 
-impl Drop for ArchiveRuntime {
+impl<H> Drop for ArchiveRuntime<H> {
     fn drop(&mut self) {
         self.control.request_shutdown();
         let _ = self.join_owner();
     }
 }
 
-fn join_replay(replay: JoinHandle<Result<(), MediaError>>) -> Result<(), RuntimeError> {
-    replay
-        .join()
-        .map_err(|_| RuntimeError::WorkerStopped("startup replay"))?
-        .map_err(RuntimeError::Replay)
+struct Supervisor {
+    service: Option<Service>,
+    control: Control,
+    startup: StartupCancellation,
+    admission: StartupAdmission,
+    replay: Option<Lane>,
+    delivery: Option<Lane>,
+    session: Option<Lane>,
 }
 
-struct DeliveryWorker {
-    client: Arc<BotClient>,
-    verifier: DeliveryVerifier,
-    thread: JoinHandle<Result<(), MediaError>>,
-}
-
-impl DeliveryWorker {
-    fn start(
-        storage: &Arc<Mutex<MediaStorage>>,
-        stop: &Control,
-        create_client: impl FnOnce(&MediaStorage) -> Result<BotClient, telegram::Error>,
-    ) -> Result<Option<Self>, RuntimeError> {
-        let (client, spool) = {
-            let store = storage
-                .lock()
-                .map_err(|_| RuntimeError::WorkerStopped("storage"))?;
-            let client = Arc::new(create_client(&store).map_err(RuntimeError::Hosted)?);
-            (client, store.transfer_spool())
+impl Supervisor {
+    fn start_lanes(
+        &mut self,
+        mut replay: StartupReplay,
+        storage: Arc<Mutex<MediaStorage>>,
+        interface: BoundInterface,
+    ) -> Result<(), RuntimeError> {
+        let has_delivery = interface.delivery.is_some();
+        let (handle, run): (_, RunDelivery) = if let Some(attach) = interface.delivery {
+            attach(storage).map_err(RuntimeError::Delivery)?
+        } else {
+            let scheduler =
+                DeliveryLoop::maintenance_only(storage).map_err(RuntimeError::Delivery)?;
+            (
+                scheduler.handle(),
+                Box::new(move |stop| scheduler.run_maintenance(|| stop.request_shutdown())),
+            )
         };
-        let delivery = DeliveryLoop::new(
-            Arc::clone(storage),
-            HostedDelivery::new(Arc::clone(&client), spool),
-        )
-        .map_err(RuntimeError::Delivery)?;
-        let handle = delivery.handle();
-        if !stop.register_delivery_stop(handle.clone()) {
-            return Ok(None);
+        if !self.control.register_delivery_stop(handle.clone()) {
+            return Err(RuntimeError::Cancelled);
         }
-        let verifier = DeliveryVerifier::start(Arc::clone(&client), handle.clone())
-            .map_err(|error| RuntimeError::Thread(error.kind()))?;
-        let thread = thread::Builder::new()
-            .name("hosted-delivery".into())
-            .spawn(move || delivery.run())
-            .map_err(|error| RuntimeError::Thread(error.kind()))?;
-        Ok(Some(Self {
-            client,
-            verifier,
-            thread,
-        }))
+        let stop = self.control.clone();
+        self.delivery = Some(self.spawn("archive-maintenance", true, move || {
+            run(stop).map_err(RuntimeError::Delivery)
+        })?);
+        if let Some(run) = interface.session {
+            let control = self.control.clone();
+            let delivery = has_delivery.then_some(handle);
+            self.session = Some(self.spawn("archive-interface", true, move || {
+                run(control, delivery).map_err(RuntimeError::Interface)
+            })?);
+        }
+        let stop = self.control.clone();
+        self.replay = Some(self.spawn("startup-replay", false, move || {
+            loop {
+                match replay
+                    .advance_durable(|| stop.is_shutting_down())
+                    .inspect_err(|_| stop.request_shutdown())
+                    .map_err(RuntimeError::Replay)?
+                {
+                    StartupProgress::Cancelled | StartupProgress::Complete => return Ok(()),
+                    StartupProgress::Pending | StartupProgress::DeliveryReady => {}
+                }
+            }
+        })?);
+        Ok(())
     }
 
-    fn is_finished(&self) -> bool {
-        self.thread.is_finished()
+    fn spawn(
+        &self,
+        name: &'static str,
+        needs_delivery: bool,
+        run: impl FnOnce() -> Result<(), RuntimeError> + Send + 'static,
+    ) -> Result<Lane, RuntimeError> {
+        let (startup, admission, stop) = (
+            self.startup.clone(),
+            self.admission.clone(),
+            self.control.clone(),
+        );
+        let wake = WakeOwner(thread::current());
+        thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let _wake = wake;
+                if startup.wait() {
+                    while needs_delivery && !admission.delivery_ready() && !stop.is_shutting_down()
+                    {
+                        thread::park_timeout(POLL);
+                    }
+                    if !stop.is_shutting_down() {
+                        return run();
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|error| RuntimeError::Thread(error.kind()))
     }
 
-    fn join(self) -> Result<(), RuntimeError> {
-        self.thread
-            .join()
-            .map_err(|_| RuntimeError::WorkerStopped("delivery"))?
-            .map_err(RuntimeError::Delivery)
+    fn monitor(&mut self) -> Result<(), RuntimeError> {
+        loop {
+            if finished(&self.replay) {
+                join_lane("startup replay", self.replay.take().unwrap())?;
+            }
+            if self
+                .control
+                .signals
+                .coordinator_failed
+                .load(Ordering::Acquire)
+            {
+                // Teardown joins the failed coordinator after stopping its peers.
+                return Ok(());
+            }
+            if self.control.is_shutting_down() {
+                return Ok(());
+            }
+            if self
+                .service
+                .as_ref()
+                .is_some_and(|service| finished(&service.thread))
+            {
+                return Err(RuntimeError::WorkerStopped("coordinator"));
+            }
+            if finished(&self.delivery) {
+                join_lane("delivery", self.delivery.take().unwrap())?;
+                if !self.control.is_shutting_down() {
+                    return Err(RuntimeError::WorkerStopped("delivery"));
+                }
+            }
+            if finished(&self.session) {
+                join_lane("interface", self.session.take().unwrap())?;
+                self.control.set_transport_available(false);
+            }
+            thread::park_timeout(POLL);
+        }
     }
+
+    fn teardown(&mut self) -> Result<(), RuntimeError> {
+        self.control.request_shutdown();
+        self.startup.cancel();
+        let mut result = Ok(());
+        for (name, lane) in [
+            ("startup replay", self.replay.take()),
+            ("delivery", self.delivery.take()),
+            ("interface", self.session.take()),
+        ] {
+            if let Some(lane) = lane {
+                // In particular, keep a replay failure observed during shutdown.
+                result = combine(result, join_lane(name, lane));
+            }
+        }
+        if let Some(service) = self.service.take() {
+            result = combine(
+                result,
+                service
+                    .shutdown()
+                    .map_err(|_| RuntimeError::WorkerStopped("coordinator")),
+            );
+        }
+        result
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        if self.service.is_some() {
+            let _ = self.teardown();
+        }
+    }
+}
+
+struct WakeOwner(thread::Thread);
+
+impl Drop for WakeOwner {
+    fn drop(&mut self) {
+        self.0.unpark();
+    }
+}
+
+fn finished<T>(lane: &Option<JoinHandle<T>>) -> bool {
+    lane.as_ref().is_some_and(JoinHandle::is_finished)
+}
+
+fn join_lane(name: &'static str, lane: Lane) -> Result<(), RuntimeError> {
+    lane.join().map_err(|_| RuntimeError::WorkerStopped(name))?
 }
 
 fn combine(

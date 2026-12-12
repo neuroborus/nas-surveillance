@@ -159,6 +159,86 @@ pub trait DeliveryAdapter: Send + Sync + 'static {
     fn notify(&self, notice: DeliveryNotice, operation: &Operation) -> NoticeOutcome;
 }
 
+/// Explicit local verification required by the checked archive runtime.
+/// These methods run under the store mutex and must use bounded local state.
+pub trait CheckedDeliveryAdapter: DeliveryAdapter {
+    fn verify_route(&self, route: RouteId) -> bool;
+    fn bind_attempt(&self, route: RouteId, operation: &Arc<Operation>) -> bool;
+    fn verify_attempt(&self, route: RouteId, operation: &Operation) -> bool;
+}
+
+pub(crate) struct Checked<A>(A);
+
+impl<A: CheckedDeliveryAdapter> DeliveryAdapter for Checked<A> {
+    type Payload = A::Payload;
+
+    fn route_verified(&self, route: RouteId) -> bool {
+        self.0.verify_route(route)
+    }
+
+    fn bind_route(&self, route: RouteId, operation: &Arc<Operation>) -> bool {
+        self.0.bind_attempt(route, operation)
+    }
+
+    fn route_bound(&self, route: RouteId, operation: &Operation) -> bool {
+        self.0.verify_attempt(route, operation)
+    }
+
+    fn prepare(
+        &self,
+        source: SourceReader<'_>,
+        request: PartRequest,
+        video_max_bytes: u64,
+        operation: &Operation,
+    ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
+        self.0.prepare(source, request, video_max_bytes, operation)
+    }
+
+    fn shared_transfer_spool(&self) -> Option<&TransferSpool> {
+        self.0.shared_transfer_spool()
+    }
+
+    fn prepare_direct(
+        &self,
+        source: SourceReader<'_>,
+        request: PartRequest,
+        video_max_bytes: u64,
+    ) -> Option<PreparedPart<Self::Payload>> {
+        self.0.prepare_direct(source, request, video_max_bytes)
+    }
+
+    fn prepare_reserved(
+        &self,
+        source: SourceReader<'_>,
+        request: PartRequest,
+        video_max_bytes: u64,
+        operation: &Operation,
+        reservation: &TransferReservation,
+    ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
+        self.0
+            .prepare_reserved(source, request, video_max_bytes, operation, reservation)
+    }
+
+    fn send(
+        &self,
+        dispatch: &mut Dispatch<PreparedReader<Self::Payload>>,
+        operation: &Operation,
+    ) -> SendOutcome {
+        self.0.send(dispatch, operation)
+    }
+
+    fn notify(&self, notice: DeliveryNotice, operation: &Operation) -> NoticeOutcome {
+        self.0.notify(notice, operation)
+    }
+}
+
+impl<A: CheckedDeliveryAdapter> DeliveryLoop<Checked<A>> {
+    pub(crate) fn checked(storage: SharedStorage, adapter: A) -> Result<Self, MediaError> {
+        // Checked startup replay restores the notice retry before dispatch.
+        Self::attach_adapter(storage, Checked(adapter), MediaStorage::delivery_now, false)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryNotice {
     pub route: RouteId,
@@ -439,6 +519,14 @@ impl DeliveryHandle {
             signal.stop();
         }
     }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.0.upgrade().is_none_or(|signal| signal.stopped())
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.0.strong_count() != 0
+    }
 }
 
 type Clock = dyn Fn() -> Result<i64, MediaError> + Send + Sync;
@@ -532,79 +620,38 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         adapter: A,
         clock: impl Fn() -> Result<i64, MediaError> + Send + Sync + 'static,
     ) -> Result<Self, MediaError> {
+        Self::attach_adapter(storage, adapter, clock, true)
+    }
+
+    fn attach_adapter(
+        storage: SharedStorage,
+        adapter: A,
+        clock: impl Fn() -> Result<i64, MediaError> + Send + Sync + 'static,
+        recover_notice: bool,
+    ) -> Result<Self, MediaError> {
         if let Some(spool) = adapter.shared_transfer_spool() {
             if !spool.shares_owner(&*lock(&storage)?) {
                 return Err(MediaError::Unavailable);
             }
             spool.protect_shared_workspace()?;
         }
-        let signal = Arc::new(DeliverySignal::default());
-        let (archive_workers, attempt_timeout) = MediaStorage::attach_delivery(&storage, &signal)?;
-        Ok(Self {
-            context: Arc::new(WorkerContext {
-                adapter,
-                storage,
-                signal,
-                clock: Arc::new(clock),
-                #[cfg(test)]
-                hook: None,
-            }),
-            workers: Vec::new(),
-            archive_workers,
-            attempt_timeout,
-            file_worker: None,
-            maintenance_next: 0,
-            maintenance_db_next: 0,
-            writer_retry_after: None,
-            maintenance_pending: [true; Maintenance::ALL.len()],
-            preview_selection: None,
-            archive_selection: None,
-            notice_first: false,
-            workspace_retry: [None; 2],
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_checkpoint_hook(
-        &mut self,
-        hook: impl Fn(Checkpoint) + Send + Sync + 'static,
-    ) {
-        Arc::get_mut(&mut self.context)
-            .expect("no workers yet")
-            .hook = Some(Box::new(hook));
-    }
-
-    pub fn handle(&self) -> DeliveryHandle {
-        DeliveryHandle(Arc::downgrade(&self.context.signal))
+        Self::attach(storage, adapter, clock, recover_notice)
     }
 
     /// Run until stopped. Shutdown cancels and joins workers before returning.
-    pub fn run(mut self) -> Result<(), MediaError> {
-        while !self.context.signal.stopped() {
-            let wait = match self.tick() {
-                Ok(wait) => wait,
-                Err(MediaError::State(StorageError::Busy)) => SETTLE_RETRY,
-                Err(error) => return Err(error),
-            };
-            self.context.signal.wait(wait);
-        }
-        self.stop_workers()
+    pub fn run(self) -> Result<(), MediaError> {
+        self.run_notifying(|| {})
+    }
+
+    pub(crate) fn run_notifying(self, fatal: impl FnOnce()) -> Result<(), MediaError> {
+        self.run_until(Self::tick, fatal)
     }
 
     pub(crate) fn tick(&mut self) -> Result<Duration, MediaError> {
         self.reap()?;
-        if self
-            .file_worker
-            .as_ref()
-            .is_some_and(|worker| worker.done.load(Ordering::Acquire))
-        {
-            self.join_file_worker()?;
-        }
-        let now = (self.context.clock)()?;
-        let storage = Arc::clone(&self.context.storage);
-        let (more, retry) = {
-            let mut store = lock(&storage)?;
-            let more = self.maintain(&mut store, now)?;
+        let (now, more) = self.maintenance_turn()?;
+        let retry = {
+            let store = lock(&self.context.storage)?;
             for worker in &self.workers {
                 let terminal = match worker.work {
                     Work::Preview(job) | Work::Archive(job) => store.delivery_terminal(job)?,
@@ -614,11 +661,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
                     worker.operation.cancel();
                 }
             }
-            (
-                more,
-                store
-                    .next_delivery_wake(now, |route| self.context.adapter.route_verified(route))?,
-            )
+            store.next_delivery_wake(now, |route| self.context.adapter.route_verified(route))?
         };
 
         let previews = self
@@ -671,92 +714,6 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
                 .flatten()
                 .fold(STORAGE_POLL, Duration::min)
         })
-    }
-
-    fn maintain(&mut self, store: &mut MediaStorage, now: i64) -> Result<bool, MediaError> {
-        let count = Maintenance::ALL.len();
-        if self
-            .context
-            .signal
-            .capacity_released
-            .swap(false, Ordering::AcqRel)
-        {
-            self.writer_retry_after = None;
-            self.workspace_retry = [None; 2];
-        }
-        let writers_due = store.writer_retries_enabled()
-            && self
-                .writer_retry_after
-                .is_none_or(|retry| Instant::now() >= retry);
-        let eligible = |index: usize, file_busy: bool| {
-            let category = Maintenance::ALL[index];
-            (!file_busy || !category.uses_files())
-                && (!matches!(category, Maintenance::Writers) || writers_due)
-        };
-        let file_busy = self.file_worker.is_some();
-        let cursor = if file_busy {
-            &mut self.maintenance_db_next
-        } else {
-            &mut self.maintenance_next
-        };
-        let next = (0..count)
-            .map(|offset| (*cursor + offset) % count)
-            .find(|&index| self.maintenance_pending[index] && eligible(index, file_busy));
-        if let Some(index) = next {
-            let category = Maintenance::ALL[index];
-            let (more, files) = store.delivery_maintenance(category, now)?;
-            self.maintenance_pending[index] = more;
-            let writer_round_end = matches!(category, Maintenance::Writers) && !more;
-            *cursor = (index + 1) % count;
-            if !files.is_empty() {
-                // Database-only turns must not move the cursor past file work.
-                self.maintenance_db_next = *cursor;
-                self.start_file_worker(files, now, writer_round_end)?;
-            } else if writer_round_end {
-                self.writer_retry_after = Some(Instant::now() + WRITER_RETRY_BACKOFF);
-            }
-        }
-        let file_busy = self.file_worker.is_some();
-        let more =
-            (0..count).any(|index| self.maintenance_pending[index] && eligible(index, file_busy));
-        if !more {
-            for index in (0..count).filter(|&index| {
-                matches!(Maintenance::ALL[index], Maintenance::Writers)
-                    || eligible(index, file_busy)
-            }) {
-                self.maintenance_pending[index] = true;
-            }
-        }
-        Ok(more)
-    }
-
-    fn start_file_worker(
-        &mut self,
-        files: Vec<FileCandidate>,
-        now: i64,
-        writer_round_end: bool,
-    ) -> Result<(), MediaError> {
-        let storage = Arc::clone(&self.context.storage);
-        let signal = Arc::clone(&self.context.signal);
-        let clock = Arc::clone(&self.context.clock);
-        let done = Arc::new(AtomicBool::new(false));
-        let completion = Arc::clone(&done);
-        let thread = thread::Builder::new()
-            .name("media-maintenance".into())
-            .spawn(move || {
-                let _exit = WorkerExit {
-                    signal: &signal,
-                    done: &completion,
-                };
-                MediaProducer::new(&storage)
-                    .run_maintenance_files(files, now, &|| clock(), || signal.stopped())
-            })?;
-        self.file_worker = Some(FileWorker {
-            writer_round_end,
-            done,
-            thread,
-        });
-        Ok(())
     }
 
     fn fill_archive_slots(&mut self, free: usize, now: i64) -> Result<bool, MediaError> {
@@ -972,7 +929,191 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
     }
 }
 
+impl DeliveryLoop<()> {
+    pub(crate) fn maintenance_only(storage: SharedStorage) -> Result<Self, MediaError> {
+        Self::attach(storage, (), MediaStorage::delivery_now, false)
+    }
+
+    pub(crate) fn run_maintenance(self, fatal: impl FnOnce()) -> Result<(), MediaError> {
+        self.run_until(
+            |scheduler| {
+                let (_, more) = scheduler.maintenance_turn()?;
+                Ok(if more { Duration::ZERO } else { STORAGE_POLL })
+            },
+            fatal,
+        )
+    }
+}
+
 impl<A> DeliveryLoop<A> {
+    fn attach(
+        storage: SharedStorage,
+        adapter: A,
+        clock: impl Fn() -> Result<i64, MediaError> + Send + Sync + 'static,
+        recover_notice: bool,
+    ) -> Result<Self, MediaError> {
+        let signal = Arc::new(DeliverySignal::default());
+        let (archive_workers, attempt_timeout) =
+            MediaStorage::attach_delivery(&storage, &signal, recover_notice)?;
+        Ok(Self {
+            context: Arc::new(WorkerContext {
+                adapter,
+                storage,
+                signal,
+                clock: Arc::new(clock),
+                #[cfg(test)]
+                hook: None,
+            }),
+            workers: Vec::new(),
+            archive_workers,
+            attempt_timeout,
+            file_worker: None,
+            maintenance_next: 0,
+            maintenance_db_next: 0,
+            writer_retry_after: None,
+            maintenance_pending: [true; Maintenance::ALL.len()],
+            preview_selection: None,
+            archive_selection: None,
+            notice_first: false,
+            workspace_retry: [None; 2],
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_checkpoint_hook(
+        &mut self,
+        hook: impl Fn(Checkpoint) + Send + Sync + 'static,
+    ) {
+        Arc::get_mut(&mut self.context)
+            .expect("no workers yet")
+            .hook = Some(Box::new(hook));
+    }
+
+    pub fn handle(&self) -> DeliveryHandle {
+        DeliveryHandle(Arc::downgrade(&self.context.signal))
+    }
+
+    fn run_until(
+        mut self,
+        tick: impl Fn(&mut Self) -> Result<Duration, MediaError>,
+        fatal: impl FnOnce(),
+    ) -> Result<(), MediaError> {
+        // Fence the runtime before this loop drops and joins its workers,
+        // including when adapter code unwinds out of a scheduler turn.
+        let mut notify = FatalSchedulerExit(Some(fatal));
+        while !self.context.signal.stopped() {
+            let wait = match tick(&mut self) {
+                Ok(wait) => wait,
+                Err(MediaError::State(StorageError::Busy)) => SETTLE_RETRY,
+                Err(error) => return Err(error),
+            };
+            self.context.signal.wait(wait);
+        }
+        notify.0.take();
+        self.stop_workers()
+    }
+
+    fn maintenance_turn(&mut self) -> Result<(i64, bool), MediaError> {
+        if self
+            .file_worker
+            .as_ref()
+            .is_some_and(|worker| worker.done.load(Ordering::Acquire))
+        {
+            self.join_file_worker()?;
+        }
+        let now = (self.context.clock)()?;
+        let storage = Arc::clone(&self.context.storage);
+        let mut store = lock(&storage)?;
+        let more = self.maintain(&mut store, now)?;
+        Ok((now, more))
+    }
+
+    fn maintain(&mut self, store: &mut MediaStorage, now: i64) -> Result<bool, MediaError> {
+        let count = Maintenance::ALL.len();
+        if self
+            .context
+            .signal
+            .capacity_released
+            .swap(false, Ordering::AcqRel)
+        {
+            self.writer_retry_after = None;
+            self.workspace_retry = [None; 2];
+        }
+        let writers_due = store.writer_retries_enabled()
+            && self
+                .writer_retry_after
+                .is_none_or(|retry| Instant::now() >= retry);
+        let eligible = |index: usize, file_busy: bool| {
+            let category = Maintenance::ALL[index];
+            (!file_busy || !category.uses_files())
+                && (!matches!(category, Maintenance::Writers) || writers_due)
+        };
+        let file_busy = self.file_worker.is_some();
+        let cursor = if file_busy {
+            &mut self.maintenance_db_next
+        } else {
+            &mut self.maintenance_next
+        };
+        let next = (0..count)
+            .map(|offset| (*cursor + offset) % count)
+            .find(|&index| self.maintenance_pending[index] && eligible(index, file_busy));
+        if let Some(index) = next {
+            let category = Maintenance::ALL[index];
+            let (more, files) = store.delivery_maintenance(category, now)?;
+            self.maintenance_pending[index] = more;
+            let writer_round_end = matches!(category, Maintenance::Writers) && !more;
+            *cursor = (index + 1) % count;
+            if !files.is_empty() {
+                // Database-only turns must not move the cursor past file work.
+                self.maintenance_db_next = *cursor;
+                self.start_file_worker(files, now, writer_round_end)?;
+            } else if writer_round_end {
+                self.writer_retry_after = Some(Instant::now() + WRITER_RETRY_BACKOFF);
+            }
+        }
+        let file_busy = self.file_worker.is_some();
+        let more =
+            (0..count).any(|index| self.maintenance_pending[index] && eligible(index, file_busy));
+        if !more {
+            for index in (0..count).filter(|&index| {
+                matches!(Maintenance::ALL[index], Maintenance::Writers)
+                    || eligible(index, file_busy)
+            }) {
+                self.maintenance_pending[index] = true;
+            }
+        }
+        Ok(more)
+    }
+
+    fn start_file_worker(
+        &mut self,
+        files: Vec<FileCandidate>,
+        now: i64,
+        writer_round_end: bool,
+    ) -> Result<(), MediaError> {
+        let storage = Arc::clone(&self.context.storage);
+        let signal = Arc::clone(&self.context.signal);
+        let clock = Arc::clone(&self.context.clock);
+        let done = Arc::new(AtomicBool::new(false));
+        let completion = Arc::clone(&done);
+        let thread = thread::Builder::new()
+            .name("media-maintenance".into())
+            .spawn(move || {
+                let _exit = WorkerExit {
+                    signal: &signal,
+                    done: &completion,
+                };
+                MediaProducer::new(&storage)
+                    .run_maintenance_files(files, now, &|| clock(), || signal.stopped())
+            })?;
+        self.file_worker = Some(FileWorker {
+            writer_round_end,
+            done,
+            thread,
+        });
+        Ok(())
+    }
+
     fn stop_workers(&mut self) -> Result<(), MediaError> {
         self.context.signal.stop();
         let mut result = Ok(());
@@ -996,6 +1137,16 @@ impl<A> DeliveryLoop<A> {
                 result
             }
             None => Ok(()),
+        }
+    }
+}
+
+struct FatalSchedulerExit<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for FatalSchedulerExit<F> {
+    fn drop(&mut self) {
+        if let Some(notify) = self.0.take() {
+            notify();
         }
     }
 }
@@ -1321,10 +1472,14 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
             return Ok(());
         }
         self.checkpoint_hook(Checkpoint::AfterNoticeDispatch);
-        let outcome = if self.stopping(operation) {
-            NoticeOutcome::Retry
-        } else {
+        let current = {
+            let store = lock(&self.storage)?;
+            store.notice_authorized(notice.route) && self.route_current(notice.route, operation)
+        };
+        let outcome = if current && !self.stopping(operation) {
             self.adapter.notify(notice, operation)
+        } else {
+            NoticeOutcome::Retry
         };
         self.checkpoint_hook(Checkpoint::AfterNoticeOutcome);
         let delay = match outcome {

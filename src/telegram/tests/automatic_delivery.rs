@@ -143,6 +143,15 @@ impl Fixture {
 }
 
 fn publish_preview(store: &mut MediaStorage, incident: IncidentId, preview: &[u8]) -> MediaId {
+    publish_preview_at(store, incident, preview, NOW)
+}
+
+fn publish_preview_at(
+    store: &mut MediaStorage,
+    incident: IncidentId,
+    preview: &[u8],
+    now: i64,
+) -> MediaId {
     let id = store.begin_preview(incident).unwrap();
     store
         .grow(id, preview.len() as u64, 0)
@@ -150,7 +159,7 @@ fn publish_preview(store: &mut MediaStorage, incident: IncidentId, preview: &[u8
         .source
         .write_all(preview)
         .unwrap();
-    store.publish(id, NOW, &[]).unwrap();
+    store.publish(id, now, &[]).unwrap();
     id
 }
 
@@ -2150,30 +2159,53 @@ fn stalled_media_send_expires_before_pending_refresh_finishes() {
 #[test]
 #[ignore = "requires local FFmpeg and FFprobe"]
 fn media_receipt_busy_retry_rechecks_current_scope_and_preserves_a_renewed_scope() {
-    use std::sync::mpsc;
+    use crate::storage::{StartupProgress, StoragePreflight};
+    use std::{os::unix::fs::DirBuilderExt, sync::mpsc};
     static BUSY_HANDLER_CALLED: AtomicBool = AtomicBool::new(false);
 
     enum Case {
         Renew,
         Expire,
         Remove,
+        Shutdown,
     }
 
-    for case in [Case::Renew, Case::Expire, Case::Remove] {
-        let confirmed = matches!(case, Case::Renew);
+    for case in [Case::Renew, Case::Expire, Case::Remove, Case::Shutdown] {
+        let shutdown = matches!(case, Case::Shutdown);
+        let confirmed = matches!(case, Case::Renew | Case::Shutdown);
         let expire = matches!(case, Case::Expire);
         let fixture = Fixture::new();
         let settings = fixture.delivery_settings(12);
         let preview = fs::read(fixture.generate("preview.mp4", "160x90", "1.2")).unwrap();
         let mut store = MediaStorage::open(&settings).unwrap();
-        let event = store.start_incident(NOW).unwrap();
-        let preview_id = publish_preview(&mut store, event.incident, &preview);
+        let now = if shutdown {
+            MediaStorage::delivery_now().unwrap()
+        } else {
+            NOW
+        };
+        let event = store.start_incident(now).unwrap();
+        let preview_id = publish_preview_at(&mut store, event.incident, &preview, now);
         let job = store
-            .automatic_jobs_after_at(preview_id, None, NOW)
+            .automatic_jobs_after_at(preview_id, None, now)
             .unwrap()[0]
             .0;
+        let store = if shutdown {
+            drop(store);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&settings.storage().scratch_path)
+                .unwrap();
+            let checked = StoragePreflight::check(&settings).unwrap();
+            let mut replay = MediaStorage::prepare(&settings, checked)
+                .unwrap()
+                .startup_replay();
+            while replay.advance_durable(|| false).unwrap() != StartupProgress::Complete {}
+            replay.shared_storage()
+        } else {
+            Arc::new(Mutex::new(store))
+        };
         let (mut client, lookups) = scripted_lookup(&settings);
-        use_storage_policy(&mut client, &store);
+        use_storage_policy(&mut client, &store.lock().unwrap());
         let clock = TestClock::install(&mut client);
         let (sending, send_started) = mpsc::channel();
         let (client, calls) = with_mock_send(client, move |request| {
@@ -2189,10 +2221,14 @@ fn media_receipt_busy_retry_rechecks_current_scope_and_preserves_a_renewed_scope
             }
         });
         let client = Arc::new(client);
-        let adapter = HostedDelivery::new(Arc::clone(&client), store.transfer_spool());
-        let store = Arc::new(Mutex::new(store));
+        let spool = if shutdown {
+            store.lock().unwrap().checked_transfer_spool()
+        } else {
+            store.lock().unwrap().transfer_spool()
+        };
+        let adapter = HostedDelivery::new(Arc::clone(&client), spool);
         let mut delivery =
-            DeliveryLoop::with_clock(Arc::clone(&store), adapter, || Ok(NOW)).unwrap();
+            DeliveryLoop::with_clock(Arc::clone(&store), adapter, move || Ok(now)).unwrap();
         let wait = Duration::from_secs(3);
         let (stage, reached) = mpsc::channel();
         let (release, gate) = mpsc::channel();
@@ -2238,11 +2274,15 @@ fn media_receipt_busy_retry_rechecks_current_scope_and_preserves_a_renewed_scope
             Checkpoint::ReceiptBusy
         };
         assert!(reached.recv_timeout(wait).unwrap() == expected);
+        if shutdown {
+            store.lock().unwrap().startup_admission().unwrap().close();
+            handle.stop();
+        }
         clock.advance_to(&client, Duration::from_secs(7 * 60));
-        let refresh = lookups.recv_timeout(wait).unwrap();
+        let refresh = (!shutdown).then(|| lookups.recv_timeout(wait).unwrap());
         match case {
             Case::Renew => {
-                refresh.accept();
+                refresh.unwrap().accept();
                 wait_for_lookup_completion(&client);
                 assert!(!other_send.is_cancelled());
             }
@@ -2277,6 +2317,9 @@ fn media_receipt_busy_retry_rechecks_current_scope_and_preserves_a_renewed_scope
                     .unwrap();
                 assert!(verifier.status(LOOKUP_ROUTE).is_none());
             }
+            Case::Shutdown => {
+                assert!(verifier.status(LOOKUP_ROUTE).unwrap().expires_at.is_some());
+            }
         }
         assert!(
             !BUSY_HANDLER_CALLED.load(Ordering::Relaxed),
@@ -2309,6 +2352,9 @@ fn media_receipt_busy_retry_rechecks_current_scope_and_preserves_a_renewed_scope
         );
         drop(delivery);
         assert_eq!(calls.load(Ordering::Relaxed), 1 + usize::from(expire));
+        if shutdown {
+            assert!(lookups.try_recv().is_err());
+        }
     }
 }
 

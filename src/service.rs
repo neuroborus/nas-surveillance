@@ -1,10 +1,22 @@
 //! Runtime coordinator and transport-neutral control for the surveillance service.
 
+#[path = "service/runtime.rs"]
+mod archive_runtime;
 mod events;
 mod manual;
 mod recording;
-pub mod runtime;
 mod workers;
+
+pub mod runtime {
+    //! Checked archive lifecycle and the original hosted convenience type.
+    pub use super::archive_runtime::{
+        ArchiveRuntime as CheckedArchiveRuntime, BoundInterface, InterfaceError, RuntimeError,
+        StartupCancellation,
+    };
+
+    /// Archive runtime with the original hosted interface by default.
+    pub type ArchiveRuntime<H = crate::telegram::runtime::HostedClient> = CheckedArchiveRuntime<H>;
+}
 
 pub use events::{
     DeliveryAttempt, DeliveryCommand, DeliveryOutcome, EventAvailability, EventCommand, EventError,
@@ -27,7 +39,7 @@ use std::{
     fs::File,
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
@@ -63,7 +75,7 @@ use workers::{
 const INGRESS: usize = 16;
 const REPLIES: usize = 32;
 const MEDIA_BATCH: usize = 32;
-const POLL: Duration = Duration::from_millis(5);
+pub(crate) const POLL: Duration = Duration::from_millis(5);
 const IDLE_POLL: Duration = Duration::from_millis(50);
 const WORKER_RETRY: Duration = Duration::from_millis(100);
 const STATUS_REFRESH: Duration = Duration::from_secs(1);
@@ -323,6 +335,7 @@ pub enum Notice {
     RecordingWriteFailed(RecordingWriteError),
     RecordingWriteRecovered,
     TrackFailed(Source, SourceFailure),
+    SourceOpenFailed(CaptureError),
     TrackRecovered(Source),
     IntentFailed(StorageError),
     Pressure(Pressure),
@@ -351,7 +364,13 @@ pub struct Notification {
 
 struct Signals {
     shutdown: AtomicBool,
+    startup_pending: AtomicBool,
+    coordinator_failed: AtomicBool,
+    runtime: OnceLock<Thread>,
+    checked_admission: Option<StartupAdmission>,
     delivery_stop: Mutex<Option<DeliveryHandle>>,
+    #[cfg(test)]
+    before_manual_handoff: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     available: AtomicBool,
     replies: AtomicUsize,
     requester_revocations: Vec<(ControlOrigin, Arc<AtomicBool>)>,
@@ -460,7 +479,13 @@ impl Signals {
     fn new(routes: &[RouteId], origins: &[(crate::orchestrator::ActorId, RouteId)]) -> Self {
         Self {
             shutdown: AtomicBool::new(false),
+            startup_pending: AtomicBool::new(false),
+            coordinator_failed: AtomicBool::new(false),
+            runtime: OnceLock::new(),
+            checked_admission: None,
             delivery_stop: Mutex::new(None),
+            #[cfg(test)]
+            before_manual_handoff: Mutex::new(None),
             available: AtomicBool::new(false),
             replies: AtomicUsize::new(0),
             requester_revocations: origins
@@ -625,6 +650,9 @@ impl Control {
         origin: ControlOrigin,
         request: impl FnOnce(ReplyPort<T>) -> Request,
     ) -> Result<RequestTicket<T>, Admission> {
+        if self.signals.startup_pending.load(Ordering::Acquire) {
+            return Err(Admission::Stopped);
+        }
         self.signals
             .replies
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
@@ -716,11 +744,28 @@ impl Control {
     }
 
     pub fn request_shutdown(&self) {
+        let delivery = self.signals.delivery_stop.lock().unwrap();
+        if let Some(admission) = &self.signals.checked_admission {
+            self.signals.startup_pending.store(true, Ordering::Release);
+            admission.close();
+        }
         self.signals.shutdown.store(true, Ordering::Release);
-        if let Some(delivery) = self.signals.delivery_stop.lock().unwrap().as_ref() {
+        if let Some(delivery) = delivery.as_ref() {
             delivery.stop();
         }
         self.coordinator.unpark();
+        if let Some(runtime) = self.signals.runtime.get() {
+            runtime.unpark();
+        }
+    }
+
+    fn commit_startup(&self) -> bool {
+        let _fence = self.signals.delivery_stop.lock().unwrap();
+        if self.is_shutting_down() || self.signals.coordinator_failed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.signals.startup_pending.store(false, Ordering::Release);
+        true
     }
 
     fn register_delivery_stop(&self, handle: DeliveryHandle) -> bool {
@@ -732,8 +777,12 @@ impl Control {
         true
     }
 
-    pub(crate) fn is_shutting_down(&self) -> bool {
+    pub fn is_shutting_down(&self) -> bool {
         self.signals.shutdown.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn checked_shutdown_requested(&self) -> bool {
+        self.signals.checked_admission.is_some() && self.is_shutting_down()
     }
 }
 
@@ -754,6 +803,20 @@ impl std::fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
+// A panicking coordinator must notify its supervisor before scoped worker joins.
+struct CoordinatorExit<'a>(&'a Signals);
+
+impl Drop for CoordinatorExit<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.coordinator_failed.store(true, Ordering::Release);
+        }
+        if let Some(runtime) = self.0.runtime.get() {
+            runtime.unpark();
+        }
+    }
+}
+
 /// Owns the coordinator and joins its workers on shutdown.
 pub struct Service {
     control: Control,
@@ -767,8 +830,8 @@ fn open_source(
 ) -> Result<Box<dyn SourceSession>, CaptureError> {
     let session = match mode {
         SourceMode::Surveillance => capture.start_surveillance(Arc::clone(cancelled)),
-        SourceMode::Snapshot => capture.start_video_only(),
-        SourceMode::Clip => capture.start_manual_clip(),
+        SourceMode::Snapshot => capture.start_temporary(false, Arc::clone(cancelled)),
+        SourceMode::Clip => capture.start_temporary(true, Arc::clone(cancelled)),
     }?;
     Ok(Box::new(session))
 }
@@ -809,6 +872,21 @@ impl Service {
         + Send
         + 'static,
     ) -> Result<Self, StartError> {
+        Self::with_archive_startup(settings, archive, source_start, false)
+    }
+
+    fn with_archive_startup(
+        settings: impl Into<Arc<Settings>>,
+        archive: Arc<Mutex<MediaStorage>>,
+        source_start: impl FnMut(
+            &mut Capture<'_>,
+            SourceMode,
+            &Arc<AtomicBool>,
+        ) -> Result<Box<dyn SourceSession>, CaptureError>
+        + Send
+        + 'static,
+        fenced: bool,
+    ) -> Result<Self, StartError> {
         let settings = settings.into();
         if !archive
             .lock()
@@ -829,6 +907,7 @@ impl Service {
             (
                 ServiceStorage::Archive(archive),
                 |storage: &mut Storage, write: IntentWrite| storage.commit_intent(write.desired()),
+                fenced,
             ),
             builder,
         )
@@ -905,7 +984,7 @@ impl Service {
             recorder,
             publication,
             source_start,
-            (ServiceStorage::Standalone(storage), write_intent),
+            (ServiceStorage::Standalone(storage), write_intent, false),
             builder,
         )
     }
@@ -921,9 +1000,10 @@ impl Service {
         ) -> Result<Box<dyn SourceSession>, CaptureError>
         + Send
         + 'static,
-        (mut storage, write_intent): (
+        (mut storage, write_intent, fenced): (
             ServiceStorage,
             impl FnMut(&mut Storage, IntentWrite) -> Result<(), StorageError> + Send + 'static,
+            bool,
         ),
         builder: impl manual::MediaBuilder + 'static,
     ) -> Result<Self, StartError> {
@@ -942,10 +1022,12 @@ impl Service {
             .map_err(StartError::Storage)?;
         let (commands, requests) = mpsc::sync_channel(INGRESS);
         let (startup, started) = mpsc::sync_channel(1);
-        let signals = Arc::new(Signals::new(
-            settings.delivery_routes(),
-            settings.control_origins(),
-        ));
+        let mut signals = Signals::new(settings.delivery_routes(), settings.control_origins());
+        if fenced {
+            signals.checked_admission = admission.clone();
+            *signals.startup_pending.get_mut() = true;
+        }
+        let signals = Arc::new(signals);
         let shared = Arc::clone(&signals);
         let thread = thread::Builder::new()
             .name("surveillance".into())
@@ -976,7 +1058,7 @@ impl Service {
                         )
                     })?;
                     thread::Builder::new().spawn_scoped(scope, move || {
-                        workers::record(recorder_port, recorder_units, recorder)
+                        workers::record(recorder_port, recorder_units, recorder, shutdown)
                     })?;
                     thread::Builder::new().spawn_scoped(scope, move || {
                         workers::publish(publication_port, publication, shutdown)
@@ -990,7 +1072,7 @@ impl Service {
                         settings.control_origins(),
                         admission.as_ref().is_none_or(StartupAdmission::complete),
                     );
-                    Coordinator {
+                    let mut coordinator = Coordinator {
                         core,
                         settings,
                         signals: &shared,
@@ -1017,8 +1099,10 @@ impl Service {
                         refresh_snapshot: Instant::now(),
                         started: Instant::now(),
                         shutting_down: false,
-                    }
-                    .run(initial);
+                    };
+                    // Unwinding drops the guard before the coordinator and its capture.
+                    let _exit = CoordinatorExit(&shared);
+                    coordinator.run(initial);
                     Ok(())
                 });
                 match result {
@@ -1184,7 +1268,7 @@ struct Coordinator<'a> {
 }
 
 impl Coordinator<'_> {
-    fn run(mut self, initial: Option<MediaEffect>) {
+    fn run(&mut self, initial: Option<MediaEffect>) {
         self.signals.notify(Notice::Started, 1);
         self.check_shutdown();
         if !self.shutting_down {
@@ -1734,7 +1818,7 @@ impl Coordinator<'_> {
 
     fn surveillance_source_report(&mut self, id: SessionId, report: SourceReport) {
         match report {
-            SourceReport::Opened(_, Some(source)) => {
+            SourceReport::Opened(_, Ok(source)) => {
                 let media = self.media.as_mut().expect("opening capture");
                 assert_eq!(id, media.id);
                 let epoch = CaptureEpoch::sample(source.elapsed());
@@ -1752,7 +1836,12 @@ impl Coordinator<'_> {
                     self.dispatch_quiescence();
                 }
             }
-            SourceReport::Opened(_, None) | SourceReport::Closed(_) => {
+            SourceReport::Opened(_, Err(_)) | SourceReport::Closed(_) => {
+                if let SourceReport::Opened(_, Err(error @ CaptureError::ScratchRejected(_))) =
+                    report
+                {
+                    self.signals.notify(Notice::SourceOpenFailed(error), 1);
+                }
                 let media = self.media.as_mut().expect("closed capture");
                 assert_eq!(media.id, id);
                 if let Some(teardown) = &mut media.stopping {
@@ -2052,7 +2141,10 @@ impl Coordinator<'_> {
                 }
             }
         }
-        if !self.shutting_down && !self.publication_in_flight {
+        if !self.shutting_down
+            && !self.signals.startup_pending.load(Ordering::Acquire)
+            && !self.publication_in_flight
+        {
             let now = Instant::now();
             let operation = if now >= self.refresh_snapshot {
                 workers::PublicationOperation::Snapshot

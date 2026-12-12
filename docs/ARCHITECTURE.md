@@ -3,13 +3,13 @@
 ## Status
 
 The Rust library assembles typed control, checked SQLite ownership, capture,
-archive recording and publication, bounded recovery and hosted delivery.
-Offline tests use generated media and fake HTTP. The amd64 package assets pin
-the Rust builder and Ubuntu runtime, with non-root Compose and scoped mounts.
+archive recording and publication, bounded recovery and hosted delivery. Offline
+tests use generated media and fake HTTP. The amd64 package pins the Rust builder
+and Ubuntu runtime with non-root Compose and scoped mounts.
 The production executable, diagnostic and HOST acceptance are pending.
 Schema v10 adds canonical owned-preview grants to the shared runtime.
-Hosted transfer workspaces now share the checked spool budget. Production
-rollover and live early-preview binding follow in their reviewed stages.
+Hosted transfer workspaces share the checked spool budget. Production rollover
+and live early-preview binding follow in their reviewed stages.
 [Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
@@ -234,9 +234,9 @@ result with video only. A microphone reopen outside the selected window
 can leave a continuous run available for the full clip. Worker completion
 time settles the collection deadline and starts the ten-second FFmpeg
 assembly deadline. The coordinator allows one 50 ms interval to receive a
-collection report without extending capture. Captured input is released
-before assembly and a temporary source must confirm release
-before output is handed off. Armed capture remains available to the recorder.
+collection report without extending capture. The worker releases input before
+assembly, and a temporary source must confirm release before handoff.
+Shutdown fences completed output. Armed capture stays available to the recorder.
 
 A single anonymous output is limited to the smallest of `scratch_bytes`,
 `video_max_bytes` and 32 MiB. These manual budgets are separate from the
@@ -345,34 +345,34 @@ passed 251 tests. [Replay and decode evidence](TESTING.md#archive-and-durable-de
 
 ### Automatic delivery readiness
 
-Originals remain held per route until the associated preview is confirmed
-or reaches a durable terminal disposition. Preview failures queue notices.
-Prepared open owns the verified state lock before SQLite and loads committed
-intent and writer grants. Explicit replay reclaims hosted workspaces on the
-verified spool and restores durable notice retry before dispatch. Workspace
-and retry-file I/O leave the store mutex available for intent writes. Replay
-serializes the SQLite restore and commits route policy before publishing it
-to the shared client. Standalone opens share these recovery operations. The retry file protects unstarted notices
-through SQLite contention and shutdown. Sent and ambiguous outcomes settle
-under the existing notice contract.
+Originals stay held per route until the preview is confirmed or durably terminal.
+Preview failures queue notices. Prepared open locks the verified state directory
+before SQLite and loads committed intent and writer grants. Replay reclaims transfer
+workspaces on the verified spool and restores state-directory `notice_retry` outside
+the store mutex. It commits route policy before dispatch. The retry file protects
+unstarted notices through contention and shutdown.
 
-At `DeliveryReady`, authorized manual media and hosted delivery can proceed
-while replay verifies previews and classifies interrupted writers. The
-shared client is available for binding hosted control without starting polling.
-Replay restores placement credit for the bounded owned-preview slot outside the
-store mutex. An actual owned declaration takes precedence over legacy producer
-recovery. Blocked output keeps its grant and route holds. Definitively lost
-output without recoverable custody records `unrecoverable` for eligible routes.
-Ready delivery requires verified claims, current routes and an unexpired source.
+The archive supervisor protects the shared workspace before camera or writer
+admission, even in capture-only startup. It registers stop and join handles before
+committing startup against cancellation. At `DeliveryReady`, authorized manual media
+and ready deliveries proceed alongside replay. Replay restores owned-preview placement
+credit outside the mutex and prefers owned declarations over legacy recovery. Blocked
+output keeps its charge and holds. Definitively lost output without recoverable
+custody records `unrecoverable`. Delivery requires verified claims, current routes,
+an unexpired source and bound attempt proof, including after notice dispatch.
+Idle checked spool handles are weak. Admitted workspaces retain custody through
+cleanup. The optional Telegram adapter exposes its shared client after spool replay.
+Shutdown stops new lookups and retains live proofs through receipt settlement.
 
-At `Complete`, prepared stores admit live preview production and the
-coordinator admits surveillance with committed armed intent. Physical capture
-verifies the checked scratch binding. Startup alone classifies writers through the prepare-time
-ID cutoff. The scheduler retries deferred writers in that range in bounded
-pages with backoff. The live publisher selects post-cutoff grants under the
-writer and file-operation fences. Cancellation and fatal replay close admission,
-stop delivery and the coordinator, and join workers before releasing custody.
-A replay error remains primary if shutdown arrives during the failing turn.
+At `Complete`, the store admits live preview production and surveillance follows
+saved intent. Surveillance, snapshots and clips validate the reopened scratch
+descriptor before custody, allocation and device open. Startup classifies writers
+through its prepare-time cutoff. Shared maintenance retries deferred writers in
+bounded pages even in capture-only operation. The live publisher selects post-cutoff
+grants. A fresh writer rechecks admission after acquiring the SQLite write lock.
+Rollback, cancellation and fatal failure fence effects before joining workers and
+releasing custody. Accepted writes settle and saved intent survives. Replay errors
+stay primary during shutdown. Terminal polling loss marks transport unavailable.
 [Startup replay evidence](TESTING.md#bounded-startup-replay)
 
 Storage can reclaim a committed automatic preview after every destination
@@ -862,11 +862,11 @@ refusal or acceptance. Backpressure retains the batch from the current item.
 Pre-dispatch interruption retries at the same offset with capped polling
 backoff. Rate limits use the full delay. An oversized response lowers the
 batch limit. Oversize at limit one, invalid responses and terminal errors
-stop polling. A higher offset confirms earlier IDs. Shutdown halts dispatch,
-and a restart can receive unconfirmed updates.
+stop polling. A higher offset confirms earlier IDs. Checked runtime shutdown
+stops polling, and a restart can receive unconfirmed updates.
 
 The adapter reserves one of 32 requester slots before dispatch. Busy ingress
-retains the current offset and leaves the slot free. Stopped service ingress
+retains the offset and leaves the slot free. Legacy disconnected ingress
 consumes the update as a refusal. Outbound handoff scans ready tickets
 independently of polling, so a pending clip does not delay a ready status
 reply. Recent history holds its slot through the last page. Pages carry up to

@@ -1699,7 +1699,7 @@ pub(super) mod tests {
             let headroom = budget.floor
                 + (capture + spool.transfer.slots() * spool.transfer.blocks(unit)) as u64;
             let set_space = |available| {
-                let mut pool = spool.space.lock().unwrap();
+                let mut pool = spool.space.standalone().lock().unwrap();
                 pool.available_override =
                     Some(available - pool.placed_transfer_directories() as u64);
             };

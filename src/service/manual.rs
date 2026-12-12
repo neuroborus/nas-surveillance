@@ -18,7 +18,7 @@ use std::{
 };
 
 use crate::{
-    camera::{CaptureStatus, Codec, LentUnit, MediaLease, TrackState, TrackStatus},
+    camera::{CaptureError, CaptureStatus, Codec, LentUnit, MediaLease, TrackState, TrackStatus},
     config::Settings,
     orchestrator::{ControlOrigin, Denial, DesiredState, MediaEffect, SessionId},
 };
@@ -99,6 +99,7 @@ pub enum ManualError {
     Stopped,
     Unavailable,
     SourceLost,
+    ScratchRejected(crate::storage::PreflightError),
     Cancelled,
     TimedOut,
     Capacity,
@@ -393,6 +394,7 @@ impl Manual {
             if let Some(temp) = &self.temporary {
                 temp.cancel.store(true, Ordering::Release);
             }
+            drop(request.prepared);
             request.reply.reply(Err(reason));
         }
     }
@@ -744,16 +746,34 @@ impl Coordinator<'_> {
                 .filter(|request| request.prepared.is_some())
             {
                 let origin = request.reply.origin;
-                match self.authorize_requester(origin) {
-                    Ok(()) => self.manual.ready(
-                        self.signals.event_handles.service_id(),
-                        Arc::clone(
-                            self.signals
-                                .revocation(origin)
-                                .expect("authorized requester"),
-                        ),
-                    ),
-                    Err(denial) => self.manual.fail_capture(ManualError::Denied(denial)),
+                #[cfg(test)]
+                if let Some(before_handoff) =
+                    self.signals.before_manual_handoff.lock().unwrap().take()
+                {
+                    before_handoff();
+                }
+                let result = {
+                    // Serialize the successful reply with closure of startup admission.
+                    let _fence = self.signals.delivery_stop.lock().unwrap();
+                    if self.signals.shutdown.load(Ordering::Acquire) {
+                        Err(ManualError::Stopped)
+                    } else {
+                        self.authorize_requester(origin)
+                            .map_err(ManualError::Denied)
+                            .map(|()| {
+                                self.manual.ready(
+                                    self.signals.event_handles.service_id(),
+                                    Arc::clone(
+                                        self.signals
+                                            .revocation(origin)
+                                            .expect("authorized requester"),
+                                    ),
+                                );
+                            })
+                    }
+                };
+                if let Err(error) = result {
+                    self.manual.fail_capture(error);
                 }
             }
         }
@@ -889,10 +909,13 @@ impl Coordinator<'_> {
             .expect("temporary source owner");
         assert_eq!(report.owner(), SourceOwner::Manual(temp.id));
         match report {
-            SourceReport::Opened(_, Some(source)) => temp.source = Some(source),
-            SourceReport::Opened(_, None) => {
+            SourceReport::Opened(_, Ok(source)) => temp.source = Some(source),
+            SourceReport::Opened(_, Err(error)) => {
                 self.manual.temporary = None;
-                self.manual.fail_capture(ManualError::Unavailable);
+                self.manual.fail_capture(match error {
+                    CaptureError::ScratchRejected(error) => ManualError::ScratchRejected(error),
+                    _ => ManualError::Unavailable,
+                });
             }
             SourceReport::Closed(_) => self.manual.temporary = None,
             SourceReport::CloseFailed(_, source) => {

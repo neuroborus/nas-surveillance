@@ -965,10 +965,33 @@ fn charged_transfer_slots(occupied: u16) -> u128 {
 /// Shares MediaStorage's durable spool accounting and filesystem pool.
 #[derive(Clone)]
 pub struct TransferSpool {
-    space: Arc<Mutex<WriteSpace>>,
+    space: TransferSpace,
     budget: WriterBudget,
     transfer: TransferBudget,
-    owner: Arc<StoreOwner>,
+    owner: Weak<StoreOwner>,
+}
+
+#[derive(Clone)]
+enum TransferSpace {
+    Standalone(Arc<Mutex<WriteSpace>>),
+    Checked(Weak<Mutex<WriteSpace>>),
+}
+
+impl TransferSpace {
+    fn upgrade(&self) -> Option<Arc<Mutex<WriteSpace>>> {
+        match self {
+            Self::Standalone(space) => Some(Arc::clone(space)),
+            Self::Checked(space) => space.upgrade(),
+        }
+    }
+
+    #[cfg(test)]
+    fn standalone(&self) -> &Mutex<WriteSpace> {
+        match self {
+            Self::Standalone(space) => space,
+            Self::Checked(_) => panic!("expected standalone transfer space"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1045,15 +1068,27 @@ impl TransferBudget {
 
 impl TransferSpool {
     pub(crate) fn is_ready(&self) -> bool {
-        self.owner.workspaces_recovered.load(Ordering::Acquire)
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| self.admitted(&owner))
+    }
+
+    fn admitted(&self, owner: &StoreOwner) -> bool {
+        owner.workspaces_recovered.load(Ordering::Acquire)
+            && (matches!(self.space, TransferSpace::Standalone(_))
+                || owner.admission.delivery_ready())
     }
 
     pub(crate) fn shares_owner(&self, store: &MediaStorage) -> bool {
-        Arc::ptr_eq(&self.owner, &store.owner)
+        self.owner
+            .upgrade()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &store.owner))
     }
 
     pub(crate) fn protect_shared_workspace(&self) -> Result<(), MediaError> {
         self.space
+            .upgrade()
+            .ok_or(MediaError::Unavailable)?
             .lock()
             .map_err(|_| MediaError::File)?
             .shared_transfer = Some(self.transfer);
@@ -1075,12 +1110,17 @@ impl TransferSpool {
 
     #[cfg(test)]
     pub(crate) fn reserved_filesystem_bytes(&self) -> u128 {
-        self.space.lock().unwrap().reserved
+        self.space.standalone().lock().unwrap().reserved
     }
 
     #[cfg(test)]
     pub(crate) fn fail_next_workspace_open(&self) {
-        self.space.lock().unwrap().fail_workspace_open = true;
+        self.space
+            .upgrade()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .fail_workspace_open = true;
     }
 
     #[cfg(test)]
@@ -1092,8 +1132,24 @@ impl TransferSpool {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_workspace_protected(&self) -> bool {
+        self.space
+            .upgrade()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .shared_transfer
+            .is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_workspace_available(&self, bytes: u64) {
-        self.space.lock().unwrap().available_override = Some(bytes);
+        self.space
+            .upgrade()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .available_override = Some(bytes);
     }
 
     /// Reserve the full output budget before creating the private workspace.
@@ -1105,7 +1161,15 @@ impl TransferSpool {
     ) -> Result<Workspace, MediaError> {
         self.reserve_with(lane, expires_at, cancellation, |path| {
             #[cfg(test)]
-            if std::mem::take(&mut self.space.lock().unwrap().fail_workspace_open) {
+            if std::mem::take(
+                &mut self
+                    .space
+                    .upgrade()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .fail_workspace_open,
+            ) {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
             open_workspace_directory(path)
@@ -1134,7 +1198,8 @@ impl TransferSpool {
         };
         let root = &charge.directory.as_ref().unwrap().0;
         let allocated = (placed(&directory)?, placed(root)?);
-        self.space
+        charge
+            .space
             .lock()
             .map_err(|_| MediaError::File)?
             .transfer_directories
@@ -1149,10 +1214,12 @@ impl TransferSpool {
     }
 
     fn admit(&self, lane: TransferLane) -> Result<TransferCharge, MediaError> {
-        if !self.is_ready() {
+        let owner = self.owner.upgrade().ok_or(MediaError::Unavailable)?;
+        if !self.admitted(&owner) {
             return Err(MediaError::Unavailable);
         }
-        let mut space = self.space.lock().map_err(|_| MediaError::File)?;
+        let shared = self.space.upgrade().ok_or(MediaError::Unavailable)?;
+        let mut space = shared.lock().map_err(|_| MediaError::File)?;
         let mut slots = match lane {
             TransferLane::Preview => 0..=0,
             TransferLane::Archive => 1..=self.transfer.archive_workers,
@@ -1182,6 +1249,11 @@ impl TransferSpool {
         if !fits {
             return Err(MediaError::Pressure);
         }
+        // This is the admission point. Once charged, a workspace retains
+        // custody through allocation, use and cleanup even during shutdown.
+        if !self.admitted(&owner) {
+            return Err(MediaError::Unavailable);
+        }
         space.transfer_slots = occupied;
         space.reserved += extra;
         if matches!(lane, TransferLane::Archive) {
@@ -1192,9 +1264,9 @@ impl TransferSpool {
             blocks,
             payload: self.transfer.payload,
             unit: self.budget.unit,
-            space: Arc::clone(&self.space),
+            space: Arc::clone(&shared),
             directory: None,
-            _owner: Arc::clone(&self.owner),
+            _owner: owner,
         })
     }
 }
@@ -1608,6 +1680,8 @@ pub struct MediaStorage {
     #[cfg(test)]
     stall_seal: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
+    stall_admission: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
     unreadable_snapshot: Option<MediaId>,
 }
 
@@ -1940,6 +2014,8 @@ impl MediaStorage {
             #[cfg(test)]
             stall_seal: None,
             #[cfg(test)]
+            stall_admission: None,
+            #[cfg(test)]
             unreadable_snapshot: None,
             owner,
         })
@@ -2233,6 +2309,18 @@ impl MediaStorage {
     }
 
     #[cfg(test)]
+    pub(crate) fn stall_next_recording_admission(&mut self, stall: impl FnOnce() + Send + 'static) {
+        self.stall_admission = Some(Box::new(stall));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn archive_available_override(&self) -> impl Fn(Option<u64>) + use<> {
+        let pool = self.writer_budget(Volume::Archive).pool;
+        let space = Arc::clone(&self.spaces[pool]);
+        move |available| space.lock().unwrap().available_override = available
+    }
+
+    #[cfg(test)]
     pub(crate) fn stall_next_mux(&mut self, stall: impl FnOnce() + Send + 'static) {
         self.stall_mux = Some(Box::new(stall));
     }
@@ -2265,12 +2353,27 @@ impl MediaStorage {
     /// Obtain the spool admission handle under the storage lock, then reserve
     /// and prepare outside it.
     pub fn transfer_spool(&self) -> TransferSpool {
+        self.spool_capability(false)
+    }
+
+    /// Idle checked handles leave custody with the runtime. Admitted
+    /// workspaces extend it through cleanup.
+    pub(crate) fn checked_transfer_spool(&self) -> TransferSpool {
+        self.spool_capability(true)
+    }
+
+    fn spool_capability(&self, checked: bool) -> TransferSpool {
         let budget = self.writer_budget(Volume::Spool);
+        let space = &self.spaces[budget.pool];
         TransferSpool {
-            space: Arc::clone(&self.spaces[budget.pool]),
+            space: if checked {
+                TransferSpace::Checked(Arc::downgrade(space))
+            } else {
+                TransferSpace::Standalone(Arc::clone(space))
+            },
             budget,
             transfer: self.transfer_budget,
-            owner: Arc::clone(&self.owner),
+            owner: Arc::downgrade(&self.owner),
         }
     }
 
@@ -5600,7 +5703,7 @@ mod tests {
     }
 
     fn transfer_headroom(spool: &TransferSpool, before_directories: u64) {
-        let mut space = spool.space.lock().unwrap();
+        let mut space = spool.space.standalone().lock().unwrap();
         space.available_override =
             Some(before_directories - space.placed_transfer_directories() as u64);
     }
@@ -5718,7 +5821,7 @@ mod tests {
         transfer_headroom(&spool, floor + blocks + 2 * unit);
         drop(store.grow(id, 1, 0).unwrap());
         drop(workspace);
-        let space = spool.space.lock().unwrap();
+        let space = spool.space.standalone().lock().unwrap();
         assert_eq!(space.transfer_slots, 0);
         assert_eq!(space.reserved, 2 * u128::from(unit));
     }
@@ -5755,7 +5858,7 @@ mod tests {
 
             transfer_headroom(&spool, available);
             drop(store.reserve_transfer(1).unwrap());
-            assert_eq!(spool.space.lock().unwrap().reserved, 0);
+            assert_eq!(spool.space.standalone().lock().unwrap().reserved, 0);
         }
     }
 
@@ -5814,7 +5917,7 @@ mod tests {
         assert_eq!(inodes.len(), 3);
         drop((archive, other_archive, preview));
         assert!(fs::read_dir(root).unwrap().next().is_none());
-        let space = spool.space.lock().unwrap();
+        let space = spool.space.standalone().lock().unwrap();
         assert_eq!(space.transfer_slots, 0);
         assert_eq!(space.reserved, grant_blocks(capture, 0, 0, unit));
     }
@@ -5828,9 +5931,12 @@ mod tests {
         let blocks = spool.transfer.blocks(unit);
         let available = spool.budget.floor
             + (2 * blocks + grant_blocks(spool.transfer.preview_capture, 0, 0, unit)) as u64;
-        spool.space.lock().unwrap().available_override = Some(available);
+        spool.space.standalone().lock().unwrap().available_override = Some(available);
         let archive = spool.admit(TransferLane::Archive).unwrap();
-        assert_eq!(spool.space.lock().unwrap().reserved, 2 * blocks);
+        assert_eq!(
+            spool.space.standalone().lock().unwrap().reserved,
+            2 * blocks
+        );
         let path = fixture.0.join("spool/candidate");
         let mut output = File::create(&path).unwrap();
         fs::remove_file(path).unwrap();
@@ -5841,20 +5947,27 @@ mod tests {
         assert!(metadata.blocks() * 512 >= unit);
         // Model the capture allocation having consumed the protected space.
         let available = available - grant_blocks(spool.transfer.preview_capture, 0, 0, unit) as u64;
-        spool.space.lock().unwrap().available_override = Some(available - unit);
+        spool.space.standalone().lock().unwrap().available_override = Some(available - unit);
         assert_eq!(placement.placed.load(Ordering::Acquire), 0);
         let preview = reserve(&spool, TransferLane::Preview).unwrap();
-        assert_eq!(spool.space.lock().unwrap().reserved, 2 * blocks);
+        assert_eq!(
+            spool.space.standalone().lock().unwrap().reserved,
+            2 * blocks
+        );
         drop(preview);
-        assert_eq!(spool.space.lock().unwrap().reserved, 2 * blocks);
+        assert_eq!(
+            spool.space.standalone().lock().unwrap().reserved,
+            2 * blocks
+        );
 
-        spool.space.lock().unwrap().available_override =
+        spool.space.standalone().lock().unwrap().available_override =
             Some(spool.budget.floor + blocks as u64 - 1);
         assert_eq!(
             spool.admit(TransferLane::Preview).err(),
             Some(MediaError::Pressure)
         );
-        spool.space.lock().unwrap().available_override = Some(spool.budget.floor + blocks as u64);
+        spool.space.standalone().lock().unwrap().available_override =
+            Some(spool.budget.floor + blocks as u64);
         drop(reserve(&spool, TransferLane::Preview).unwrap());
         placement.observe(&metadata);
         assert_eq!(placement.placed.load(Ordering::Acquire), unit);
@@ -5866,7 +5979,7 @@ mod tests {
         drop(output);
         drop(replacement);
         drop(archive);
-        assert_eq!(spool.space.lock().unwrap().reserved, 0);
+        assert_eq!(spool.space.standalone().lock().unwrap().reserved, 0);
     }
 
     #[test]
@@ -5905,17 +6018,17 @@ mod tests {
         transfer_headroom(&spool, available - unit);
         let preview = reserve(&spool, TransferLane::Preview).unwrap();
         assert_eq!(
-            spool.space.lock().unwrap().reserved,
+            spool.space.standalone().lock().unwrap().reserved,
             2 * blocks + grant_blocks(capture, 0, 0, unit)
         );
         drop(archive);
         assert_eq!(
-            spool.space.lock().unwrap().reserved,
+            spool.space.standalone().lock().unwrap().reserved,
             blocks + grant_blocks(capture, 0, 0, unit)
         );
         drop(preview);
         assert_eq!(
-            spool.space.lock().unwrap().reserved,
+            spool.space.standalone().lock().unwrap().reserved,
             grant_blocks(capture, 0, 0, unit)
         );
         drop(grant);
@@ -5974,12 +6087,12 @@ mod tests {
         let remaining = spool.budget.floor
             + (spool.transfer.blocks(unit) + grant_blocks(capture, 0, 0, unit)) as u64
             - unit;
-        spool.space.lock().unwrap().available_override = Some(remaining - 1);
+        spool.space.standalone().lock().unwrap().available_override = Some(remaining - 1);
         assert_eq!(
             store.grow(preview, capture - first, 0).err(),
             Some(MediaError::Pressure)
         );
-        spool.space.lock().unwrap().available_override = Some(remaining);
+        spool.space.standalone().lock().unwrap().available_override = Some(remaining);
         let grant = store.grow(preview, capture - first, 0).unwrap();
         assert_eq!(grant.source.limit(), capture);
         drop((grant, archive));
@@ -6071,6 +6184,7 @@ mod tests {
         let id = store.begin_spool(None).unwrap();
         spool
             .space
+            .standalone()
             .lock()
             .unwrap()
             .pending_spool_growth
@@ -6082,6 +6196,7 @@ mod tests {
 
         spool
             .space
+            .standalone()
             .lock()
             .unwrap()
             .pending_spool_growth
@@ -6093,7 +6208,13 @@ mod tests {
             .execute("UPDATE media SET source_bytes = 2 WHERE id = ?", [id.0])
             .unwrap();
         drop(spool.admit(TransferLane::Preview).unwrap());
-        spool.space.lock().unwrap().pending_spool_growth.remove(&id);
+        spool
+            .space
+            .standalone()
+            .lock()
+            .unwrap()
+            .pending_spool_growth
+            .remove(&id);
         drop(spool.admit(TransferLane::Preview).unwrap());
     }
 
@@ -6108,13 +6229,13 @@ mod tests {
             Cancellation::default(),
             |path| {
                 assert!(path.is_dir());
-                assert_eq!(spool.space.lock().unwrap().transfer_slots, 1);
+                assert_eq!(spool.space.standalone().lock().unwrap().transfer_slots, 1);
                 Err(io::Error::from_raw_os_error(libc::EIO))
             },
         );
         assert_eq!(error.err(), Some(MediaError::File));
         {
-            let space = spool.space.lock().unwrap();
+            let space = spool.space.standalone().lock().unwrap();
             assert_eq!(space.transfer_slots, 0);
             assert_eq!(space.reserved, 0);
         }

@@ -3,6 +3,7 @@
 //! Core policy owns authorization, delivery policy, and receipt reconciliation.
 
 pub mod control;
+pub mod runtime;
 pub mod service;
 
 use std::{
@@ -321,6 +322,10 @@ impl BotClient {
         if !store.transfer_spool().is_ready() {
             return Err(Error::Terminal(Failure::RequestSetup));
         }
+        Self::bind(token, settings, store)
+    }
+
+    fn bind(token: &BotToken, settings: &Settings, store: &MediaStorage) -> Result<Self, Error> {
         let client = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())

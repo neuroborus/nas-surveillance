@@ -732,103 +732,103 @@ payload.
 
 ### Hosted automatic delivery and lookup
 
-Portable fake HTTP covers private-route lookup, timed expiry and renewal,
-cancellation, durable receipts and rate-limited archive splits. Workspace
-fixtures verify rollback, canonical spool custody and accepted archive replay.
-The synthetic gate includes four canonical and three mixed ignored automatic
-cases. The mixed cases exercise preview progress during original and manual
-stalls, verification withdrawal and stable ambiguous-part retry.
+Portable fake HTTP covers private-route lookup, timed expiry and renewal, cancellation,
+durable receipts and rate-limited archive splits. Workspace fixtures verify rollback,
+spool custody and archive replay. The synthetic gate includes four canonical and three
+mixed automatic cases covering preview progress during original and manual stalls,
+verification withdrawal and stable ambiguous-part retry.
 
 ### Expiring hosted route verification
 
-Fixtures exercise refreshed private proofs, route removal during requests,
-expiry while a lookup is stalled and fail-closed eligibility. Receipt fixtures
-hold SQLite busy at on-time settlement and verify suppression on expiry or
-removal. Notice cases cover queued and started sends, coalescing, ambiguity,
-and durable retry when shutdown interrupts an unstarted notice under SQLite
-contention.
+Fixtures cover proof renewal, route removal during requests and expiry during stalled
+lookups. Receipt cases hold SQLite busy across renewal, expiry, removal and checked
+shutdown. Notice cases cover queued and started sends, coalescing, ambiguity and
+durable retry when shutdown interrupts an unstarted notice under SQLite contention.
 
 ### Hosted manual delivery
 
-The dedicated serial media group covers generated JPEGs and five-second MP4s,
-A/V timing and degraded audio, capture release before send, exact requester
-authorization, prepared retries, expiry and cancellation. The mixed fixture
-drives typed controls, the shared client and automatic delivery with portable
-fake HTTP. It observes automatic preview delivery and recorder status while
-a manual send is stalled.
+The serial media group covers generated JPEGs and five-second MP4s, A/V timing and
+degradation, capture release before send, exact requester authorization, retries,
+expiry and cancellation. The mixed fixture uses typed controls, the shared client
+and fake HTTP to observe automatic previews and recorder status during a stalled
+manual send.
 [Hosted binder contract](ARCHITECTURE.md#telegram-control-input)
 
 ### Bounded startup replay
 
-Prepared startup fixtures exercise workspace and notice recovery, committed
-routes, replay paging, stable IDs and fatal errors during cancellation. At full
-spool, the v10 fixture stalls owned credit refresh and dispatches earlier ready
-work. Temporarily blocked output stays charged and ineligible until a later
-reopen verifies the same claims and settles staging and pool accounting.
+Startup fixtures cover workspace and notice recovery, committed routes, replay pages,
+stable IDs and fatal errors during cancellation. At full spool, v10 replay dispatches
+earlier ready work while owned credit refresh stalls. Blocked output stays charged and
+ineligible until reopen verifies claims and settles accounting.
 
 #### Interrupted archive writers
 
-The writer fixtures recover the same playable original and delivery identity after
-pressure and restart, with joint cases for manual source release, armed and disarmed
-completion, cancellation, fatal replay and owner custody.
+Fixtures recover the same playable original and delivery identity after pressure and
+restart, and cover manual source release, both intent states and owner custody.
+
+#### Checked interface lifecycle
+
+The typed substitute decodes generated A/V, denies unauthorized control, settles a
+receipt and skips revoked routes. Startup covers rollback, notice proof withdrawal,
+terminal polling loss, scratch rejection in all three roles and spool revocation.
+Capture-only checks source-open protection, the first live writer and maintenance
+without outbound attempts. Shutdown fixtures fence fresh admission and manual handoff.
+The initial import passed 36 focused development tests. Combined Native FINALIZE
+passed 389 workspace and 62 media tests on Rust 1.100.1 and FFmpeg 6.1.1-3ubuntu5.
 
 ### Accepted release source receipts
 
-The v10 candidate on parent `10ab4e7` passed the 371-test Native workspace
-gate with Rust 1.100.1. The media gate's 17 recording cases passed with FFmpeg
-6.1.1-3ubuntu5. Each receipt below applies to its cited source revision.
+On parent `10ab4e7`, v10 passed 371 Native workspace tests with Rust 1.100.1
+and 17 media recording cases with FFmpeg 6.1.1-3ubuntu5.
 
-- Ubuntu 26.04, FFmpeg 8, non-root, read-only and network-disabled. Archive
-  receipt `fe8e23c6-bb84-41ac-b1b1-e21870af819c` rev716 at
-  `7d1668f728a17d65c9c6eb515f7213141d111632` passed two automatic archive
-  fixtures, including sealed A/V and restarted video playback.
-- The same platform profile passed seven bounded startup tests at
-  `4a664ebf02847ea78d52fe81f2d50ccceebfd6a7` and eight startup,
-  34 recording grant and 13 media recording tests at
-  `69d496e42e707e02d1a723d7f8843ea83d61ab86`, writer recovery receipt
-  `d3456182-333d-4756-8529-eef7546b27b6` rev480.
-- Canonical hosted receipt `e14fa8e5-c560-4b88-a119-dd9871f59f2c` rev219
-  at `180026286943ea42b5ed723c4cc356e02d317b10` passed 17 notice,
-  11 automatic and two manual cases on the Ubuntu 26.04 profile.
-- Accepted mixed source `8c2a49375bfa94fe6a858af46d5a971215a36fdf` run
-  `w4YUs94Z` passed the 45-case synthetic gate on Linux 7.0.0, Rust 1.100.1,
-  SQLite 3.45.1, and FFmpeg and FFprobe 6.1.1-3ubuntu5.
-- Owned-preview receipt `b3882c1d-25c6-4db6-8a32-26450e689a45` rev451 at
-  `e974b25d529efc56f9593b5fdcef3d0ae16d4d17` passed 16 storage and 16 recording
-  cases on the same Ubuntu 26.04 profile. The cases cover populated v8/v9
-  restart, checked loss and retained custody, exact trigger-window A/V,
-  interrupted playback and durable delivery leases.
+- The Ubuntu 26.04, FFmpeg 8, non-root, read-only and network-disabled profile passed
+  two automatic archive cases with sealed A/V and restarted playback at
+  `7d1668f728a17d65c9c6eb515f7213141d111632` (archive receipt
+  `fe8e23c6-bb84-41ac-b1b1-e21870af819c` rev716), seven startup cases at
+  `4a664ebf02847ea78d52fe81f2d50ccceebfd6a7`, and eight startup, 34 recording grant
+  and 13 media recording cases at `69d496e42e707e02d1a723d7f8843ea83d61ab86`
+  (writer recovery receipt `d3456182-333d-4756-8529-eef7546b27b6` rev480).
+- On the same profile, hosted receipt `e14fa8e5-c560-4b88-a119-dd9871f59f2c` rev219
+  at `180026286943ea42b5ed723c4cc356e02d317b10` passed 17 notice, 11 automatic and
+  two manual cases. Owned-preview receipt `b3882c1d-25c6-4db6-8a32-26450e689a45`
+  rev451 at `e974b25d529efc56f9593b5fdcef3d0ae16d4d17` passed 16 storage and
+  16 recording cases covering populated v8/v9 restarts, checked loss and custody,
+  exact trigger-window A/V, interrupted playback and durable delivery leases.
+- Mixed source `8c2a49375bfa94fe6a858af46d5a971215a36fdf` run `w4YUs94Z` passed
+  45 synthetic cases on Linux 7.0.0, Rust 1.100.1, SQLite 3.45.1 and FFmpeg and
+  FFprobe 6.1.1-3ubuntu5.
+- Modular runtime receipt `35eda5d5-b8ab-4e40-a919-e3cbbabe2bb8` rev233 at
+  `3f08a2c580930205cf69be2ef143604f1b0af2f2` passed 10 checked runtime cases
+  on Ubuntu 26.04, FFmpeg 8, UID/GID 65532, read-only and network-disabled.
 
 ## Hosted video preparation
 
-Shared-workspace fixtures cover both admission orders, startup protection before
-hosting, and the exact cap with a producer, playback lease and stalled archive.
-One unit short defers the preview without an attempt while an older original
-expires. Playback retains the charge after delivery until the reader closes.
-Checked reopen above cap retains v10 input, prior receipt and per-route hold
-while a saved writer completes and frees capacity. Hosted cases cover slot-open failure,
-SQLite contention, cancellation and exact regeneration after a direct mismatch with an earlier receipt.
+Shared-workspace fixtures cover both admission orders, protection before hosting and
+the exact cap with a producer, playback lease and stalled archive. One unit short
+defers preview without an attempt while an older original expires. Playback retains
+the charge after delivery until its reader closes. Checked reopen above cap retains
+v10 input, prior receipt and per-route hold while a saved writer frees capacity.
+Hosted cases cover slot-open failure, SQLite contention, cancellation and exact
+regeneration after a direct mismatch with an earlier receipt.
 
-The shared-workspace candidate on parent `6a16c6c` passed 377 Native workspace
-tests with Rust 1.100.1 and 60 synthetic media cases with FFmpeg 6.1.1-3ubuntu5.
-The media gate passed 11 hosted automatic cases, including recovered slot reuse
-and direct submission of the replayed archive.
+Shared-workspace release `9b8b851911e22703b42de102c484eb189eb864e1` passed 377 Native
+tests with Rust 1.100.1 and 60 media cases with FFmpeg 6.1.1-3ubuntu5, including
+11 hosted automatic cases with recovered slot reuse and direct archive submission.
 
-The accepted hosted source passed 13 FFmpeg 6.1.1 transfer cases, including exact regeneration and sample gaps.
-A separate supervisor run passed 12 cases covering reuse, size, A/V, original bytes, invalid media and cancellation.
-On Ubuntu 26.04 with FFmpeg 8.0.1, the earlier suite passed 11 of 12 cases.
-The AAC fixture produced audible tone through the intended dropout. The
-reviewed revision uses 1,024-sample frames at 48 kHz, trims the tone to
-79,872 samples and shifts timestamps by 43,008 samples starting at sample
-24,576. The test verifies 78 decoded source frames, a single gap from
-sample 24,576 to 67,584 and an endpoint at sample 122,880 before transfer.
-It still checks both audible sections, silence inside the gap, exact clip
-video timestamps and the 640–1,280 ms video-only archive interval.
+The accepted hosted source passed 13 FFmpeg 6.1.1 transfer cases, including exact
+regeneration and sample gaps. A separate supervisor run passed 12 covering reuse,
+size, A/V, original bytes, invalid media and cancellation. An earlier Ubuntu 26.04,
+FFmpeg 8.0.1 suite passed 11 of 12. The reviewed AAC fixture uses 1,024-sample
+frames at 48 kHz, trims the tone to 79,872 samples and shifts timestamps by
+43,008 samples starting at 24,576. It checks 78 decoded source frames, a single gap
+from sample 24,576 to 67,584 and endpoint 122,880 before transfer. It also checks
+both audible sections, silence inside the gap, exact clip timestamps and the
+640–1,280 ms video-only archive interval.
 
-The supervisor reran component `fa95f6c` on Ubuntu 26.04 with FFmpeg 8.0.1.
-All 12 transfer tests passed in 47.32 seconds in a non-root, read-only,
-network-disabled container with private writable scratch. The historical
-`just check-transfer` recipe is covered by Native FINALIZE's `just check-media`.
+On Ubuntu 26.04 with FFmpeg 8.0.1, the supervisor reran component `fa95f6c`. All 12
+transfer cases passed in 47.32 seconds in a non-root, read-only, network-disabled
+container with private writable scratch. Native FINALIZE's `just check-media` covers
+the historical `just check-transfer` recipe.
 [Preparation contract](ARCHITECTURE.md#hosted-video-preparation)
 
 ## Release package gates

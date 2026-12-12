@@ -180,6 +180,7 @@ pub(super) enum SourceOwner {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) enum SourceMode {
     Surveillance,
     Snapshot,
@@ -193,7 +194,7 @@ pub(super) enum SourceOperation {
 }
 
 pub(super) enum SourceReport {
-    Opened(SourceOwner, Option<Box<dyn SourceSession>>),
+    Opened(SourceOwner, Result<Box<dyn SourceSession>, CaptureError>),
     Closed(SourceOwner),
     CloseFailed(SourceOwner, Box<dyn SourceSession>),
 }
@@ -223,11 +224,11 @@ pub(super) fn source(
             SourceOperation::Open(id, mode, cancelled) => {
                 let source =
                     if cancelled.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
-                        None
+                        Err(CaptureError::Cancelled)
                     } else {
-                        start(&mut capture, mode, &cancelled).ok()
+                        start(&mut capture, mode, &cancelled)
                     };
-                if source.is_none() {
+                if source.is_err() {
                     // A partial spawn can leave a source completing its own
                     // cleanup. Wait for its scratch owner before reporting.
                     while capture.has_active_session() {
@@ -323,6 +324,7 @@ pub(super) fn record(
     port: Port<RecordOperation, RecordReport>,
     units: Receiver<(SessionId, MediaLease)>,
     mut recorder: impl Recorder,
+    shutdown: &AtomicBool,
 ) {
     let mut active = None;
     let mut awaiting_retry = None;
@@ -335,17 +337,24 @@ pub(super) fn record(
             }
             Ok(RecordOperation::Start(attempt, cancelled)) => {
                 capacity_wait = None;
+                let stopping =
+                    || shutdown.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire);
                 for (session, unit) in units.try_iter().take(MEDIA_BATCH) {
-                    if cancelled.load(Ordering::Acquire) {
+                    if stopping() {
                         break;
                     }
                     let _ = recorder.observe(session, unit);
                 }
                 let id = attempt.id;
-                let result = if cancelled.load(Ordering::Acquire) {
+                let result = if stopping() {
                     RecorderStart::Cancelled
                 } else {
-                    recorder.start(id, attempt.trigger.at, &cancelled)
+                    match recorder.start(id, attempt.trigger.at, &cancelled) {
+                        RecorderStart::Failed | RecorderStart::CapacityRejected if stopping() => {
+                            RecorderStart::Cancelled
+                        }
+                        result => result,
+                    }
                 };
                 if result == RecorderStart::Started {
                     if attempt.retry {
@@ -441,7 +450,7 @@ pub(super) fn record(
                 let Some((attempt, due, cancelled)) = &mut capacity_wait else {
                     continue;
                 };
-                if cancelled.load(Ordering::Acquire) {
+                if shutdown.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
                     capacity_wait = None;
                     continue;
                 }

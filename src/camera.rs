@@ -109,6 +109,7 @@ pub enum CaptureError {
     AlreadyActive,
     Cancelled,
     ScratchUnavailable,
+    ScratchRejected(crate::storage::PreflightError),
     InvalidSyntheticInput,
     WorkerStart,
     WorkerFailed,
@@ -120,6 +121,7 @@ impl fmt::Display for CaptureError {
         formatter.write_str(match self {
             Self::AlreadyActive => "capture still owns a session",
             Self::Cancelled => "capture startup was cancelled",
+            Self::ScratchRejected(error) => return error.fmt(formatter),
             Self::ScratchUnavailable => "cannot reserve private capture scratch",
             Self::InvalidSyntheticInput => "invalid generated media settings",
             Self::WorkerStart => "cannot start capture worker",
@@ -129,7 +131,14 @@ impl fmt::Display for CaptureError {
     }
 }
 
-impl std::error::Error for CaptureError {}
+impl std::error::Error for CaptureError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ScratchRejected(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -508,6 +517,47 @@ fn marker_gate(input: SyntheticInput, clock: &str) -> String {
     format!("lt(mod({clock},1),0.24)")
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhysicalOpen {
+    VerifyScratch,
+    ScratchLock,
+    ScratchFile,
+    DeviceStart,
+}
+
+#[cfg(test)]
+type PhysicalOpenProbe = Box<dyn Fn(PhysicalOpen)>;
+
+#[cfg(test)]
+thread_local! {
+    static PHYSICAL_OPEN_PROBE: std::cell::RefCell<Option<PhysicalOpenProbe>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn with_physical_open_probe<T>(
+    probe: impl Fn(PhysicalOpen) + 'static,
+    open: impl FnOnce() -> T,
+) -> T {
+    PHYSICAL_OPEN_PROBE.with(|slot| {
+        let previous = slot.replace(Some(Box::new(probe)));
+        let result = open();
+        slot.replace(previous);
+        result
+    })
+}
+
+#[cfg(test)]
+fn observe_physical_open(stage: PhysicalOpen) {
+    PHYSICAL_OPEN_PROBE.with(|slot| {
+        if let Some(probe) = slot.borrow().as_ref() {
+            probe(stage);
+        }
+    });
+}
+
 pub struct Capture<'a> {
     settings: &'a Settings,
     checked: Option<&'a crate::storage::StoragePreflight>,
@@ -549,12 +599,20 @@ impl<'a> Capture<'a> {
 
     /// Start temporary video without a microphone or detector stream.
     pub fn start_video_only(&mut self) -> Result<CaptureSession, CaptureError> {
-        self.start_with(None, false, false, Arc::default())
+        self.start_temporary(false, Arc::default())
     }
 
     /// Start temporary video and configured audio without a detector stream.
     pub fn start_manual_clip(&mut self) -> Result<CaptureSession, CaptureError> {
-        self.start_with(None, true, false, Arc::default())
+        self.start_temporary(true, Arc::default())
+    }
+
+    pub(crate) fn start_temporary(
+        &mut self,
+        audio: bool,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<CaptureSession, CaptureError> {
+        self.start_with(None, audio, false, cancelled)
     }
 
     /// Start the same capture pipeline with generated inputs and anonymous
@@ -636,6 +694,9 @@ impl<'a> Capture<'a> {
             storage.scratch_bytes,
             self.checked,
         )?);
+        if cancelled.load(Ordering::Acquire) {
+            return Err(CaptureError::Cancelled);
+        }
         self.active = Arc::downgrade(&scratch);
         let encoder = selected_encoder(&recording.encoder, recording.render_device.is_some());
 
@@ -668,6 +729,10 @@ impl<'a> Capture<'a> {
                 + input_period,
         };
         let segment_limit = recording.max_segment_bytes;
+        #[cfg(test)]
+        if synthetic.is_none() {
+            observe_physical_open(PhysicalOpen::DeviceStart);
+        }
         if with_audio && audio.enabled {
             session.spawn(Worker {
                 shared: Arc::clone(&shared),
@@ -1244,10 +1309,7 @@ impl Scratch {
         limit: u64,
         checked: Option<&crate::storage::StoragePreflight>,
     ) -> Result<Self, CaptureError> {
-        let root = root
-            .map(|path| open_scratch(path, checked))
-            .transpose()
-            .map_err(|_| CaptureError::ScratchUnavailable)?;
+        let root = root.map(|path| open_scratch(path, checked)).transpose()?;
         // SAFETY: sysconf has no pointer arguments.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page <= 0 {
@@ -1266,6 +1328,10 @@ impl Scratch {
     }
 
     fn file(&self, anonymous: bool) -> io::Result<File> {
+        #[cfg(test)]
+        if self.root.is_some() && !anonymous {
+            observe_physical_open(PhysicalOpen::ScratchFile);
+        }
         // SAFETY: the string literals are NUL-terminated. The directory
         // descriptor is live, and a successful call yields a new owned fd.
         let fd = unsafe {
@@ -1322,18 +1388,32 @@ impl Scratch {
 fn open_scratch(
     path: &Path,
     checked: Option<&crate::storage::StoragePreflight>,
-) -> io::Result<File> {
+) -> Result<File, CaptureError> {
     let root = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)?;
+        .open(path)
+        .map_err(|error| {
+            if checked.is_some() {
+                CaptureError::ScratchRejected(crate::storage::PreflightError::Directory {
+                    role: crate::storage::StorageRole::Scratch,
+                    kind: error.into(),
+                })
+            } else {
+                CaptureError::ScratchUnavailable
+            }
+        })?;
     if let Some(checked) = checked {
+        #[cfg(test)]
+        observe_physical_open(PhysicalOpen::VerifyScratch);
         use std::os::fd::AsFd;
         checked
             .verify_reopened(crate::storage::StorageRole::Scratch, root.as_fd())
-            .map_err(io::Error::other)?;
+            .map_err(CaptureError::ScratchRejected)?;
     }
-    let metadata = root.metadata()?;
+    let metadata = root
+        .metadata()
+        .map_err(|_| CaptureError::ScratchUnavailable)?;
     // SAFETY: geteuid has no pointer arguments. fstatfs initializes the
     // provided statfs on success. flock borrows the live directory fd.
     unsafe {
@@ -1343,10 +1423,12 @@ fn open_scratch(
             || libc::fstatfs(root.as_raw_fd(), stat.as_mut_ptr()) != 0
             || stat.assume_init().f_type != libc::TMPFS_MAGIC
         {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            return Err(CaptureError::ScratchUnavailable);
         }
+        #[cfg(test)]
+        observe_physical_open(PhysicalOpen::ScratchLock);
         if libc::flock(root.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(CaptureError::ScratchUnavailable);
         }
     }
     Ok(root)

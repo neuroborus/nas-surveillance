@@ -199,7 +199,8 @@ impl Adapter {
             source,
             now,
             || {
-                stopping()
+                control.checked_shutdown_requested()
+                    || stopping()
                     || manual
                         .as_ref()
                         .is_some_and(|worker| worker.shutdown().is_requested())
@@ -224,10 +225,15 @@ impl Adapter {
             },
             ack_tx,
         );
-        if step == Step::Stopped
-            && let Some(worker) = manual
-        {
-            worker.shutdown().request();
+        match step {
+            Step::Ready | Step::Backpressure => control.set_transport_available(true),
+            Step::Stopped | Step::Fault(_) => {
+                control.set_transport_available(false);
+                if let Some(worker) = manual {
+                    worker.shutdown().request();
+                }
+            }
+            Step::Waiting(_) => {}
         }
         step
     }
@@ -510,6 +516,7 @@ fn manual_reply(reply: Result<ManualReply, ManualError>) -> Pending {
         Err(ManualError::Unavailable | ManualError::SourceLost) => {
             "Manual capture source is unavailable."
         }
+        Err(ManualError::ScratchRejected(_)) => "Checked capture scratch was rejected.",
         Err(ManualError::Cancelled) => "Manual capture was cancelled.",
         Err(ManualError::TimedOut) => "Manual capture timed out.",
         Err(ManualError::Capacity) => "Manual capture capacity was exceeded.",
@@ -632,6 +639,7 @@ fn notice_text(notice: Notice) -> &'static str {
         Notice::ShuttingDown => "Surveillance service is shutting down",
         Notice::Stopped => "Surveillance service stopped",
         Notice::MediaFailed(failure) => media_failure(failure),
+        Notice::SourceOpenFailed(_) => "Checked capture scratch was rejected",
         Notice::MediaRecovered => "Capture recovered",
         Notice::RecordingWriteFailed(failure) => recording_failure(failure),
         Notice::RecordingWriteRecovered => "Recording writes recovered",

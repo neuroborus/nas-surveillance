@@ -3,9 +3,9 @@ use std::sync::Arc;
 use super::{BotClient, Error, Failure, VideoOptions, delivery_chat};
 use crate::{
     delivery::{
-        DeliveryAdapter, DeliveryNotice, Dispatch, NoticeKind, NoticeOutcome, Operation,
-        PartRequest, PayloadError, PreparedPart, PreparedReader, Receipt, SendOutcome,
-        SourceReader,
+        CheckedDeliveryAdapter, DeliveryAdapter, DeliveryNotice, Dispatch, NoticeKind,
+        NoticeOutcome, Operation, PartRequest, PayloadError, PreparedPart, PreparedReader, Receipt,
+        SendOutcome, SourceReader,
     },
     orchestrator::RouteId,
     storage::{TransferReservation, TransferSpool},
@@ -28,15 +28,15 @@ impl DeliveryAdapter for HostedDelivery {
     type Payload = DeliveryPayload;
 
     fn route_verified(&self, route: RouteId) -> bool {
-        self.spool.is_ready() && self.client.verification.contains(route)
+        self.verify_route(route)
     }
 
     fn bind_route(&self, route: RouteId, operation: &Arc<Operation>) -> bool {
-        self.spool.is_ready() && self.client.verification.bind(route, operation)
+        self.bind_attempt(route, operation)
     }
 
     fn route_bound(&self, route: RouteId, operation: &Operation) -> bool {
-        self.spool.is_ready() && self.client.verification.is_bound(route, operation)
+        self.verify_attempt(route, operation)
     }
 
     fn prepare(
@@ -149,6 +149,21 @@ impl DeliveryAdapter for HostedDelivery {
                 NoticeOutcome::Retry
             }
         }
+    }
+}
+
+impl CheckedDeliveryAdapter for HostedDelivery {
+    fn verify_route(&self, route: RouteId) -> bool {
+        self.spool.is_ready() && self.client.verification.contains(route)
+    }
+
+    fn bind_attempt(&self, route: RouteId, operation: &Arc<Operation>) -> bool {
+        self.spool.is_ready() && self.client.verification.bind(route, operation)
+    }
+
+    fn verify_attempt(&self, route: RouteId, operation: &Operation) -> bool {
+        // Closing workspace admission does not revoke a bound receipt.
+        self.client.verification.is_bound(route, operation)
     }
 }
 
