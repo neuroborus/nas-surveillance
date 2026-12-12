@@ -1,9 +1,9 @@
-use super::{MediaError, MediaJobId, MediaStorage, SourceClaim, UploadLease, wall_time_ms};
+use super::{MediaError, MediaJobId, MediaStorage, SourceClaim, UploadLease};
 use crate::{
     config::DeliverySettings,
     delivery::{
-        AttemptId, DeliveryCompletion, DeliveryFailure, DeliveryStatus, Dispatch, Operation,
-        PartDescription, Preparation, Receipt, SendOutcome, SourceSpan, TransferPartId,
+        AttemptId, DeliveryCompletion, DeliveryFailure, DeliveryStatus, Dispatch, NoticeKind,
+        Operation, PartDescription, Preparation, Receipt, SendOutcome, SourceSpan, TransferPartId,
         VerifiedPayload,
     },
     orchestrator::RouteId,
@@ -140,24 +140,11 @@ impl Failed {
 pub(crate) struct PendingSource {
     preparation: Preparation,
     claim: SourceClaim,
-    expires_at: i64,
 }
 
 impl PendingSource {
     pub(crate) fn route(&self) -> RouteId {
         self.preparation.route
-    }
-
-    pub(crate) fn deadline(&self) -> Instant {
-        self.preparation
-            .lease
-            .as_ref()
-            .expect("reserved lease")
-            .deadline()
-    }
-
-    pub(crate) fn expires_at(&self) -> i64 {
-        self.expires_at
     }
 
     pub(crate) fn open(
@@ -185,21 +172,23 @@ impl MediaStorage {
         job: MediaJobId,
         now_ms: i64,
     ) -> Result<Preparation, MediaError> {
-        let (prep, result) = self.reserve_delivery(job, now_ms)?.open(None);
+        let (pending, ()) =
+            self.reserve_delivery(job, now_ms, |_, _, _| Some(()), |_, _, tx| Ok(tx.commit()?))?;
+        let (prep, result) = pending.open(None);
         self.check_open_delivery(&prep, result, now_ms)?;
         Ok(prep)
     }
 
-    pub(crate) fn reserve_delivery(
+    pub(crate) fn reserve_delivery<T>(
         &mut self,
         job: MediaJobId,
         now_ms: i64,
-    ) -> Result<PendingSource, MediaError> {
+        bind_route: impl FnOnce(RouteId, Instant, i64) -> Option<T>,
+        commit: impl FnOnce(RouteId, &T, Transaction<'_>) -> Result<(), MediaError>,
+    ) -> Result<(PendingSource, T), MediaError> {
         self.require_lease_slot(job)?;
         let source = self.dispatch_source(job, now_ms)?;
-        if source.legacy_spool {
-            return Err(MediaError::Unavailable);
-        }
+        let kind = source.kind.ok_or(MediaError::Unavailable)?;
         let (ordinal, sealed): (u64, bool) = self.storage.db.query_row(
             "SELECT next_transfer_part, manifest_sealed FROM media_jobs WHERE id = ?",
             [job.0],
@@ -215,6 +204,9 @@ impl MediaStorage {
         let claim = self.source_claim(&media);
         let deadline = Instant::now() + self.lease_time;
         let deadline_ms = now_ms.saturating_add(self.lease_time.as_millis() as i64);
+        let expires_at = source.closed_ms.saturating_add(self.retention_ms);
+        let binding =
+            bind_route(source.route, deadline, expires_at).ok_or(MediaError::Unavailable)?;
 
         let tx = self.storage.db.transaction()?;
         require_update(tx.execute(
@@ -230,12 +222,11 @@ impl MediaStorage {
             (job.0, now_ms, deadline_ms),
         )?;
         let attempt = AttemptId(tx.last_insert_rowid());
-        tx.commit()?;
+        commit(source.route, &binding, tx)?;
 
         let lease = self.reserve_upload_lease(job, &media, deadline);
-        Ok(PendingSource {
+        let pending = PendingSource {
             claim,
-            expires_at: source.closed_ms.saturating_add(self.retention_ms),
             preparation: Preparation {
                 lease: Some(lease),
                 attempt,
@@ -243,10 +234,13 @@ impl MediaStorage {
                 route: source.route,
                 video_max_bytes: self.delivery.video_max_bytes,
                 target,
+                kind,
                 expected,
                 manifest_next: 0,
+                manifest_previous: None,
             },
-        })
+        };
+        Ok((pending, binding))
     }
 
     pub(crate) fn check_open_delivery(
@@ -308,6 +302,7 @@ impl MediaStorage {
         tx.commit()?;
         prep.expected = expected;
         prep.manifest_next += 1;
+        prep.manifest_previous = Some(part.source);
         Ok(())
     }
 
@@ -412,12 +407,25 @@ impl MediaStorage {
     /// Persist the classified completion. Retry a failed database write with
     /// the same completion handle.
     pub fn finish_delivery(&mut self, completion: &DeliveryCompletion) -> Result<(), MediaError> {
+        self.finish_delivery_checked(completion, true, |tx| Ok(tx.commit()?))
+    }
+
+    pub(crate) fn finish_delivery_checked(
+        &mut self,
+        completion: &DeliveryCompletion,
+        route_current: bool,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
         self.check_delivery_lease(&completion.lease)?;
         let active = Active::dispatch(completion);
         let failure = match &completion.outcome {
             None => Failed::DispatchTimeout,
+            Some(SendOutcome::Accepted(_)) if !route_current => {
+                completion.lease.set_receipt_pending(false);
+                Failed::DispatchInterrupted
+            }
             Some(SendOutcome::Accepted(receipt)) => {
-                match self.confirm_delivery(active, completion.part, receipt) {
+                match self.confirm_delivery(active, completion.part, receipt, commit) {
                     Ok(()) => {
                         completion.lease.set_receipt_pending(false);
                         return Ok(());
@@ -439,7 +447,7 @@ impl MediaStorage {
     }
 
     pub fn delivery_status(&self, job: MediaJobId) -> Result<DeliveryStatus, MediaError> {
-        self.storage
+        let mut status = self.storage
             .db
             .query_row(
                 "SELECT confirmed, coalesce(expiry, delivery_failure), nullif(retry_at_ms, 0), possible_duplicate,
@@ -460,7 +468,19 @@ impl MediaStorage {
                 },
             )
             .optional()?
-            .ok_or(MediaError::Unavailable)
+            .ok_or(MediaError::Unavailable)?;
+        if let Some(notice) = self.dispatched_notice.upgrade()
+            && let NoticeKind::Job {
+                job: dispatched,
+                failure,
+                possible_duplicate,
+            } = notice.kind
+            && dispatched == job
+        {
+            status.failure_notice_pending |= failure.is_some() && failure == status.failure;
+            status.ambiguity_notice_pending |= possible_duplicate;
+        }
+        Ok(status)
     }
 
     pub fn delivery_receipt(&self, part: TransferPartId) -> Result<Option<Receipt>, MediaError> {
@@ -477,40 +497,37 @@ impl MediaStorage {
         Ok(receipt.and_then(Receipt::new))
     }
 
-    pub(super) fn recover_delivery_attempts(&mut self) -> Result<(), MediaError> {
-        let now_ms = wall_time_ms()?;
-        while self.replay_attempt_page(now_ms)? {}
-
-        // The configured limit may have fallen since a retry was recorded.
-        let mut sweep = super::Sweep::default();
-        loop {
-            let tx = self.storage.db.transaction()?;
-            let jobs = sweep.page(
-                &tx,
-                "SELECT coalesce(max(id), 0) FROM media_jobs",
-                "SELECT id, attempt_count FROM media_jobs INDEXED BY delivery_open_jobs_by_id
-                 WHERE kind IN ('archive', 'preview')
-                   AND confirmed = 0 AND expiry IS NULL AND delivery_failure IS NULL
-                   AND id > ? AND id <= ? ORDER BY id LIMIT ?",
-                |row| row.get::<_, u32>(1),
-            )?;
-            for (id, count) in jobs {
-                if count >= self.delivery.max_attempts {
-                    tx.execute(
-                        "UPDATE media_jobs SET delivery_failure = 'exhausted',
-                                notice_pending = 1, retry_at_ms = 0
-                         WHERE id = ? AND EXISTS (
-                             SELECT 1 FROM pending_media_jobs p WHERE p.id = media_jobs.id
-                         )",
-                        [id],
-                    )?;
-                }
-            }
-            tx.commit()?;
-            if !sweep.more() {
-                return Ok(());
+    // The configured limit may have fallen since a retry was recorded.
+    pub(super) fn recover_attempt_budget_page(
+        &mut self,
+        sweep: &mut super::Sweep,
+    ) -> Result<bool, MediaError> {
+        let tx = self.storage.db.transaction()?;
+        let mut page = *sweep;
+        let jobs = page.page(
+            &tx,
+            "SELECT coalesce(max(id), 0) FROM media_jobs",
+            "SELECT id, attempt_count FROM media_jobs INDEXED BY delivery_open_jobs_by_id
+             WHERE kind IN ('archive', 'preview')
+               AND confirmed = 0 AND expiry IS NULL AND delivery_failure IS NULL
+               AND id > ? AND id <= ? ORDER BY id LIMIT ?",
+            |row| row.get::<_, u32>(1),
+        )?;
+        for (id, count) in jobs {
+            if count >= self.delivery.max_attempts {
+                tx.execute(
+                    "UPDATE media_jobs SET delivery_failure = 'exhausted',
+                            notice_pending = 1, retry_at_ms = 0
+                     WHERE id = ? AND EXISTS (
+                         SELECT 1 FROM pending_media_jobs p WHERE p.id = media_jobs.id
+                     )",
+                    [id],
+                )?;
             }
         }
+        tx.commit()?;
+        *sweep = page;
+        Ok(sweep.more())
     }
 
     pub(super) fn replay_attempt_page(&mut self, now_ms: i64) -> Result<bool, MediaError> {
@@ -557,6 +574,7 @@ impl MediaStorage {
         active: Active,
         part: TransferPartId,
         receipt: &Receipt,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> Result<(), MediaError>,
     ) -> Result<(), MediaError> {
         let tx = self.storage.db.transaction()?;
         active.finish(&tx, "accepted", None)?;
@@ -573,7 +591,7 @@ impl MediaStorage {
                                WHERE p.route = media_jobs.route AND media_jobs.id <= p.revoked_job)",
             (last, part.job.0, part.ordinal),
         )?)?;
-        tx.commit()?;
+        commit(tx)?;
         self.wake_delivery();
         Ok(())
     }

@@ -2,6 +2,8 @@
 
 mod events;
 mod manual;
+mod recording;
+pub mod runtime;
 mod workers;
 
 pub use events::{
@@ -24,11 +26,11 @@ use std::{
     io,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle, Thread},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -37,6 +39,7 @@ use crate::{
         SourceFailure, TrackState,
     },
     config::Settings,
+    delivery::DeliveryHandle,
     detection::{Detector, Transition},
     orchestrator::{
         ActualState, AdapterAvailability, Command, ControlOrigin, ControlResult, Denial,
@@ -44,13 +47,15 @@ use crate::{
         MediaFailure, Orchestrator, RecordingId, RecordingWriteError, RetryId, RouteId, SessionId,
         Status, authorize_origin,
     },
-    storage::{Incident, IncidentId, Storage, StorageError},
+    storage::{
+        Incident, IncidentId, MediaStorage, PolicyObserver, StartupAdmission, Storage, StorageError,
+    },
 };
 use events::{EventRequest, Events};
 use manual::Manual;
 use workers::{
-    RecordOperation, RecordReport, SourceMode, SourceOperation, SourceOwner, SourceReport,
-    SourceSession, Worker, worker,
+    RecordOperation, RecordReport, ServiceStorage, SourceMode, SourceOperation, SourceOwner,
+    SourceReport, SourceSession, Worker, worker,
 };
 
 const INGRESS: usize = 16;
@@ -61,9 +66,82 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 const WORKER_RETRY: Duration = Duration::from_millis(100);
 const STATUS_REFRESH: Duration = Duration::from_secs(1);
 
+/// Paired clocks for one continuous capture session.
+#[derive(Clone, Copy)]
+pub struct CaptureEpoch {
+    sampled_at: Instant,
+    elapsed_at_sample: Duration,
+    wall: Option<SystemTime>,
+}
+
+impl CaptureEpoch {
+    fn sample(elapsed: Duration) -> Self {
+        Self {
+            sampled_at: Instant::now(),
+            elapsed_at_sample: elapsed,
+            wall: SystemTime::now().checked_sub(elapsed),
+        }
+    }
+
+    /// Current monotonic time relative to the capture epoch.
+    pub fn elapsed(self) -> Duration {
+        self.elapsed_at_sample
+            .saturating_add(self.sampled_at.elapsed())
+    }
+
+    /// Map a media timestamp to nonnegative Unix milliseconds.
+    pub fn unix_ms(self, at: Duration) -> Option<i64> {
+        unix_ms(self.wall?.checked_add(at)?)
+    }
+}
+
+fn unix_ms(time: SystemTime) -> Option<i64> {
+    i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
+}
+
+/// Latest detector sample that the recorder may select through.
+#[derive(Default)]
+pub struct SelectionClock(AtomicU64);
+
+impl SelectionClock {
+    pub fn through(&self) -> Duration {
+        Duration::from_nanos(self.0.load(Ordering::Acquire))
+    }
+
+    fn advance(&self, through: Duration) {
+        self.0.store(
+            u64::try_from(through.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
+    }
+}
+
 /// Inputs to the recorder arrive in publication order on one worker. The
 /// recorder owns any bounded pre-roll, timestamp ordering, and gap handling.
 pub trait Recorder: Send + 'static {
+    /// Initialize the history before the first lease from this session.
+    fn begin_session(
+        &mut self,
+        _session: SessionId,
+        _epoch: CaptureEpoch,
+        _video_wait: Duration,
+        _selection: Arc<SelectionClock>,
+    ) {
+    }
+
+    /// Poll independent writer progress, including when input has paused.
+    fn poll(&mut self) -> Result<RecorderInput, RecordingWriteError> {
+        Ok(RecorderInput::Buffered)
+    }
+
+    /// Set the fixed boundary for a normal seal or an interrupted drain.
+    fn prepare_seal(&mut self, _through: Duration, _interrupted: bool) {}
+
+    /// A recorder can wait for already scheduled capture through the cut.
+    fn seal_ready(&self) -> bool {
+        true
+    }
+
     /// Report actual active-recording writes, buffering, or a write failure.
     /// On failure the worker stops feeding that recording and requests a seal.
     fn observe(
@@ -88,6 +166,10 @@ pub trait Recorder: Send + 'static {
     fn finalize(&mut self, recording: RecordingId) -> EffectOutcome;
     /// Clear all buffers and leases for this acquisition before returning.
     fn release(&mut self, session: SessionId);
+    /// Retire an admission superseded before the coordinator accepted it.
+    fn discard(&mut self, recording: RecordingId) -> EffectOutcome {
+        self.finalize(recording)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,10 +198,22 @@ pub trait Publication: Send + 'static {
     fn publish_next(&mut self, shutdown: &AtomicBool) -> PublicationProgress;
     fn status(&mut self, shutdown: &AtomicBool) -> PublicationStatus;
 
+    /// A bounded ready snapshot. Outer None means the snapshot is still
+    /// unknown. Some(None) establishes that no ready event was found.
+    fn last_ready_event(&mut self, _shutdown: &AtomicBool) -> Option<Option<Incident>> {
+        None
+    }
+
     /// Take one preview-ready or finalized-recording transition. Preview
     /// readiness can be reported while the recorder is still active.
     fn take_ready_event(&mut self, _shutdown: &AtomicBool) -> Option<ReadyEvent> {
         None
+    }
+
+    /// Revisions offered to automatic recipients. Durable delivery owners can
+    /// retain a metadata notice while withholding the corresponding handle.
+    fn automatic_availability(&self, availability: EventAvailability) -> EventAvailability {
+        availability
     }
 
     /// Check publication state without opening media. Keep finalized duration
@@ -245,6 +339,7 @@ pub struct Notification {
 
 struct Signals {
     shutdown: AtomicBool,
+    delivery_stop: Mutex<Option<DeliveryHandle>>,
     available: AtomicBool,
     replies: AtomicUsize,
     requester_revocations: Vec<(ControlOrigin, Arc<AtomicBool>)>,
@@ -254,8 +349,86 @@ struct Signals {
 
 struct DestinationNotices {
     route: RouteId,
-    pending: VecDeque<Notification>,
-    events: VecDeque<EventNotification>,
+    identity: Arc<()>,
+    next_order: u64,
+    pending: VecDeque<QueuedNotice<Notification>>,
+    events: VecDeque<QueuedNotice<EventNotification>>,
+}
+
+struct QueuedNotice<T> {
+    // Keep publication order when an unstarted handoff returns to its queue.
+    order: u64,
+    value: T,
+}
+
+impl<T> QueuedNotice<T> {
+    fn insert(self, queue: &mut VecDeque<Self>) {
+        let index = queue.partition_point(|entry| entry.order < self.order);
+        queue.insert(index, self);
+    }
+}
+
+impl DestinationNotices {
+    fn new(route: RouteId) -> Self {
+        Self {
+            route,
+            identity: Arc::default(),
+            next_order: 0,
+            pending: VecDeque::new(),
+            events: VecDeque::new(),
+        }
+    }
+
+    fn stamp<T>(&mut self, value: T) -> QueuedNotice<T> {
+        let order = self.next_order;
+        self.next_order = order.checked_add(1).expect("notice order exhausted");
+        QueuedNotice { order, value }
+    }
+
+    fn queue_health(&mut self, mut entry: QueuedNotice<Notification>) {
+        let previous = self
+            .pending
+            .iter()
+            .position(|queued| queued.value.notice.same_kind(entry.value.notice))
+            .and_then(|index| self.pending.remove(index));
+        if let Some(mut previous) = previous {
+            if previous.order > entry.order {
+                std::mem::swap(&mut previous, &mut entry);
+            }
+            entry.value.occurrences = entry
+                .value
+                .occurrences
+                .saturating_add(previous.value.occurrences);
+        }
+        entry.insert(&mut self.pending);
+    }
+
+    fn queue_event(&mut self, entry: QueuedNotice<EventNotification>) {
+        entry.insert(&mut self.events);
+        if self.events.len() > events::EVENT_NOTICES {
+            self.events.pop_front();
+        }
+    }
+}
+
+pub(crate) enum AutomaticNotice {
+    Health(Notification),
+    Event(EventNotification),
+}
+
+impl AutomaticNotice {
+    pub(crate) fn destination(&self) -> RouteId {
+        match self {
+            Self::Health(notice) => notice.destination,
+            Self::Event(notice) => notice.destination,
+        }
+    }
+}
+
+pub(crate) struct NoticeHandoff {
+    pub(crate) notice: AutomaticNotice,
+    queue: Arc<()>,
+    order: u64,
 }
 
 impl Signals {
@@ -275,6 +448,7 @@ impl Signals {
     fn new(routes: &[RouteId], origins: &[(crate::orchestrator::ActorId, RouteId)]) -> Self {
         Self {
             shutdown: AtomicBool::new(false),
+            delivery_stop: Mutex::new(None),
             available: AtomicBool::new(false),
             replies: AtomicUsize::new(0),
             requester_revocations: origins
@@ -293,40 +467,59 @@ impl Signals {
             notices: Mutex::new(
                 routes
                     .iter()
-                    .map(|&route| DestinationNotices {
-                        route,
-                        pending: VecDeque::new(),
-                        events: VecDeque::new(),
-                    })
+                    .copied()
+                    .map(DestinationNotices::new)
                     .collect(),
             ),
         }
     }
 
-    fn notify(&self, notice: Notice, occurrences: u64) {
-        for destination in &mut *self.notices.lock().unwrap() {
-            let previous = destination
-                .pending
+    fn allows_automatic_delivery(&self, route: RouteId) -> bool {
+        self.notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|destination| destination.route == route)
+    }
+
+    fn replace_notice_routes(&self, routes: &[RouteId]) {
+        let mut destinations = self.notices.lock().unwrap();
+        destinations.retain(|destination| routes.contains(&destination.route));
+        for &route in routes {
+            if !destinations
                 .iter()
-                .position(|pending| pending.notice.same_kind(notice))
-                .and_then(|index| destination.pending.remove(index));
-            destination.pending.push_back(Notification {
-                destination: destination.route,
-                notice,
-                occurrences: occurrences
-                    .saturating_add(previous.map_or(0, |entry| entry.occurrences)),
-            });
+                .any(|destination| destination.route == route)
+            {
+                destinations.push_back(DestinationNotices::new(route));
+            }
         }
     }
 
-    fn take_notification(&self, verified_private: Option<&[RouteId]>) -> Option<Notification> {
+    fn notify(&self, notice: Notice, occurrences: u64) {
+        for destination in &mut *self.notices.lock().unwrap() {
+            let entry = destination.stamp(Notification {
+                destination: destination.route,
+                notice,
+                occurrences,
+            });
+            destination.queue_health(entry);
+        }
+    }
+
+    fn take_notification(
+        &self,
+        verified_private: Option<&[RouteId]>,
+    ) -> Option<(QueuedNotice<Notification>, Arc<()>)> {
         let mut notices = self.notices.lock().unwrap();
         let index = notices.iter().position(|destination| {
             !destination.pending.is_empty()
                 && verified_private.is_none_or(|routes| routes.contains(&destination.route))
         })?;
         let mut destination = notices.remove(index)?;
-        let result = destination.pending.pop_front();
+        let result = destination
+            .pending
+            .pop_front()
+            .map(|notice| (notice, destination.identity.clone()));
         notices.push_back(destination);
         result
     }
@@ -365,7 +558,11 @@ impl<T> RequestTicket<T> {
 enum Request {
     Control(Command, ReplyPort<Reply>),
     Event(EventRequest),
-    Manual(ManualCommand, ReplyPort<Result<ManualReply, ManualError>>),
+    Manual(
+        ManualCommand,
+        Option<Arc<AtomicBool>>,
+        ReplyPort<Result<ManualReply, ManualError>>,
+    ),
 }
 
 struct ReplyPort<T> {
@@ -394,6 +591,15 @@ pub struct Control {
 }
 
 impl Control {
+    pub(crate) fn notice_policy_observer(&self) -> Arc<PolicyObserver> {
+        let signals = Arc::downgrade(&self.signals);
+        Arc::new(move |routes| {
+            if let Some(signals) = signals.upgrade() {
+                signals.replace_notice_routes(routes);
+            }
+        })
+    }
+
     pub fn submit(
         &self,
         origin: ControlOrigin,
@@ -458,18 +664,64 @@ impl Control {
     }
 
     pub fn take_notification(&self) -> Option<Notification> {
-        self.signals.take_notification(None)
+        self.signals
+            .take_notification(None)
+            .map(|(entry, _)| entry.value)
     }
 
     /// Take a health notice for a configured route the caller currently verifies.
     /// Notices for other routes stay queued.
     pub fn take_verified_notification(&self, verified_private: &[RouteId]) -> Option<Notification> {
-        self.signals.take_notification(Some(verified_private))
+        self.signals
+            .take_notification(Some(verified_private))
+            .map(|(entry, _)| entry.value)
+    }
+
+    pub(crate) fn take_health_notice(&self, routes: &[RouteId]) -> Option<NoticeHandoff> {
+        let (entry, queue) = self.signals.take_notification(Some(routes))?;
+        Some(NoticeHandoff {
+            notice: AutomaticNotice::Health(entry.value),
+            queue,
+            order: entry.order,
+        })
+    }
+
+    pub(crate) fn return_unstarted_notice(&self, handoff: NoticeHandoff) {
+        let mut notices = self.signals.notices.lock().unwrap();
+        let Some(destination) = notices
+            .iter_mut()
+            .find(|destination| Arc::ptr_eq(&destination.identity, &handoff.queue))
+        else {
+            return;
+        };
+        let order = handoff.order;
+        match handoff.notice {
+            AutomaticNotice::Health(value) => {
+                destination.queue_health(QueuedNotice { order, value })
+            }
+            AutomaticNotice::Event(value) => destination.queue_event(QueuedNotice { order, value }),
+        }
     }
 
     pub fn request_shutdown(&self) {
         self.signals.shutdown.store(true, Ordering::Release);
+        if let Some(delivery) = self.signals.delivery_stop.lock().unwrap().as_ref() {
+            delivery.stop();
+        }
         self.coordinator.unpark();
+    }
+
+    fn register_delivery_stop(&self, handle: DeliveryHandle) -> bool {
+        let mut delivery = self.signals.delivery_stop.lock().unwrap();
+        if self.is_shutting_down() {
+            return false;
+        }
+        *delivery = Some(handle);
+        true
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.signals.shutdown.load(Ordering::Acquire)
     }
 }
 
@@ -522,6 +774,51 @@ impl Service {
             publication,
             open_source,
             |storage, write| storage.commit_intent(write.desired()),
+        )
+    }
+
+    /// Bind the coordinator to an already opened archive owner. The caller
+    /// supplies the same validated settings used to open the owner.
+    pub fn with_archive(
+        settings: Settings,
+        archive: Arc<Mutex<MediaStorage>>,
+    ) -> Result<Self, StartError> {
+        Self::with_archive_source(settings, archive, open_source)
+    }
+
+    fn with_archive_source(
+        settings: impl Into<Arc<Settings>>,
+        archive: Arc<Mutex<MediaStorage>>,
+        source_start: impl FnMut(
+            &mut Capture<'_>,
+            SourceMode,
+            &Arc<AtomicBool>,
+        ) -> Result<Box<dyn SourceSession>, CaptureError>
+        + Send
+        + 'static,
+    ) -> Result<Self, StartError> {
+        let settings = settings.into();
+        if !archive
+            .lock()
+            .map_err(|_| StartError::Storage(StorageError::Busy))?
+            .matches_service_policy(&settings)
+        {
+            return Err(StartError::Storage(StorageError::Constraint));
+        }
+        let (recorder, publication) = recording::ports(Arc::clone(&settings), Arc::clone(&archive));
+        let builder = manual::Ffmpeg {
+            bitrate_kbps: settings.recording().bitrate_kbps,
+        };
+        Self::start_coordinator(
+            settings,
+            recorder,
+            publication,
+            source_start,
+            (
+                ServiceStorage::Archive(archive),
+                |storage: &mut Storage, write: IntentWrite| storage.commit_intent(write.desired()),
+            ),
+            builder,
         )
     }
 
@@ -591,8 +888,46 @@ impl Service {
         builder: impl manual::MediaBuilder + 'static,
     ) -> Result<Self, StartError> {
         let storage = Storage::open(&settings).map_err(StartError::Storage)?;
-        let restored = storage.restore_intent().map_err(StartError::Storage)?;
-        let last_event = Mutex::new(storage.latest_incident().unwrap_or_default());
+        Self::start_coordinator(
+            Arc::new(settings),
+            recorder,
+            publication,
+            source_start,
+            (ServiceStorage::Standalone(storage), write_intent),
+            builder,
+        )
+    }
+
+    fn start_coordinator(
+        settings: Arc<Settings>,
+        recorder: impl Recorder,
+        publication: impl Publication,
+        source_start: impl FnMut(
+            &mut Capture<'_>,
+            SourceMode,
+            &Arc<AtomicBool>,
+        ) -> Result<Box<dyn SourceSession>, CaptureError>
+        + Send
+        + 'static,
+        (mut storage, write_intent): (
+            ServiceStorage,
+            impl FnMut(&mut Storage, IntentWrite) -> Result<(), StorageError> + Send + 'static,
+        ),
+        builder: impl manual::MediaBuilder + 'static,
+    ) -> Result<Self, StartError> {
+        let archive_ingress = matches!(storage, ServiceStorage::Archive(_));
+        let (admission, checked) = match &storage {
+            ServiceStorage::Archive(store) => {
+                let store = store
+                    .lock()
+                    .map_err(|_| StartError::Storage(StorageError::Busy))?;
+                (store.startup_admission(), store.checked_storage())
+            }
+            ServiceStorage::Standalone(_) => (None, None),
+        };
+        let restored = storage
+            .access(|storage| storage.restore_intent())
+            .map_err(StartError::Storage)?;
         let (commands, requests) = mpsc::sync_channel(INGRESS);
         let (startup, started) = mpsc::sync_channel(1);
         let signals = Arc::new(Signals::new(
@@ -608,7 +943,7 @@ impl Service {
                     let (storage_worker, storage_port) = workers::worker_with_capacity(2, 2);
                     let (source, source_port) = worker();
                     // One write confirmation and one write failure can precede a terminal report.
-                    let (recorder_worker, recorder_port) = workers::worker_with_capacity(1, 3);
+                    let (recorder_worker, recorder_port) = workers::worker_with_capacity(2, 3);
                     // Backlog polling and requester work each reserve a slot.
                     let (publisher, publication_port) = workers::worker_with_capacity(2, 2);
                     let (units, recorder_units) = mpsc::sync_channel(
@@ -616,12 +951,17 @@ impl Service {
                     );
                     let shutdown = &shared.shutdown;
                     let settings = &settings;
-                    let last_event = &last_event;
                     thread::Builder::new().spawn_scoped(scope, move || {
-                        workers::storage(storage_port, storage, write_intent, last_event)
+                        workers::storage(storage_port, storage, write_intent)
                     })?;
                     thread::Builder::new().spawn_scoped(scope, move || {
-                        workers::source(source_port, settings, source_start, shutdown)
+                        workers::source(
+                            source_port,
+                            settings,
+                            checked.as_deref(),
+                            source_start,
+                            shutdown,
+                        )
                     })?;
                     thread::Builder::new().spawn_scoped(scope, move || {
                         workers::record(recorder_port, recorder_units, recorder)
@@ -633,7 +973,11 @@ impl Service {
                     if startup.send(Ok(())).is_err() {
                         return Ok(());
                     }
-                    let (core, initial) = Orchestrator::new(restored, settings.control_origins());
+                    let (core, initial) = Orchestrator::with_admission(
+                        restored,
+                        settings.control_origins(),
+                        admission.as_ref().is_none_or(StartupAdmission::complete),
+                    );
                     Coordinator {
                         core,
                         settings,
@@ -647,7 +991,9 @@ impl Service {
                         pending_intent: None,
                         events: Events::new(settings),
                         manual,
-                        last_event,
+                        last_event: None,
+                        archive_ingress,
+                        admission,
                         media: None,
                         retry: None,
                         recording: RecordingStatus::Idle,
@@ -656,6 +1002,7 @@ impl Service {
                         publication_failed: false,
                         publication_status: PublicationStatus::default(),
                         refresh_publication: Instant::now(),
+                        refresh_snapshot: Instant::now(),
                         started: Instant::now(),
                         shutting_down: false,
                     }
@@ -718,10 +1065,39 @@ struct SourceTeardown {
     source_closed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Trigger {
+    at: Duration,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordingAttempt {
+    id: RecordingId,
+    trigger: Trigger,
+    retry: bool,
+}
+
+struct StartingRecording {
+    attempt: RecordingAttempt,
+    cancelled: Arc<AtomicBool>,
+    superseded: bool,
+}
+
+impl StartingRecording {
+    fn fence_generation(&mut self, generation: u64) {
+        if self.attempt.retry && self.attempt.trigger.generation != generation {
+            self.superseded = true;
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecorderCapacity {
-    Waiting(RecordingId),
-    Available,
+    Waiting(RecordingAttempt),
+    Available(RecordingAttempt),
+    Requalify,
 }
 
 struct MediaSession {
@@ -735,11 +1111,35 @@ struct MediaSession {
     calibration: Option<Duration>,
     ready: bool,
     observed_generation: Option<u64>,
-    trigger: Option<Duration>,
-    capacity: Option<RecorderCapacity>,
+    trigger: Option<Trigger>,
+    seal_at: Option<Duration>,
+    epoch: Option<CaptureEpoch>,
+    selection: Arc<SelectionClock>,
+    capacity: DeferredAdmission,
     pending_unit: Option<MediaLease>,
     sealing_units: VecDeque<MediaLease>,
     sealing_counts: [usize; 2],
+}
+
+#[derive(Default)]
+struct DeferredAdmission {
+    state: Option<RecorderCapacity>,
+    cancelled: Option<Arc<AtomicBool>>,
+    notified: bool,
+}
+
+impl DeferredAdmission {
+    fn clear(&mut self) {
+        self.state = None;
+        if let Some(cancelled) = self.cancelled.take() {
+            cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    fn requalify(&mut self) {
+        self.clear();
+        self.state = Some(RecorderCapacity::Requalify);
+    }
 }
 
 struct Coordinator<'a> {
@@ -755,15 +1155,18 @@ struct Coordinator<'a> {
     pending_intent: Option<ReplyPort<Reply>>,
     events: Events,
     manual: Manual,
-    last_event: &'a Mutex<Option<Incident>>,
+    last_event: Option<Incident>,
+    archive_ingress: bool,
+    admission: Option<StartupAdmission>,
     media: Option<MediaSession>,
     retry: Option<(RetryId, Instant)>,
     recording: RecordingStatus,
-    recording_start: Option<(RecordingId, Arc<AtomicBool>)>,
+    recording_start: Option<StartingRecording>,
     publication_in_flight: bool,
     publication_failed: bool,
     publication_status: PublicationStatus,
     refresh_publication: Instant,
+    refresh_snapshot: Instant,
     started: Instant,
     shutting_down: bool,
 }
@@ -784,6 +1187,17 @@ impl Coordinator<'_> {
                     AdapterAvailability::Unavailable
                 });
             self.poll_workers();
+            if !self.shutting_down
+                && !self.core.surveillance_admitted()
+                && self.pending_intent.is_none()
+                && self
+                    .admission
+                    .as_ref()
+                    .is_some_and(StartupAdmission::complete)
+            {
+                let effect = self.core.admit_surveillance();
+                self.dispatch(effect);
+            }
             for _ in 0..INGRESS {
                 let Ok(request) = self.requests.try_recv() else {
                     break;
@@ -792,7 +1206,9 @@ impl Coordinator<'_> {
                 match request {
                     Request::Control(command, reply) => self.request(command, reply),
                     Request::Event(request) => self.request_event(request),
-                    Request::Manual(command, reply) => self.request_manual(command, reply),
+                    Request::Manual(command, stop, reply) => {
+                        self.request_manual(command, stop, reply)
+                    }
                 }
             }
             self.check_shutdown();
@@ -904,7 +1320,7 @@ impl Coordinator<'_> {
             microphone,
             recording: self.recording,
             publication: self.publication_status,
-            last_event: *self.last_event.lock().unwrap(),
+            last_event: self.last_event,
             calibration: self.media.as_ref().and_then(|media| media.calibration),
             uptime: self.started.elapsed(),
             shutting_down: self.shutting_down,
@@ -969,7 +1385,10 @@ impl Coordinator<'_> {
                     ready: false,
                     observed_generation: None,
                     trigger: None,
-                    capacity: None,
+                    seal_at: None,
+                    epoch: None,
+                    selection: Arc::default(),
+                    capacity: DeferredAdmission::default(),
                     pending_unit: None,
                     sealing_units: VecDeque::new(),
                     sealing_counts: [0; 2],
@@ -995,26 +1414,41 @@ impl Coordinator<'_> {
             Some(MediaEffect::StartRecording(id)) => {
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let media = self.media.as_mut().expect("recording session");
-                media.capacity = None;
-                let triggered_at = media.trigger.expect("recording trigger");
-                self.recorder.send(RecordOperation::Start(
+                let retry = media.capacity.state.is_some();
+                media.capacity.clear();
+                let attempt = RecordingAttempt {
                     id,
-                    triggered_at,
-                    Arc::clone(&cancelled),
-                ));
-                self.recording_start = Some((id, cancelled));
+                    trigger: media.trigger.expect("recording trigger"),
+                    retry,
+                };
+                self.recorder
+                    .send(RecordOperation::Start(attempt, Arc::clone(&cancelled)));
+                self.recording_start = Some(StartingRecording {
+                    attempt,
+                    cancelled,
+                    superseded: false,
+                });
                 self.recording = RecordingStatus::Starting;
             }
             Some(MediaEffect::CancelRecordingStart(id)) => {
-                if let Some((active, cancelled)) = &self.recording_start
-                    && *active == id
+                if let Some(start) = &self.recording_start
+                    && start.attempt.id == id
                 {
-                    cancelled.store(true, Ordering::Release);
+                    start.cancelled.store(true, Ordering::Release);
                 }
             }
             Some(MediaEffect::Finalize(id)) => {
                 self.recording = RecordingStatus::Sealing;
-                self.recorder.send(RecordOperation::Finalize(id));
+                let media = self.media.as_mut().expect("sealing session");
+                let cut = media.seal_at.take();
+                let through =
+                    cut.unwrap_or_else(|| media.epoch.expect("active capture epoch").elapsed());
+                self.recorder.send(RecordOperation::Finalize {
+                    id,
+                    through,
+                    interrupted: cut.is_none(),
+                    stopping: Arc::clone(&media.cancel_open),
+                });
             }
             Some(MediaEffect::Release(id)) => {
                 let media = self.media.as_mut().expect("releasing session");
@@ -1034,11 +1468,14 @@ impl Coordinator<'_> {
         if media.stopping.is_some() {
             return;
         }
-        if media.source.is_none() {
-            media.cancel_open.store(true, Ordering::Release);
+        if let (Some(start), Some(source)) = (&mut self.recording_start, &media.source) {
+            start.fence_generation(source.status().camera.generation);
         }
+        // The production acquisition worker observes this flag as well.
+        // Set it on teardown even if recording is already sealing.
+        media.cancel_open.store(true, Ordering::Release);
         media.trigger = None;
-        media.capacity = None;
+        media.capacity.clear();
         media.pending_unit = None;
         media.sealing_units.clear();
         media.sealing_counts = [0; 2];
@@ -1122,8 +1559,30 @@ impl Coordinator<'_> {
                 self.check_shutdown();
             }
             match report {
-                RecordReport::Started(id, result) => {
+                RecordReport::Started(attempt, result) => {
+                    if !self.matches_recording_start(attempt) {
+                        return;
+                    }
+                    let id = attempt.id;
+                    if self.retry_superseded(attempt) {
+                        if result == EffectOutcome::Succeeded {
+                            self.recorder.send(RecordOperation::Discard(attempt));
+                        } else {
+                            self.finish_superseded(attempt);
+                        }
+                        return;
+                    }
                     self.recording_start = None;
+                    if attempt.retry && result == EffectOutcome::Succeeded {
+                        self.recorder.send(RecordOperation::Confirm(attempt));
+                    }
+                    if let Some(media) = &mut self.media {
+                        if result == EffectOutcome::Succeeded {
+                            media.capacity.notified = false;
+                        } else {
+                            media.seal_at = None;
+                        }
+                    }
                     self.recording = if result == EffectOutcome::Succeeded {
                         RecordingStatus::Active
                     } else {
@@ -1131,22 +1590,59 @@ impl Coordinator<'_> {
                     };
                     self.complete(MediaCompletion::RecordingStart(id, result));
                 }
-                RecordReport::CapacityRejected(id) => {
-                    self.recording_start = None;
-                    self.recording = RecordingStatus::Idle;
-                    if let Some(media) = &mut self.media
-                        && media.id == id.session()
-                        && media.trigger.is_some()
-                    {
-                        media.capacity = Some(RecorderCapacity::Waiting(id));
+                RecordReport::CapacityRejected(attempt) => {
+                    if !self.matches_recording_start(attempt) {
+                        return;
                     }
-                    self.complete(MediaCompletion::RecordingCapacityRejected(id));
+                    if self.retry_superseded(attempt) {
+                        self.finish_superseded(attempt);
+                        return;
+                    }
+                    let cancelled = self
+                        .recording_start
+                        .take()
+                        .expect("matching attempt")
+                        .cancelled;
+                    self.recording = RecordingStatus::Idle;
+                    self.complete(MediaCompletion::RecordingCapacityRejected(attempt.id));
+                    if let Some(media) = &mut self.media {
+                        media.seal_at = None;
+                        if let Some(trigger) = media.trigger
+                            && self.core.recording_admission_deferred(attempt.id.session())
+                        {
+                            let camera = media.source.as_ref().map(|source| source.status().camera);
+                            media.capacity.cancelled = Some(cancelled);
+                            if trigger == attempt.trigger
+                                && camera
+                                    .is_some_and(|camera| camera.generation == trigger.generation)
+                            {
+                                media.capacity.state = Some(RecorderCapacity::Waiting(attempt));
+                            } else {
+                                media.capacity.requalify();
+                            }
+                            if self.archive_ingress && !media.capacity.notified {
+                                media.capacity.notified = true;
+                                self.signals
+                                    .notify(Notice::MediaFailed(MediaFailure::RecordingStart), 1);
+                            }
+                        } else {
+                            cancelled.store(true, Ordering::Release);
+                        }
+                    }
                 }
-                RecordReport::CapacityAvailable(id) => {
+                RecordReport::CapacityAvailable(attempt) => {
                     if let Some(media) = &mut self.media
-                        && media.capacity == Some(RecorderCapacity::Waiting(id))
+                        && media.capacity.state == Some(RecorderCapacity::Waiting(attempt))
+                        && media.source.as_ref().is_some_and(|source| {
+                            source.status().camera.generation == attempt.trigger.generation
+                        })
                     {
-                        media.capacity = Some(RecorderCapacity::Available);
+                        media.capacity.state = Some(RecorderCapacity::Available(attempt));
+                    }
+                }
+                RecordReport::Discarded(attempt) => {
+                    if self.matches_recording_start(attempt) {
+                        self.finish_superseded(attempt);
                     }
                 }
                 RecordReport::WriteConfirmed(id) => {
@@ -1172,16 +1668,52 @@ impl Coordinator<'_> {
         }
     }
 
+    fn matches_recording_start(&self, attempt: RecordingAttempt) -> bool {
+        self.recording_start
+            .as_ref()
+            .is_some_and(|start| start.attempt == attempt)
+    }
+
+    fn retry_superseded(&mut self, attempt: RecordingAttempt) -> bool {
+        let Some(start) = self
+            .recording_start
+            .as_mut()
+            .filter(|start| start.attempt == attempt)
+        else {
+            return false;
+        };
+        if let Some(source) = self.media.as_ref().and_then(|media| media.source.as_ref()) {
+            start.fence_generation(source.status().camera.generation);
+        }
+        start.superseded
+    }
+
+    fn finish_superseded(&mut self, attempt: RecordingAttempt) {
+        self.recording_start = None;
+        self.recording = RecordingStatus::Idle;
+        self.complete(MediaCompletion::RecordingCapacityRejected(attempt.id));
+        if let Some(media) = &mut self.media {
+            media.seal_at = None;
+            if media.trigger.is_some() && self.core.recording_admission_deferred(media.id) {
+                media.capacity.requalify();
+            }
+        }
+    }
+
     fn retry_recording_admission(&mut self) {
         let Some(media) = &mut self.media else { return };
-        if media.capacity == Some(RecorderCapacity::Available)
-            && let Some(source) = &media.source
-        {
+        let Some(trigger) = media.trigger else { return };
+        let requalified = match media.capacity.state {
+            Some(RecorderCapacity::Requalify) => true,
+            Some(RecorderCapacity::Available(attempt)) => attempt.trigger == trigger,
+            _ => false,
+        };
+        if requalified && let Some(source) = &media.source {
             let camera = source.status().camera;
             if camera.state == TrackState::Running
                 && media.observed_generation == Some(camera.generation)
+                && trigger.generation == camera.generation
             {
-                media.capacity = None;
                 let effect = self.core.recording_capacity_available(media.id);
                 self.dispatch(effect);
             }
@@ -1193,6 +1725,16 @@ impl Coordinator<'_> {
             SourceReport::Opened(_, Some(source)) => {
                 let media = self.media.as_mut().expect("opening capture");
                 assert_eq!(id, media.id);
+                let epoch = CaptureEpoch::sample(source.elapsed());
+                media.epoch = Some(epoch);
+                if media.stopping.is_none() {
+                    self.recorder.send(RecordOperation::Begin(
+                        id,
+                        epoch,
+                        source.video_publication_wait(),
+                        Arc::clone(&media.selection),
+                    ));
+                }
                 media.source = Some(source);
                 if media.stopping.is_some() {
                     self.dispatch_quiescence();
@@ -1306,6 +1848,14 @@ impl Coordinator<'_> {
             self.complete(MediaCompletion::SourceLost(id));
             return;
         }
+        if matches!(media.capacity.state, Some(RecorderCapacity::Waiting(attempt) | RecorderCapacity::Available(attempt))
+            if attempt.trigger.generation != camera.generation)
+        {
+            media.capacity.requalify();
+        }
+        if let Some(start) = &mut self.recording_start {
+            start.fence_generation(camera.generation);
+        }
         let mut activity = None;
         if camera.state == TrackState::Running
             && let Some(frame) = source.take_gray()
@@ -1324,13 +1874,32 @@ impl Coordinator<'_> {
                         .is_some_and(|generation| generation != frame.generation),
                 )
             {
+                if self.recording != RecordingStatus::Sealing && media.seal_at.is_none() {
+                    media.selection.advance(frame.timestamp);
+                }
                 media.observed_generation = Some(frame.generation);
                 activity = Some(result.active);
                 if result.transition == Some(Transition::Activated) {
-                    media.trigger = Some(frame.timestamp);
-                } else if !result.active {
+                    media.trigger = Some(Trigger {
+                        at: frame.timestamp,
+                        generation: frame.generation,
+                    });
+                } else if result.active {
+                    if let Some(trigger) = &mut media.trigger {
+                        trigger.generation = frame.generation;
+                    }
+                } else {
+                    if result.transition == Some(Transition::Stabilized)
+                        && matches!(
+                            self.recording,
+                            RecordingStatus::Active | RecordingStatus::Starting
+                        )
+                    {
+                        media.seal_at.get_or_insert(frame.timestamp);
+                    }
                     media.trigger = None;
-                    media.capacity = None;
+                    media.capacity.clear();
+                    media.capacity.notified = false;
                 }
                 if !media.ready {
                     let current = source.status().camera;
@@ -1362,26 +1931,12 @@ impl Coordinator<'_> {
         let actual = self.core.status().actual;
         let collecting = self.manual.collecting();
         source.set_manual_consumer(collecting);
-        if actual == ActualState::Finalizing && collecting {
-            let limits = crate::camera::queue_limits(self.settings);
-            for _ in 0..MEDIA_BATCH {
-                let Some(unit) = source.take_unit() else {
-                    break;
-                };
-                self.manual.share_unit(&unit);
-                let track = unit.info().codec.source().index();
-                if media.sealing_counts[track] < limits[track] {
-                    media.sealing_counts[track] += 1;
-                    media.sealing_units.push_back(unit);
-                } else {
-                    self.signals
-                        .notify(Notice::Pressure(Pressure::RecorderInput), 1);
-                }
-                if !self.manual.collecting() {
-                    break;
-                }
-            }
-        } else if !matches!(actual, ActualState::Stopping | ActualState::Finalizing) {
+        if actual == ActualState::Finalizing && collecting && !self.archive_ingress {
+            Self::collect_manual_backlog(self.settings, self.signals, &mut self.manual, media);
+        } else if actual != ActualState::Stopping
+            && (actual != ActualState::Finalizing || self.archive_ingress)
+        {
+            let mut saturated = false;
             for _ in 0..MEDIA_BATCH {
                 let pending = media.pending_unit.take();
                 let retrying = pending.is_some();
@@ -1405,12 +1960,16 @@ impl Coordinator<'_> {
                             self.signals
                                 .notify(Notice::Pressure(Pressure::RecorderInput), 1);
                         }
+                        saturated = true;
                         break;
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         panic!("recorder worker exited unexpectedly")
                     }
                 }
+            }
+            if saturated && self.manual.collecting() {
+                Self::collect_manual_backlog(self.settings, self.signals, &mut self.manual, media);
             }
         }
         if let Some(active) = activity {
@@ -1419,13 +1978,38 @@ impl Coordinator<'_> {
         }
     }
 
+    fn collect_manual_backlog(
+        settings: &Settings,
+        signals: &Signals,
+        manual: &mut Manual,
+        media: &mut MediaSession,
+    ) {
+        let limits = crate::camera::queue_limits(settings);
+        let source = media.source.as_ref().expect("active source");
+        for _ in 0..MEDIA_BATCH {
+            let Some(unit) = source.take_unit() else {
+                break;
+            };
+            manual.share_unit(&unit);
+            let track = unit.info().codec.source().index();
+            if media.sealing_counts[track] < limits[track] {
+                media.sealing_counts[track] += 1;
+                media.sealing_units.push_back(unit);
+            } else {
+                signals.notify(Notice::Pressure(Pressure::RecorderInput), 1);
+            }
+            if !manual.collecting() {
+                break;
+            }
+        }
+    }
+
     fn poll_publication(&mut self) {
         if let Some(report) = self.publisher.receive() {
             self.check_shutdown();
             match report {
-                workers::PublicationReport::Polled(progress, status, event) => {
+                workers::PublicationReport::Polled(progress, event) => {
                     self.publication_in_flight = false;
-                    self.publication_status = status;
                     self.publication_progress(progress);
                     if let Some(event) = event
                         && !self.shutting_down
@@ -1435,6 +2019,14 @@ impl Coordinator<'_> {
                             self.refresh_publication = Instant::now();
                         }
                     }
+                }
+                workers::PublicationReport::Snapshot(status, event) => {
+                    self.publication_in_flight = false;
+                    self.publication_status = status;
+                    if let Some(event) = event {
+                        self.last_event = event;
+                    }
+                    self.refresh_snapshot = Instant::now() + STATUS_REFRESH;
                 }
                 workers::PublicationReport::Inspected(events) => {
                     if !self.shutting_down {
@@ -1448,11 +2040,16 @@ impl Coordinator<'_> {
                 }
             }
         }
-        if !self.shutting_down
-            && !self.publication_in_flight
-            && Instant::now() >= self.refresh_publication
-        {
-            self.publisher.send(workers::PublicationOperation::Poll);
+        if !self.shutting_down && !self.publication_in_flight {
+            let now = Instant::now();
+            let operation = if now >= self.refresh_snapshot {
+                workers::PublicationOperation::Snapshot
+            } else if self.core.surveillance_admitted() && now >= self.refresh_publication {
+                workers::PublicationOperation::Poll
+            } else {
+                return;
+            };
+            self.publisher.send(operation);
             self.publication_in_flight = true;
         }
     }
@@ -1461,6 +2058,7 @@ impl Coordinator<'_> {
         self.refresh_publication = Instant::now()
             + match progress {
                 PublicationProgress::Accepted => {
+                    self.refresh_snapshot = Instant::now();
                     if self.publication_failed {
                         self.signals.notify(Notice::PublicationRecovered, 1);
                         self.publication_failed = false;

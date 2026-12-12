@@ -714,12 +714,16 @@ dependencies = [
 name = "nas-surveillance"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "http-body",
  "libc",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
  "toml",
 ]
 

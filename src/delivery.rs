@@ -2,6 +2,7 @@
 
 use std::{
     fmt,
+    fs::File,
     io::{self, Read, Seek, SeekFrom, Take},
     sync::{Weak, atomic::AtomicBool},
     time::{Duration, Instant},
@@ -54,6 +55,8 @@ pub struct PartDescription {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PayloadError {
+    /// The preparation could not reserve its required resources.
+    Admission,
     Io,
     Deadline,
     Size,
@@ -89,7 +92,9 @@ pub struct DeliveryStatus {
     pub failure: Option<DeliveryFailure>,
     pub retry_at_ms: Option<i64>,
     pub possible_duplicate: bool,
+    /// Includes a live dispatch while its outcome or retry restoration is pending.
     pub ambiguity_notice_pending: bool,
+    /// Includes a live dispatch for the current failure.
     pub failure_notice_pending: bool,
 }
 
@@ -121,11 +126,35 @@ pub enum SendOutcome {
 pub struct SourceReader<'a> {
     lease: &'a mut UploadLease,
     operation: Option<&'a Operation>,
+    job: MediaJobId,
+    kind: SourceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Preview,
+    Archive,
 }
 
 impl<'a> SourceReader<'a> {
     pub fn byte_len(&self) -> u64 {
         self.lease.byte_len()
+    }
+
+    pub fn job(&self) -> MediaJobId {
+        self.job
+    }
+
+    pub fn kind(&self) -> SourceKind {
+        self.kind
+    }
+
+    pub(crate) fn file(&self) -> Option<&File> {
+        self.lease.file()
+    }
+
+    pub(crate) fn operation(&self) -> Option<&'a Operation> {
+        self.operation
     }
 
     fn with_operation(mut self, operation: &'a Operation) -> Self {
@@ -168,8 +197,10 @@ pub struct Preparation {
     pub(crate) route: RouteId,
     pub(crate) video_max_bytes: u64,
     pub(crate) target: TransferPartId,
+    pub(crate) kind: SourceKind,
     pub(crate) expected: Option<PartDescription>,
     pub(crate) manifest_next: u64,
+    pub(crate) manifest_previous: Option<SourceSpan>,
 }
 
 impl Preparation {
@@ -182,6 +213,8 @@ impl Preparation {
         self.lease.as_mut().map(|lease| SourceReader {
             lease,
             operation: None,
+            job: self.target.job,
+            kind: self.kind,
         })
     }
 
@@ -277,13 +310,14 @@ pub struct VerifiedPayload<P> {
 /// An authorized send whose dispatch marker is durable. The transport reads
 /// only the prepared payload. Keep this value until the transport stops.
 pub struct Dispatch<P> {
+    // Close the prepared payload before releasing the source lease.
+    pub(crate) payload: Take<P>,
     pub(crate) lease: UploadLease,
     pub(crate) attempt: AttemptId,
     pub(crate) part: TransferPartId,
     pub(crate) route: RouteId,
     pub(crate) deadline_ms: i64,
     pub(crate) bytes: u64,
-    pub(crate) payload: Take<P>,
 }
 
 /// A stopped transport's result, classified at completion and retained across
@@ -324,6 +358,7 @@ impl<P> Dispatch<P> {
         let on_time = now_ms < self.deadline_ms && Instant::now() < self.deadline();
         self.lease
             .set_receipt_pending(on_time && matches!(outcome, SendOutcome::Accepted(_)));
+        drop(self.payload);
         DeliveryCompletion {
             lease: self.lease,
             attempt: self.attempt,

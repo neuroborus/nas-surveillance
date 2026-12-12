@@ -1,6 +1,6 @@
 use super::{
     MediaId, MediaJobId, MediaStorage,
-    tests::{Fixture, OTHER, ROUTE, job_for, publish_original},
+    tests::{Fixture, OTHER, ROUTE, job_for, publish_original, validated_settings},
     wall_time_ms,
 };
 use crate::{
@@ -10,8 +10,10 @@ use crate::{
         NoticeKind, NoticeOutcome, Operation, PartRequest, PayloadError, PayloadIo, PreparedPart,
         PreparedReader, Receipt, SendOutcome, SourceReader, SourceSpan, TransferPartId,
     },
-    orchestrator::{ActorId, ControlOrigin, RouteId},
-    storage::EventPart,
+    orchestrator::{ActorId, ControlOrigin, DesiredState, RouteId},
+    storage::{
+        EventPart, MediaError, MediaProducer, PreviewRecovery, StartupProgress, StoragePreflight,
+    },
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -51,6 +53,7 @@ enum Event {
 struct Synthetic {
     events: Sender<Event>,
     script: Mutex<HashMap<MediaJobId, VecDeque<Step>>>,
+    verified: Option<RouteId>,
 }
 
 struct SyntheticPayload {
@@ -77,6 +80,14 @@ impl PayloadIo for SyntheticPayload {
 impl DeliveryAdapter for Synthetic {
     type Payload = SyntheticPayload;
 
+    fn route_verified(&self, route: RouteId) -> bool {
+        self.verified.is_none_or(|verified| verified == route)
+    }
+
+    fn bind_route(&self, route: RouteId, _: &Arc<Operation>) -> bool {
+        self.route_verified(route)
+    }
+
     fn prepare(
         &self,
         mut source: SourceReader<'_>,
@@ -85,12 +96,16 @@ impl DeliveryAdapter for Synthetic {
         operation: &Operation,
     ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
         let (job, ordinal, expected) = match request {
-            PartRequest::Describe { job, ordinal } => (job, ordinal, None),
+            PartRequest::Describe { ordinal, previous } => {
+                assert_eq!(previous, None);
+                (source.job(), ordinal, None)
+            }
             PartRequest::Regenerate { part, expected } => (part.job, part.ordinal, Some(expected)),
         };
+        assert_eq!(job, source.job());
         assert_eq!(ordinal, 0);
         assert!(max_bytes >= 4);
-        assert_eq!(source.byte_len(), 4);
+        let source_len = source.byte_len();
         assert!(!operation.is_cancelled());
         let preparation = {
             let mut script = self.script.lock().unwrap();
@@ -132,7 +147,10 @@ impl DeliveryAdapter for Synthetic {
         };
         let mut bytes = [0; 4];
         source.read_exact(&mut bytes).unwrap();
-        let span = SourceSpan { start: 0, end: 4 };
+        let span = SourceSpan {
+            start: 0,
+            end: source_len,
+        };
         assert!(expected.is_none_or(|part| part.source == span && part.last));
         Ok(PreparedPart {
             source: span,
@@ -222,6 +240,7 @@ impl DeliveryAdapter for Synthetic {
             if stall {
                 operation.wait_cancelled();
                 assert!(Instant::now() < operation.deadline());
+                return NoticeOutcome::Retry;
             }
         }
         NoticeOutcome::Delivered
@@ -281,8 +300,33 @@ struct Harness {
 
 impl Harness {
     fn new(store: MediaStorage, now: i64, script: HashMap<MediaJobId, VecDeque<Step>>) -> Self {
+        Self::with_store(Arc::new(Mutex::new(store)), now, script)
+    }
+
+    fn with_verification(
+        store: MediaStorage,
+        now: i64,
+        script: HashMap<MediaJobId, VecDeque<Step>>,
+        verified: Option<RouteId>,
+    ) -> Self {
+        Self::build(Arc::new(Mutex::new(store)), now, script, verified)
+    }
+
+    fn with_store(
+        store: Arc<Mutex<MediaStorage>>,
+        now: i64,
+        script: HashMap<MediaJobId, VecDeque<Step>>,
+    ) -> Self {
+        Self::build(store, now, script, None)
+    }
+
+    fn build(
+        store: Arc<Mutex<MediaStorage>>,
+        now: i64,
+        script: HashMap<MediaJobId, VecDeque<Step>>,
+        verified: Option<RouteId>,
+    ) -> Self {
         let (events, receiver) = mpsc::channel();
-        let store = Arc::new(Mutex::new(store));
         let clock = Arc::new(AtomicI64::new(now));
         let worker_clock = Arc::clone(&clock);
         let scheduler = DeliveryLoop::with_clock(
@@ -290,6 +334,7 @@ impl Harness {
             Synthetic {
                 events,
                 script: Mutex::new(script),
+                verified,
             },
             move || Ok(worker_clock.load(Ordering::SeqCst)),
         )
@@ -334,6 +379,609 @@ impl Harness {
 }
 
 #[test]
+fn startup_classifies_previews_before_scheduler_publication_retries() {
+    use super::FileCandidate;
+    use std::{fs, os::unix::fs::MetadataExt};
+    type Gate = (u64, Sender<()>, Receiver<()>);
+    static GATE: Mutex<Option<Gate>> = Mutex::new(None);
+
+    let fixture = Fixture::new();
+    let settings = validated_settings(&fixture, "delivery_routes = [2001]");
+    let now = wall_time_ms().unwrap();
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let recoverable_event = store.start_incident(now).unwrap();
+    let (held_event, archive) = original(&mut store, now);
+    let archive_job = job_for(&store, archive, ROUTE);
+    let mut accept = |part: EventPart| {
+        let media = store.begin_preview(part.incident).unwrap();
+        store
+            .grow(media, 4, 0)
+            .unwrap()
+            .source
+            .write_all(b"prev")
+            .unwrap();
+        store.prepare_publication(media, now, &[]).unwrap();
+        let name = store.source_path(&store.get(media, "publishing").unwrap());
+        (
+            media,
+            settings
+                .storage()
+                .spool_path
+                .join(name.file_name().unwrap()),
+        )
+    };
+    let (recoverable, path) = accept(recoverable_event);
+    let (broken, missing) = accept(held_event);
+    let hidden = path.with_extension("hidden");
+    fs::rename(&path, &hidden).unwrap();
+    fs::remove_file(missing).unwrap();
+    let recoverable_job = job_for(&store, recoverable, ROUTE);
+    let broken_job = job_for(&store, broken, ROUTE);
+
+    let ready_event = store.start_incident(now).unwrap();
+    let ready = preview(&mut store, ready_event, now);
+    let ready_job = job_for(&store, ready, ROUTE);
+    store
+        .storage
+        .db
+        .execute(
+            "UPDATE media_jobs SET retry_at_ms = ? WHERE id = ?",
+            (now + 1_000, archive_job.0),
+        )
+        .unwrap();
+    drop(store);
+
+    let mut startup = MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap())
+        .unwrap()
+        .startup_replay();
+    while startup.progress() == StartupProgress::Pending {
+        startup.advance(|| false, |_, _| unreachable!()).unwrap();
+    }
+    let store = startup.delivery_storage().unwrap();
+    assert_eq!(store.lock().unwrap().recovery_failures().len(), 2);
+
+    fs::rename(hidden, &path).unwrap();
+    let (entered, wait) = mpsc::channel();
+    let (release, stalled) = mpsc::channel();
+    *GATE.lock().unwrap() = Some((fs::metadata(path).unwrap().ino(), entered, stalled));
+    store.lock().unwrap().observe_identity = |file, metadata| {
+        let gate = {
+            let mut gate = GATE.lock().unwrap();
+            gate.as_ref()
+                .is_some_and(|(ino, ..)| *ino == metadata.ino())
+                .then(|| gate.take().unwrap())
+        };
+        if let Some((_, entered, stalled)) = gate {
+            entered.send(()).unwrap();
+            stalled.recv_timeout(WATCHDOG).unwrap();
+        }
+        super::observe_identity(file, metadata)
+    };
+
+    let mut harness = Harness::with_store(Arc::clone(&store), now, HashMap::new());
+    harness.drive(|store| store.delivery_status(ready_job).unwrap().confirmed);
+    assert_eq!(harness.next_send().0.job, ready_job);
+    {
+        let mut store = store.lock().unwrap();
+        assert!(
+            store
+                .prepare_maintenance_file(FileCandidate::Publication(recoverable), now)
+                .is_none()
+        );
+        assert!(
+            store
+                .automatic_jobs_after_at(archive, None, now + 1_000)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(matches!(wait.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    let mut classified = Vec::new();
+    while startup.progress() != StartupProgress::Complete {
+        startup
+            .advance(
+                || false,
+                |incident, media| {
+                    classified.push((incident, media));
+                    if media == Some(recoverable) {
+                        PreviewRecovery::Recoverable
+                    } else {
+                        PreviewRecovery::Unrecoverable
+                    }
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(startup.progress(), StartupProgress::Complete);
+    assert_eq!(
+        classified,
+        [
+            (recoverable_event.incident, Some(recoverable)),
+            (held_event.incident, Some(broken))
+        ]
+    );
+    {
+        let store = store.lock().unwrap();
+        assert_eq!(
+            store.delivery_status(broken_job).unwrap().failure,
+            Some(DeliveryFailure::Missing)
+        );
+        assert_eq!(
+            store
+                .automatic_jobs_after_at(archive, None, now + 1_000)
+                .unwrap(),
+            [(archive_job, ROUTE)]
+        );
+    }
+
+    let mut retry_started = false;
+    harness.drive(|_| {
+        retry_started |= wait.try_recv().is_ok();
+        retry_started
+    });
+    harness.advance(now + 1_000);
+    harness.drive(|store| store.delivery_status(archive_job).unwrap().confirmed);
+    assert_eq!(harness.next_send().0.job, archive_job);
+    assert!(store.lock().unwrap().file_operation_active(recoverable));
+    release.send(()).unwrap();
+    harness.drive(|store| store.delivery_status(recoverable_job).unwrap().confirmed);
+    assert_eq!(harness.next_send().0.job, recoverable_job);
+}
+
+#[test]
+fn startup_writer_fence_allows_delivery_and_survives_cancellation() {
+    use super::{Maintenance, RecordingLimits, RecordingStart, observe_identity};
+    use crate::storage::StorageError;
+    use std::{fs, os::unix::fs::MetadataExt, path::Path, sync::atomic::AtomicBool};
+
+    type Gate = (u64, Sender<()>, Receiver<()>);
+    static GATE: Mutex<Option<Gate>> = Mutex::new(None);
+
+    fn stall(inode: u64) {
+        let gate = {
+            let mut gate = GATE.lock().unwrap();
+            gate.as_ref()
+                .is_some_and(|(ino, ..)| *ino == inode)
+                .then(|| gate.take().unwrap())
+        };
+        if let Some((_, entered, stalled)) = gate {
+            entered.send(()).unwrap();
+            stalled.recv_timeout(WATCHDOG).unwrap();
+        }
+    }
+
+    for (cancel, retiring) in [(false, false), (true, false), (true, true)] {
+        let fixture = Fixture::new();
+        let settings = validated_settings(&fixture, "delivery_routes = [2001]");
+        let now = wall_time_ms().unwrap();
+        let mut store = MediaStorage::open(&settings).unwrap();
+        let ready_event = store.start_incident(now).unwrap();
+        let ready = preview(&mut store, ready_event, now);
+        let ready_job = job_for(&store, ready, ROUTE);
+        let store = Mutex::new(store);
+        let producer = MediaProducer::new(&store);
+        let start = || {
+            producer
+                .reserve_handoff(
+                    RecordingStart::Incident {
+                        triggered_at_ms: now,
+                    },
+                    RecordingLimits {
+                        source: 32,
+                        output: 32,
+                        journal_fragments: 512,
+                        journal_terminal: 256,
+                    },
+                    now,
+                )
+                .unwrap()
+                .media
+        };
+        let interrupted = start();
+        let uninitialized = start();
+        let mut writer = producer.open_handoff_writer(interrupted).unwrap();
+        let (source, _, journal) = writer.files();
+        source.write_all(b"kept source").unwrap();
+        source.sync_all().unwrap();
+        journal.write_all(b"bad journal\n").unwrap();
+        journal.sync_all().unwrap();
+        writer.commit_prefixes().unwrap();
+        drop(writer);
+        let source = {
+            let store = store.lock().unwrap();
+            let media = store.get(interrupted, "writing").unwrap();
+            settings
+                .storage()
+                .archive_path
+                .join(store.source_path(&media).file_name().unwrap())
+        };
+        drop(store);
+
+        let prepare =
+            || MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap());
+        let mut startup = prepare().unwrap().startup_replay();
+        while startup.progress() == StartupProgress::Pending {
+            startup.advance(|| false, |_, _| unreachable!()).unwrap();
+        }
+        let storage = startup.delivery_storage().unwrap();
+        let (entered, wait) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        *GATE.lock().unwrap() = Some((fs::metadata(&source).unwrap().ino(), entered, stalled));
+        let output = {
+            let mut store = storage.lock().unwrap();
+            if retiring {
+                store.unlink = |path: &Path| {
+                    let inode = fs::metadata(path)?.ino();
+                    fs::remove_file(path)?;
+                    stall(inode);
+                    Ok(())
+                };
+            } else {
+                store.observe_identity = |file, metadata| {
+                    stall(metadata.ino());
+                    observe_identity(file, metadata)
+                };
+            }
+            settings
+                .storage()
+                .archive_path
+                .join(store.output_path(interrupted).file_name().unwrap())
+        };
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancelled);
+        let replay = thread::spawn(move || {
+            loop {
+                let progress = startup
+                    .advance(
+                        || signal.load(Ordering::Acquire),
+                        |_, _| PreviewRecovery::Recoverable,
+                    )
+                    .unwrap();
+                if matches!(
+                    progress,
+                    StartupProgress::Complete | StartupProgress::Cancelled
+                ) {
+                    return startup;
+                }
+                assert_eq!(progress, StartupProgress::DeliveryReady);
+            }
+        });
+        wait.recv_timeout(WATCHDOG).unwrap();
+        let mut harness = Harness::with_store(Arc::clone(&storage), now, HashMap::new());
+        harness.drive(|store| store.delivery_status(ready_job).unwrap().confirmed);
+        let (part, route) = harness.next_send();
+        assert_eq!((part.job, route), (ready_job, ROUTE));
+        {
+            let mut store = storage
+                .try_lock()
+                .expect("writer I/O runs outside the store lock");
+            assert!(store.file_operation_active(interrupted));
+            assert!(store.get(uninitialized, "writing").is_ok());
+            assert!(
+                store
+                    .delivery_maintenance(Maintenance::Writers, now)
+                    .unwrap()
+                    .1
+                    .is_empty()
+            );
+            assert!(store.delivery_receipt(part).unwrap().is_some());
+        }
+        cancelled.store(cancel, Ordering::Release);
+        assert!(!replay.is_finished());
+        assert_eq!(prepare().err(), Some(MediaError::State(StorageError::Busy)));
+        release.send(()).unwrap();
+        let startup = replay.join().unwrap();
+        assert_eq!(
+            startup.progress(),
+            if cancel {
+                StartupProgress::Cancelled
+            } else {
+                StartupProgress::Complete
+            }
+        );
+        {
+            let store = storage.lock().unwrap();
+            assert_eq!(store.writer_retries_enabled(), !cancel);
+            assert_eq!(
+                store.get(interrupted, "writing").is_ok(),
+                cancel && !retiring
+            );
+            assert_eq!(store.get(uninitialized, "writing").is_ok(), cancel);
+        }
+        assert_eq!(source.exists(), cancel && !retiring);
+        if retiring {
+            let unrelated = {
+                let mut store = storage.lock().unwrap();
+                assert!(store.get(interrupted, "deleting").is_ok());
+                assert!(
+                    store
+                        .prepare_maintenance_file(
+                            super::FileCandidate::Retirement(interrupted, false),
+                            now
+                        )
+                        .is_none()
+                );
+                let unrelated = store.begin_spool(None).unwrap();
+                store.select_retirement(unrelated, now).unwrap();
+                unrelated
+            };
+            harness.drive(|store| store.get(unrelated, "deleting").is_err());
+            assert!(storage.lock().unwrap().get(interrupted, "deleting").is_ok());
+            assert!(output.exists());
+        }
+        drop(harness);
+        drop(storage);
+        drop(startup);
+
+        let mut startup = prepare().unwrap().startup_replay();
+        while startup.progress() != StartupProgress::Complete {
+            startup
+                .advance(|| false, |_, _| PreviewRecovery::Recoverable)
+                .unwrap();
+        }
+        let storage = startup.delivery_storage().unwrap();
+        let store = storage.lock().unwrap();
+        assert!(store.writers_after(None).unwrap().is_empty());
+        assert!(store.get(interrupted, "deleting").is_err());
+        assert!(!output.exists());
+        assert!(store.delivery_receipt(part).unwrap().is_some());
+        assert!(!source.exists());
+    }
+}
+
+#[test]
+fn writer_maintenance_leaves_a_live_handoff_reservation_openable() {
+    use super::{Maintenance, RecordingLimits, RecordingStart};
+
+    let fixture = Fixture::new();
+    let settings = validated_settings(&fixture, "delivery_routes = [2001]");
+    let now = wall_time_ms().unwrap();
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let event = store.start_incident(now).unwrap();
+    let previous = store.begin_archive(event).unwrap();
+    drop(store);
+    let mut startup = MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap())
+        .unwrap()
+        .startup_replay();
+    while startup.progress() != StartupProgress::Complete {
+        startup
+            .advance(|| false, |_, _| PreviewRecovery::Recoverable)
+            .unwrap();
+    }
+
+    let storage = startup.delivery_storage().unwrap();
+    let producer = MediaProducer::new(&storage);
+    let reservation = producer
+        .reserve_handoff(
+            RecordingStart::Incident {
+                triggered_at_ms: now,
+            },
+            RecordingLimits {
+                source: 32,
+                output: 32,
+                journal_fragments: 512,
+                journal_terminal: 256,
+            },
+            now,
+        )
+        .unwrap();
+    assert!(reservation.media > previous);
+    // Pause after reservation and drive the same select/run path as the scheduler.
+    let (more, files) = storage
+        .lock()
+        .unwrap()
+        .delivery_maintenance(Maintenance::Writers, now)
+        .unwrap();
+    assert!(!more);
+    assert!(files.is_empty());
+    producer
+        .run_maintenance_files(files, now, || false)
+        .unwrap();
+    // A stale candidate also has to pass the owner's cutoff at selection.
+    producer
+        .run_maintenance_files(
+            vec![super::FileCandidate::Writer(reservation.media)],
+            now,
+            || false,
+        )
+        .unwrap();
+    let mut grant = producer.open_handoff_writer(reservation.media).unwrap();
+    let (source, _, _) = grant.files();
+    source.write_all(b"same grant").unwrap();
+    source.sync_all().unwrap();
+    assert_eq!(
+        storage
+            .lock()
+            .unwrap()
+            .recording_state(reservation.media)
+            .unwrap()
+            .unwrap()
+            .allocation,
+        reservation,
+    );
+}
+
+#[test]
+fn startup_dispatch_reclaims_a_full_spool_while_preview_reconciliation_waits() {
+    const SPOOL: u64 = 8_000_000;
+    let fixture = Fixture::new();
+    let routes = "delivery_routes = [2001, 2002]";
+    let validated = validated_settings(&fixture, routes);
+    let config = |routes| {
+        Settings::parse(
+            &fixture
+                .settings_text(routes)
+                .replace(
+                    "/run/surveillance/scratch",
+                    validated.storage().scratch_path.to_str().unwrap(),
+                )
+                .replace("spool_bytes = 134217728", "spool_bytes = 8000000")
+                .replace("video_max_bytes = 45000000", "video_max_bytes = 256000"),
+        )
+        .unwrap()
+    };
+    let now = wall_time_ms().unwrap();
+    let mut store = MediaStorage::open(&config(routes)).unwrap();
+    store.storage.commit_intent(DesiredState::Armed).unwrap();
+    let (held_event, held_archive) = original(&mut store, now);
+    let held_job = job_for(&store, held_archive, ROUTE);
+    let pending = store.begin_preview(held_event.incident).unwrap();
+    let unused_spool = store.begin_spool(None).unwrap();
+
+    let ready_event = store.start_incident(now).unwrap();
+    let ready = store.begin_preview(ready_event.incident).unwrap();
+    let mut writer = store.grow(ready, SPOOL, 0).unwrap().source;
+    let mut contents = vec![0; SPOOL as usize];
+    contents[..4].copy_from_slice(b"prev");
+    writer.write_all(&contents).unwrap();
+    drop(writer);
+    store.publish(ready, now, &[]).unwrap();
+    let ready_job = job_for(&store, ready, ROUTE);
+    let revoked = job_for(&store, ready, OTHER);
+    drop(store);
+
+    let settings = config("delivery_routes = [2001]");
+    let prepare = || MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap());
+    let mut startup = prepare().unwrap().startup_replay();
+    assert_eq!(startup.intent(), DesiredState::Armed);
+    while startup.progress() == StartupProgress::Pending {
+        assert!(startup.delivery_storage().is_none());
+        startup
+            .advance(
+                || false,
+                |_, _| panic!("producer work ran before dispatch readiness"),
+            )
+            .unwrap();
+    }
+    assert_eq!(startup.progress(), StartupProgress::DeliveryReady);
+    let store = startup.delivery_storage().unwrap();
+    assert_eq!(
+        MediaProducer::new(&store).grow(unused_spool, 1, 0).err(),
+        Some(MediaError::Pressure)
+    );
+    {
+        let store = store.lock().unwrap();
+        assert_eq!(
+            store.delivery_status(revoked).unwrap().failure,
+            Some(DeliveryFailure::Revoked)
+        );
+        assert!(
+            store
+                .automatic_jobs_after(held_archive, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let (classifying, classified) = mpsc::channel();
+    let (finish, wait) = mpsc::channel();
+    let startup_turn = thread::spawn(move || {
+        let progress = startup
+            .advance(
+                || false,
+                |incident, media| {
+                    assert_eq!((incident, media), (held_event.incident, Some(pending)));
+                    classifying.send(()).unwrap();
+                    wait.recv_timeout(WATCHDOG).unwrap();
+                    PreviewRecovery::Recoverable
+                },
+            )
+            .unwrap();
+        assert_eq!(progress, StartupProgress::DeliveryReady);
+        startup
+    });
+    classified.recv_timeout(WATCHDOG).unwrap();
+
+    let (accept, in_flight) = mpsc::channel();
+    let mut harness = Harness::with_store(
+        Arc::clone(&store),
+        now,
+        HashMap::from([(ready_job, [Step::Block(in_flight)].into())]),
+    );
+    harness.scheduler.tick().unwrap();
+    let (part, route) = harness.next_send();
+    assert_eq!((part.job, route), (ready_job, ROUTE));
+    assert!(store.lock().unwrap().is_leased(ready));
+    let ready_path = {
+        let store = store.lock().unwrap();
+        store.ready_path(&store.get(ready, "ready").unwrap())
+    };
+    assert!(ready_path.is_file());
+    accept.send(()).unwrap();
+    harness.drive(|store| {
+        store.delivery_receipt(part).unwrap().is_some()
+            && !store.is_leased(ready)
+            && store.get(ready, "ready").is_err()
+    });
+    assert!(!ready_path.exists());
+    assert_eq!(
+        MediaProducer::new(&store)
+            .grow(unused_spool, 1, 0)
+            .unwrap()
+            .source
+            .limit(),
+        1
+    );
+    assert!(!startup_turn.is_finished());
+    finish.send(()).unwrap();
+    let mut startup = startup_turn.join().unwrap();
+    while startup.progress() != StartupProgress::Complete {
+        startup
+            .advance(|| false, |_, _| panic!("producer pass already settled"))
+            .unwrap();
+    }
+    drop(harness);
+    drop(store);
+    drop(startup);
+
+    let mut restarted = prepare().unwrap().startup_replay();
+    while restarted.progress() != StartupProgress::Complete {
+        restarted
+            .advance(
+                || false,
+                |_, media| {
+                    assert_eq!(media, Some(pending));
+                    PreviewRecovery::Recoverable
+                },
+            )
+            .unwrap();
+    }
+    let store = restarted.delivery_storage().unwrap();
+    let mut harness = Harness::with_store(store, now, HashMap::new());
+    {
+        let store = harness.store.lock().unwrap();
+        assert_eq!(job_for(&store, held_archive, ROUTE), held_job);
+        assert!(
+            store
+                .automatic_jobs_after(held_archive, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.delivery_receipt(part).unwrap().is_some());
+        assert_eq!(
+            store
+                .storage
+                .db
+                .query_row(
+                    "SELECT count(*) FROM delivery_attempts WHERE job = ?",
+                    [ready_job.0],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1,
+        );
+    }
+    harness.scheduler.tick().unwrap();
+    assert!(
+        !harness
+            .events
+            .try_iter()
+            .any(|event| matches!(event, Event::Send(..)))
+    );
+}
+
+#[test]
 fn scheduler_reserves_preview_admission_drains_overflow_and_keeps_recording() {
     let fixture = Fixture::new();
     let settings = settings(&fixture, "delivery_routes = [2001, 2002]", 20);
@@ -367,7 +1015,9 @@ fn scheduler_reserves_preview_admission_drains_overflow_and_keeps_recording() {
             })
             .unwrap();
         assert_eq!(attempts, 1);
-        let admitted = store.select_delivery(false, 1, 32, now, &mut None).unwrap();
+        let admitted = store
+            .select_delivery(false, 1, 32, now, &mut None, |_| true)
+            .unwrap();
         assert_eq!(admitted.len(), 2);
         assert_eq!(admitted[0], job_for(&store, old_media, OTHER));
         assert_eq!(admitted[1], backlog[0]);
@@ -384,7 +1034,9 @@ fn scheduler_reserves_preview_admission_drains_overflow_and_keeps_recording() {
         assert!(store.automatic_jobs_after(media, None).unwrap().is_empty());
         let preview = preview(&mut store, part, now);
         assert_eq!(
-            store.select_delivery(true, 0, 32, now, &mut None).unwrap(),
+            store
+                .select_delivery(true, 0, 32, now, &mut None, |_| true)
+                .unwrap(),
             [job_for(&store, preview, ROUTE)]
         );
         (
@@ -738,6 +1390,18 @@ fn scheduler_reconciles_revocation_per_route_and_checks_authorized_status() {
             failure: Some(DeliveryFailure::Revoked),
             possible_duplicate: true,
         }));
+    // The transport event precedes the worker's durable settlement.
+    let limit = Instant::now() + WATCHDOG;
+    while store
+        .lock()
+        .unwrap()
+        .delivery_status(revoked)
+        .unwrap()
+        .failure_notice_pending
+    {
+        assert!(Instant::now() < limit);
+        thread::sleep(Duration::from_millis(1));
+    }
     handle.stop();
     run.join().unwrap().unwrap();
     let store = store.lock().unwrap();
@@ -790,7 +1454,7 @@ fn scheduler_persists_unbound_revocation_and_delivers_a_deferred_early_deletion_
                 [allowed_job.0],
             )
             .unwrap();
-        let notice = store.select_notice(now).unwrap().unwrap();
+        let notice = store.select_notice(now, |_| true).unwrap().unwrap();
         assert_eq!(
             notice.kind,
             NoticeKind::Job {
@@ -1055,7 +1719,7 @@ fn scheduler_revocation_before_notice_start_keeps_the_notice_pending() {
         .replace_delivery_authorization(&fixture.settings("delivery_routes = [2002]"))
         .unwrap();
     release.send(()).unwrap();
-    harness.drive(|store| store.select_notice(now).unwrap().is_none());
+    harness.drive(|store| store.select_notice(now, |_| true).unwrap().is_none());
     assert!(
         matches!(harness.events.recv_timeout(WATCHDOG).unwrap(), Event::Notice(notice) if notice.route == OTHER)
     );
@@ -1064,7 +1728,141 @@ fn scheduler_revocation_before_notice_start_keeps_the_notice_pending() {
     store
         .replace_delivery_authorization(&fixture.settings("delivery_routes = [2001, 2002]"))
         .unwrap();
-    assert_eq!(store.select_notice(now).unwrap().unwrap().route, ROUTE);
+    assert_eq!(
+        store.select_notice(now, |_| true).unwrap().unwrap().route,
+        ROUTE
+    );
+}
+
+#[test]
+fn scheduler_waits_for_durable_notice_dispatch_before_sending() {
+    let fixture = Fixture::new();
+    let now = wall_time_ms().unwrap();
+    let mut store =
+        MediaStorage::open(&settings(&fixture, "delivery_routes = [2001]", 10)).unwrap();
+    let (_, media) = original(&mut store, now - RETENTION);
+    let job = job_for(&store, media, ROUTE);
+    let mut harness = Harness::new(store, now, HashMap::new());
+    let (seen, stages) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    harness.scheduler.set_checkpoint_hook(move |stage| {
+        if matches!(stage, Checkpoint::BeforeNotice | Checkpoint::Busy) {
+            seen.send(stage).unwrap();
+            let _ = gate.lock().unwrap().recv_timeout(WATCHDOG);
+        }
+    });
+    harness.scheduler.tick().unwrap();
+    assert!(stages.recv_timeout(WATCHDOG).unwrap() == Checkpoint::BeforeNotice);
+    let external = rusqlite::Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+    external.execute_batch("BEGIN IMMEDIATE").unwrap();
+    release.send(()).unwrap();
+    assert!(stages.recv_timeout(WATCHDOG).unwrap() == Checkpoint::Busy);
+    assert!(harness.events.try_recv().is_err());
+    assert!(
+        harness
+            .store
+            .lock()
+            .unwrap()
+            .delivery_status(job)
+            .unwrap()
+            .failure_notice_pending
+    );
+    external.execute_batch("ROLLBACK").unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(
+        harness.events.recv_timeout(WATCHDOG).unwrap(),
+        Event::Notice(DeliveryNotice { route: ROUTE, .. })
+    ));
+    harness.drive(|store| !store.delivery_status(job).unwrap().failure_notice_pending);
+}
+
+#[test]
+fn scheduler_recovers_an_unstarted_notice_after_busy_shutdown() {
+    use std::{fs, os::unix::fs::OpenOptionsExt};
+
+    let fixture = Fixture::new();
+    let now = wall_time_ms().unwrap();
+    let settings = settings(&fixture, "delivery_routes = [2001]", 10);
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let foreign = fixture.0.join("state/notice-retry.tmp");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&foreign)
+        .unwrap()
+        .write_all(b"foreign staging file")
+        .unwrap();
+    let (_, media) = original(&mut store, now - RETENTION);
+    let job = job_for(&store, media, ROUTE);
+    let mut harness = Harness::new(store, now, HashMap::new());
+    let (seen, stages) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    harness
+        .scheduler
+        .set_checkpoint_hook(move |stage| match stage {
+            Checkpoint::AfterNoticeDispatch => {
+                seen.send(stage).unwrap();
+                gate.lock().unwrap().recv_timeout(WATCHDOG).unwrap();
+            }
+            Checkpoint::NoticeRetryBusy => seen.send(stage).unwrap(),
+            _ => {}
+        });
+    harness.scheduler.tick().unwrap();
+    assert!(stages.recv_timeout(WATCHDOG).unwrap() == Checkpoint::AfterNoticeDispatch);
+    {
+        let store = harness.store.lock().unwrap();
+        assert!(store.delivery_status(job).unwrap().failure_notice_pending);
+        assert!(store.select_notice(now, |_| true).unwrap().is_none());
+    }
+
+    let external = rusqlite::Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+    external.execute_batch("BEGIN IMMEDIATE").unwrap();
+    harness.scheduler.handle().stop();
+    release.send(()).unwrap();
+    // Keep SQLite busy until shutdown returns, past the settlement grace.
+    harness.scheduler.run().unwrap();
+    assert!(
+        stages
+            .try_iter()
+            .any(|stage| stage == Checkpoint::NoticeRetryBusy)
+    );
+    assert!(harness.events.try_recv().is_err());
+    external.execute_batch("ROLLBACK").unwrap();
+    drop(harness.store);
+
+    let mut reopened = MediaStorage::open(&settings).unwrap();
+    assert_eq!(fs::read(&foreign).unwrap(), b"foreign staging file");
+    assert!(
+        reopened
+            .delivery_status(job)
+            .unwrap()
+            .failure_notice_pending
+    );
+    let notice = reopened
+        .select_notice(now + 60_000, |_| true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice.route, ROUTE);
+    assert_eq!(
+        notice.kind,
+        NoticeKind::Job {
+            job,
+            failure: Some(DeliveryFailure::Retention),
+            possible_duplicate: false,
+        }
+    );
+    assert!(reopened.finish_notice(notice, None).unwrap());
+    drop(reopened);
+    let reopened = MediaStorage::open(&settings).unwrap();
+    assert!(
+        reopened
+            .select_notice(now + 60_000, |_| true)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1365,13 +2163,15 @@ fn scheduler_keeps_old_obligations_revoked_after_immediate_reauthorization_and_r
     let mut cursor = None;
     assert!(
         store
-            .select_delivery(false, 0, 3, now + 30_000, &mut cursor)
+            .select_delivery(false, 0, 3, now + 30_000, &mut cursor, |_| true)
             .unwrap()
             .iter()
             .all(|job| *job != held && *job != delayed)
     );
     assert_eq!(
-        store.select_delivery(true, 0, 1, now, &mut None).unwrap(),
+        store
+            .select_delivery(true, 0, 1, now, &mut None, |_| true)
+            .unwrap(),
         [eligible]
     );
 
@@ -1393,7 +2193,7 @@ fn scheduler_keeps_old_obligations_revoked_after_immediate_reauthorization_and_r
         Some(PreviewFailure::Revoked)
     );
     assert!(store.delivery_status(eligible).unwrap().failure.is_none());
-    let notice = store.select_notice(now).unwrap().unwrap();
+    let notice = store.select_notice(now, |_| true).unwrap().unwrap();
     assert_eq!(notice.route, ROUTE);
     assert_eq!(
         notice.kind,
@@ -1519,7 +2319,7 @@ fn scheduler_revokes_migrated_obligations_before_the_route_is_restored() {
     store.fail_preview(fresh.incident).unwrap();
     let fresh_job = job_for(&store, fresh_media, ROUTE);
     let jobs = store
-        .select_delivery(false, 0, 3, now + 30_000, &mut None)
+        .select_delivery(false, 0, 3, now + 30_000, &mut None, |_| true)
         .unwrap();
     assert!(jobs.contains(&fresh_job));
     assert!(!jobs.contains(&MediaJobId(1)));
@@ -1568,7 +2368,7 @@ fn scheduler_revisits_a_released_hold_while_new_archives_arrive() {
     let mut cursor = None;
     assert_eq!(
         store
-            .select_delivery(false, 0, 1, now, &mut cursor)
+            .select_delivery(false, 0, 1, now, &mut cursor, |_| true)
             .unwrap(),
         [first]
     );
@@ -1578,7 +2378,7 @@ fn scheduler_revisits_a_released_hold_while_new_archives_arrive() {
         store.fail_preview(new.incident).unwrap();
         assert_eq!(
             store
-                .select_delivery(false, 0, 1, now, &mut cursor)
+                .select_delivery(false, 0, 1, now, &mut cursor, |_| true)
                 .unwrap()
                 .first()
                 .copied(),
@@ -1612,7 +2412,7 @@ fn scheduler_pages_through_held_archive_candidates_without_starving_previews() {
     for page in 1..=32 {
         assert!(
             store
-                .select_delivery(false, 0, 1, now, &mut archive_cursor)
+                .select_delivery(false, 0, 1, now, &mut archive_cursor, |_| true)
                 .unwrap()
                 .is_empty()
         );
@@ -1623,7 +2423,7 @@ fn scheduler_pages_through_held_archive_candidates_without_starving_previews() {
     }
     assert!(
         store
-            .select_delivery(false, 0, 1, now, &mut archive_cursor)
+            .select_delivery(false, 0, 1, now, &mut archive_cursor, |_| true)
             .unwrap()
             .is_empty()
     );
@@ -1635,6 +2435,120 @@ fn scheduler_pages_through_held_archive_candidates_without_starving_previews() {
     let ready = job_for(&harness.store.lock().unwrap(), preview_original, ROUTE);
     harness.drive(|store| store.delivery_status(ready).unwrap().confirmed);
     assert_eq!(harness.next_send().0.job, ready);
+}
+
+#[test]
+fn scheduler_scans_bounded_pages_of_unverified_archives_and_sends_eligible_lanes() {
+    use std::{fs, os::unix::fs::MetadataExt};
+    static UNVERIFIED_INODE: Mutex<Option<u64>> = Mutex::new(None);
+
+    let fixture = Fixture::new();
+    let now = wall_time_ms().unwrap();
+    let settings = fixture.settings("delivery_routes = [2001]");
+    let mut store = MediaStorage::open_with_identity(&settings, |file, metadata| {
+        assert_ne!(
+            *UNVERIFIED_INODE.lock().unwrap(),
+            Some(metadata.ino()),
+            "an unverified source was opened"
+        );
+        super::observe_identity(file, metadata)
+    })
+    .unwrap();
+    let (old, unverified) = original(&mut store, now);
+    store.fail_preview(old.incident).unwrap();
+    let inode = fs::metadata(store.ready_path(&store.get(unverified, "ready").unwrap()))
+        .unwrap()
+        .ino();
+    *UNVERIFIED_INODE.lock().unwrap() = Some(inode);
+
+    let pages = 4;
+    store
+        .storage
+        .db
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         INSERT INTO media_jobs(media, media_key, route, kind, incident_key)
+         SELECT ?2, 1000 + i, 2001, 'archive', ?3 FROM n",
+            (pages * super::BATCH, unverified.0, old.incident.0),
+        )
+        .unwrap();
+    store
+        .replace_delivery_authorization(&fixture.settings("delivery_routes = [2001, 2002]"))
+        .unwrap();
+
+    let (event, eligible_archive) = original(&mut store, now);
+    let eligible_preview = preview(&mut store, event, now);
+    let preview_job = job_for(&store, eligible_preview, OTHER);
+    let archive_job = job_for(&store, eligible_archive, OTHER);
+    let mut cursor = None;
+    for page in 1..=pages {
+        let selected = store
+            .select_delivery(false, 0, 1, now, &mut cursor, |route| route == OTHER)
+            .unwrap();
+        assert!(selected.is_empty());
+        assert_eq!(
+            cursor.map(|pass| pass.after),
+            Some((0, page * super::BATCH))
+        );
+    }
+    assert_eq!(
+        store
+            .select_delivery(true, 0, 1, now, &mut None, |route| route == OTHER)
+            .unwrap(),
+        [preview_job]
+    );
+
+    let mut harness = Harness::with_verification(store, now, HashMap::new(), Some(OTHER));
+    harness.drive(|store| store.delivery_status(archive_job).unwrap().confirmed);
+    assert_eq!(
+        harness.next_send(),
+        (
+            TransferPartId {
+                job: preview_job,
+                ordinal: 0
+            },
+            OTHER
+        )
+    );
+    assert_eq!(
+        harness.next_send(),
+        (
+            TransferPartId {
+                job: archive_job,
+                ordinal: 0
+            },
+            OTHER
+        )
+    );
+    assert!(
+        harness
+            .events
+            .try_iter()
+            .all(|event| matches!(event, Event::Notice(_)))
+    );
+    assert_eq!(harness.store.lock().unwrap().storage.db.query_row(
+        "SELECT count(*) FROM delivery_attempts a JOIN media_jobs j ON j.id = a.job WHERE j.route = ?",
+        [ROUTE.0 as i64], |row| row.get::<_, i64>(0),
+    ).unwrap(), 0);
+    let mut store = harness.store.lock().unwrap();
+    let (future, media) = original(&mut store, now);
+    store.fail_preview(future.incident).unwrap();
+    let ineligible = job_for(&store, media, ROUTE);
+    let eligible = job_for(&store, media, OTHER);
+    store.storage.db.execute(
+        "UPDATE media_jobs SET retry_at_ms = CASE WHEN id = ?1 THEN ?2 ELSE ?3 END WHERE id IN (?1, ?4)",
+        (ineligible.0, now + 50, now + 100, eligible.0),
+    ).unwrap();
+    assert_eq!(
+        store.next_delivery_wake(now, |_| true).unwrap(),
+        Some(now + 50)
+    );
+    assert_eq!(
+        store
+            .next_delivery_wake(now, |route| route == OTHER)
+            .unwrap(),
+        Some(now + 100)
+    );
 }
 
 #[test]

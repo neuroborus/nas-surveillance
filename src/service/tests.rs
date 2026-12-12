@@ -46,29 +46,61 @@ impl Fixture {
     }
 
     fn settings_with_delivery(&self, routes: &str, attempt_seconds: u32) -> Settings {
+        Settings::parse(&self.settings_text(routes, attempt_seconds)).unwrap()
+    }
+
+    fn settings_text(&self, routes: &str, attempt_seconds: u32) -> String {
+        include_str!("../../config.example.toml")
+            .replace("/data/", &format!("{}/", self.0.display()))
+            .replace(
+                "/run/surveillance/scratch",
+                self.0.join("scratch").to_str().unwrap(),
+            )
+            .replace(
+                "control = []",
+                "control = [{ actor = 1001, route = 2001 }, { actor = 1002, route = 2002 }]",
+            )
+            .replace(
+                "delivery_routes = []",
+                &format!("delivery_routes = [{routes}]"),
+            )
+            .replace(
+                "startup_timeout_seconds = 15",
+                "startup_timeout_seconds = 2",
+            )
+            .replace("pending_parts = 16", "pending_parts = 1")
+            .replace(
+                "attempt_timeout_seconds = 120",
+                &format!("attempt_timeout_seconds = {attempt_seconds}"),
+            )
+    }
+
+    fn archive_settings(&self, audio: bool) -> Settings {
+        self.archive_settings_with_routes(audio, "2001, 2002")
+    }
+
+    fn archive_settings_with_routes(&self, audio: bool, routes: &str) -> Settings {
         Settings::parse(
-            &include_str!("../../config.example.toml")
-                .replace("/data/", &format!("{}/", self.0.display()))
+            &self
+                .settings_text(routes, 120)
                 .replace(
-                    "/run/surveillance/scratch",
-                    self.0.join("scratch").to_str().unwrap(),
+                    "min_archive_free_bytes = 10000000000",
+                    "min_archive_free_bytes = 1",
                 )
+                .replace("max_recording_seconds = 3600", "max_recording_seconds = 12")
+                .replace("quiet_seconds = 10", "quiet_seconds = 1")
+                .replace("width = 1920", "width = 320")
+                .replace("height = 1080", "height = 180")
+                .replace("input_fps = 30", "input_fps = 15")
+                .replace("output_fps = 15", "output_fps = 10")
+                .replace("bitrate_kbps = 2000", "bitrate_kbps = 400")
                 .replace(
-                    "control = []",
-                    "control = [{ actor = 1001, route = 2001 }, { actor = 1002, route = 2002 }]",
-                )
-                .replace(
-                    "delivery_routes = []",
-                    &format!("delivery_routes = [{routes}]"),
-                )
-                .replace(
-                    "startup_timeout_seconds = 15",
-                    "startup_timeout_seconds = 2",
-                )
-                .replace("pending_parts = 16", "pending_parts = 1")
-                .replace(
-                    "attempt_timeout_seconds = 120",
-                    &format!("attempt_timeout_seconds = {attempt_seconds}"),
+                    "enabled = true",
+                    if audio {
+                        "enabled = true"
+                    } else {
+                        "enabled = false"
+                    },
                 ),
         )
         .unwrap()
@@ -85,8 +117,13 @@ impl Drop for Fixture {
     }
 }
 
-fn eventually<T>(mut inspect: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + WAIT;
+fn eventually<T>(inspect: impl FnMut() -> Option<T>) -> T {
+    eventually_within(WAIT, inspect)
+}
+
+#[track_caller]
+fn eventually_within<T>(budget: Duration, mut inspect: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + budget;
     loop {
         if let Some(result) = inspect() {
             return result;
@@ -155,6 +192,7 @@ struct SourceState {
     units: usize,
     manual_units: VecDeque<MediaLease>,
     empty_unit_gate: Option<Receiver<()>>,
+    first_video_ns: Option<i64>,
     stop_failures: usize,
 }
 
@@ -182,6 +220,7 @@ impl TestSource {
                 units: 0,
                 manual_units: VecDeque::new(),
                 empty_unit_gate: None,
+                first_video_ns: None,
                 stop_failures: 0,
             })),
             effects,
@@ -324,6 +363,8 @@ struct TestRecorder {
     seal_gate: Option<Receiver<()>>,
     finish_start: Option<Arc<AtomicBool>>,
     capacity: Option<Arc<AtomicBool>>,
+    capacity_gate: Option<Receiver<()>>,
+    retry_start_gate: Option<(mpsc::Sender<()>, Receiver<()>)>,
     starts: Arc<Mutex<Vec<(RecordingId, Duration)>>>,
     read: bool,
     held_video: Option<Arc<Mutex<Option<MediaLease>>>>,
@@ -366,6 +407,15 @@ impl Recorder for TestRecorder {
     ) -> RecorderStart {
         self.starts.lock().unwrap().push((id, triggered_at));
         self.effects.add("record");
+        if self.effects.count("record") == 2
+            && let Some((entered, release)) = self.retry_start_gate.take()
+        {
+            entered.send(()).unwrap();
+            release.recv_timeout(WAIT).unwrap();
+            if cancelled.load(Ordering::Acquire) {
+                self.effects.add("retry-cancelled");
+            }
+        }
         if self.stall_start {
             eventually(|| cancelled.load(Ordering::Acquire).then_some(()));
             self.effects.add("cancel");
@@ -392,6 +442,9 @@ impl Recorder for TestRecorder {
             .is_none_or(|capacity| capacity.load(Ordering::Acquire));
         if available {
             self.effects.add("capacity-ready");
+            if let Some(gate) = self.capacity_gate.take() {
+                gate.recv_timeout(WAIT).unwrap();
+            }
         }
         available
     }
@@ -406,6 +459,12 @@ impl Recorder for TestRecorder {
             self.backlog.lock().unwrap().push_back(part);
         }
         self.effects.add("seal");
+        EffectOutcome::Succeeded
+    }
+
+    fn discard(&mut self, _: RecordingId) -> EffectOutcome {
+        self.active = false;
+        self.effects.add("retry-discarded");
         EffectOutcome::Succeeded
     }
 
@@ -646,6 +705,7 @@ fn shutdown_rejects_a_queued_open_before_source_admission() {
             workers::source(
                 port,
                 &settings,
+                None,
                 |_, _, _| panic!("shutdown must prevent opening capture"),
                 &shutdown,
             );
@@ -827,14 +887,18 @@ fn blocked_write_keeps_status_and_shutdown_live_at_reply_capacity() {
         assert!(
             pending
                 .iter()
-                .any(|entry| entry.notice == Notice::ShuttingDown)
+                .any(|entry| entry.value.notice == Notice::ShuttingDown)
         );
-        assert!(pending.iter().any(|entry| entry.notice == Notice::Stopped));
+        assert!(
+            pending
+                .iter()
+                .any(|entry| entry.value.notice == Notice::Stopped)
+        );
         assert_eq!(
             pending
                 .iter()
-                .filter(|entry| entry.notice == Notice::Pressure(Pressure::Control))
-                .map(|entry| entry.occurrences)
+                .filter(|entry| entry.value.notice == Notice::Pressure(Pressure::Control))
+                .map(|entry| entry.value.occurrences)
                 .collect::<Vec<_>>(),
             vec![3],
         );
@@ -1078,6 +1142,136 @@ fn recorder_capacity_retries_continued_activity_with_the_original_trigger() {
 }
 
 #[test]
+fn capture_epoch_rejects_negative_and_unrepresentable_unix_milliseconds() {
+    let epoch = CaptureEpoch {
+        sampled_at: Instant::now(),
+        elapsed_at_sample: Duration::ZERO,
+        wall: Some(UNIX_EPOCH - Duration::from_secs(1)),
+    };
+    assert_eq!(epoch.unix_ms(Duration::from_millis(999)), None);
+    assert_eq!(epoch.unix_ms(Duration::from_secs(1)), Some(0));
+    assert_eq!(epoch.unix_ms(Duration::from_millis(1234)), Some(234));
+    assert_eq!(epoch.unix_ms(Duration::MAX), None);
+}
+
+#[test]
+fn reopened_generation_ignores_a_capacity_report_already_in_flight() {
+    let fixture = Fixture::new();
+    let capacity = Arc::new(AtomicBool::new(false));
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let effects = Effects::default();
+    let (release, probe) = mpsc::channel();
+    let (service, transport, sessions) = launch(
+        &fixture,
+        TestRecorder {
+            capacity: Some(Arc::clone(&capacity)),
+            capacity_gate: Some(probe),
+            starts: Arc::clone(&starts),
+            effects: effects.clone(),
+            ..TestRecorder::default()
+        },
+        TestPublication::default(),
+        None,
+    );
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let source = sessions.recv_timeout(WAIT).unwrap();
+    source.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    source.trigger(200, 1, 100);
+    effects.wait("record");
+    transport.actual(ActualState::Armed);
+    capacity.store(true, Ordering::Release);
+    effects.wait("capacity-ready");
+
+    source.event(
+        Source::Camera,
+        track(TrackState::Running, 2),
+        EventKind::Recovered,
+    );
+    source.gray(600, 2, 100, true);
+    transport.wait_state(|s| s.recording == RecordingStatus::Starting);
+    // The superseded probe can return now. The fresh attempt gets its own
+    // capacity decision and does not inherit the old report.
+    capacity.store(false, Ordering::Release);
+    release.send(()).unwrap();
+    eventually(|| (effects.count("record") == 2).then_some(()));
+    transport.actual(ActualState::Armed);
+    source.gray(800, 2, 100, true);
+    assert_eq!(starts.lock().unwrap().len(), 2);
+
+    capacity.store(true, Ordering::Release);
+    transport.actual(ActualState::Recording);
+    let starts = starts.lock().unwrap();
+    assert_eq!(starts.len(), 3);
+    assert!(starts.windows(2).all(|pair| pair[0].0 != pair[1].0));
+    assert!(starts.iter().all(|(id, at)| {
+        id.session() == starts[0].0.session() && *at == Duration::from_millis(400)
+    }));
+    drop(starts);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn superseded_retry_that_wins_admission_is_discarded_before_fresh_trigger() {
+    let fixture = Fixture::new();
+    let capacity = Arc::new(AtomicBool::new(false));
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let effects = Effects::default();
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let (service, transport, sessions) = launch(
+        &fixture,
+        TestRecorder {
+            capacity: Some(Arc::clone(&capacity)),
+            starts: Arc::clone(&starts),
+            effects: effects.clone(),
+            retry_start_gate: Some((entered, resume)),
+            ..TestRecorder::default()
+        },
+        TestPublication::default(),
+        None,
+    );
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let source = sessions.recv_timeout(WAIT).unwrap();
+    source.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    source.trigger(200, 1, 100);
+    effects.wait("record");
+    transport.actual(ActualState::Armed);
+
+    capacity.store(true, Ordering::Release);
+    blocked.recv_timeout(WAIT).unwrap();
+    source.event(
+        Source::Camera,
+        track(TrackState::Running, 2),
+        EventKind::Recovered,
+    );
+    source.gray(600, 2, 100, false);
+    assert_eq!(transport.state().recording, RecordingStatus::Starting);
+    release.send(()).unwrap();
+    effects.wait("retry-cancelled");
+    effects.wait("retry-discarded");
+    assert_eq!(
+        transport.actual(ActualState::Armed).recording,
+        RecordingStatus::Idle
+    );
+    assert_eq!(starts.lock().unwrap().len(), 2);
+
+    source.gray(800, 2, 100, true);
+    transport.actual(ActualState::Recording);
+    let starts = starts.lock().unwrap();
+    assert_eq!(starts.len(), 3);
+    assert!(starts.windows(2).all(|pair| pair[0].0 != pair[1].0));
+    assert!(
+        starts
+            .iter()
+            .all(|(_, at)| *at == Duration::from_millis(400))
+    );
+    drop(starts);
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn short_reopen_restarts_motion_confirmation() {
     let fixture = Fixture::new();
     let effects = Effects::default();
@@ -1126,7 +1320,6 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
         let (publisher, _publication_port) = worker();
         let (_commands, requests) = mpsc::sync_channel(INGRESS);
         let (units, _recorder_units) = mpsc::sync_channel(MEDIA_BATCH);
-        let last_event = Mutex::new(None);
         let (core, initial) = Orchestrator::new(DesiredState::Armed, settings.control_origins());
         let mut coordinator = Coordinator {
             core,
@@ -1148,7 +1341,9 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
                 },
             )
             .unwrap(),
-            last_event: &last_event,
+            last_event: None,
+            archive_ingress: false,
+            admission: None,
             media: None,
             retry: None,
             recording: RecordingStatus::Idle,
@@ -1157,6 +1352,7 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
             publication_failed: false,
             publication_status: PublicationStatus::default(),
             refresh_publication: Instant::now(),
+            refresh_snapshot: Instant::now(),
             started: Instant::now(),
             shutting_down: false,
         };
@@ -1177,6 +1373,10 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
                 .is_ok()
         );
         coordinator.poll_workers();
+        assert!(matches!(
+            recorder_port.commands.try_recv(),
+            Ok(RecordOperation::Begin(id, ..)) if id == session
+        ));
         let observe = |coordinator: &mut Coordinator<'_>, at, brightness| {
             source.queue_gray(at, 1, brightness, true);
             coordinator.poll_media();
@@ -1184,16 +1384,16 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
         observe(&mut coordinator, 0, 0);
         observe(&mut coordinator, 200, 100);
         observe(&mut coordinator, 400, 100);
-        let RecordOperation::Start(recording, _, cancelled) =
-            recorder_port.commands.try_recv().unwrap()
+        let RecordOperation::Start(attempt, cancelled) = recorder_port.commands.try_recv().unwrap()
         else {
             panic!("expected first start");
         };
+        let recording = attempt.id;
         if !fail_start {
             assert!(
                 recorder_port
                     .reports
-                    .try_send(RecordReport::Started(recording, EffectOutcome::Succeeded))
+                    .try_send(RecordReport::Started(attempt, EffectOutcome::Succeeded))
                     .is_ok()
             );
             coordinator.poll_workers();
@@ -1204,7 +1404,7 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
         if !fail_start {
             assert!(matches!(
                 recorder_port.commands.try_recv(),
-                Ok(RecordOperation::Finalize(id)) if id == recording
+                Ok(RecordOperation::Finalize { id, .. }) if id == recording
             ));
         }
         observe(&mut coordinator, 11600, 0);
@@ -1218,7 +1418,7 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
             );
         }
         let report = if fail_start {
-            RecordReport::Started(recording, EffectOutcome::Failed)
+            RecordReport::Started(attempt, EffectOutcome::Failed)
         } else {
             RecordReport::Finalized(recording, EffectOutcome::Succeeded)
         };
@@ -1241,9 +1441,9 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
         } else {
             assert!(matches!(
                 command,
-                RecordOperation::Start(id, trigger, _)
-                    if id.session() == session && id != recording
-                        && trigger == Duration::from_millis(11800)
+                RecordOperation::Start(attempt, _)
+                    if attempt.id.session() == session && attempt.id != recording
+                        && attempt.trigger.at == Duration::from_millis(11800)
             ));
         }
     }
@@ -1307,7 +1507,7 @@ fn source_loss_seals_recording_and_publication_survives_disarm() {
     let (service, transport, sessions) = launch(&fixture, recorder, publication, None);
     let status = transport.wait_state(|state| state.publication.pending_deliveries == Some(4));
     assert_eq!(status.publication.archive_free_bytes, Some(5_000_000_000));
-    assert_eq!(status.last_event.unwrap().triggered_at_ms, 2345);
+    assert_eq!(status.last_event, None);
     transport.intent(Command::Arm, DesiredState::Armed);
     let source = sessions.recv_timeout(WAIT).unwrap();
     source.gray(0, 1, 0, true);
@@ -1448,6 +1648,10 @@ impl SourceSession for GeneratedSource {
         self.detector.elapsed()
     }
 
+    fn video_publication_wait(&self) -> Duration {
+        self.capture.video_publication_wait()
+    }
+
     fn first_video_ready_at(&self) -> Option<Duration> {
         self.detector.first_video_ready_at()
     }
@@ -1461,13 +1665,29 @@ impl SourceSession for GeneratedSource {
     }
 
     fn take_unit(&self) -> Option<MediaLease> {
-        self.capture.take_unit()
+        let unit = self.capture.take_unit()?;
+        if unit.info().codec.source() == Source::Camera {
+            self.detector
+                .state
+                .lock()
+                .unwrap()
+                .first_video_ns
+                .get_or_insert(unit.info().timing.presentation_ns);
+        }
+        self.detector.effects.add(match unit.info().codec.source() {
+            Source::Camera => "capture-video",
+            Source::Microphone => "capture-audio",
+        });
+        Some(unit)
     }
 
     fn quiesce(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError> {
         self.capture.quiesce(drain)?;
         assert_eq!(self.capture.status().camera.state, TrackState::Stopped);
-        assert_eq!(self.capture.status().microphone.state, TrackState::Stopped);
+        assert!(matches!(
+            self.capture.status().microphone.state,
+            TrackState::Stopped | TrackState::Disabled
+        ));
         self.detector.effects.add("reaped");
         Ok(())
     }
@@ -1621,7 +1841,8 @@ fn coalesced_health_notices_follow_latest_transition_order() {
     let verified = [RouteId(1), RouteId(2)];
     for expected in [(recovery, 1), (latest, 2)] {
         for destination in verified {
-            let notification = signals.take_notification(Some(&verified)).unwrap();
+            let (entry, _) = signals.take_notification(Some(&verified)).unwrap();
+            let notification = entry.value;
             assert_eq!(notification.destination, destination);
             assert_eq!((notification.notice, notification.occurrences), expected);
         }
@@ -1736,6 +1957,7 @@ fn active_write_failure_seals_without_stabilization() {
 
 #[derive(Default)]
 struct PublishedEvents {
+    last_ready: Option<Incident>,
     readiness: VecDeque<ReadyEvent>,
     availability: std::collections::HashMap<crate::storage::IncidentId, EventAvailability>,
 }
@@ -1745,6 +1967,7 @@ struct EventPublication {
     effects: Effects,
     file: PathBuf,
     unblock_open: Option<Arc<AtomicBool>>,
+    first_snapshot: Option<Receiver<()>>,
 }
 
 impl Publication for EventPublication {
@@ -1754,6 +1977,14 @@ impl Publication for EventPublication {
 
     fn status(&mut self, _: &AtomicBool) -> PublicationStatus {
         PublicationStatus::default()
+    }
+
+    fn last_ready_event(&mut self, _: &AtomicBool) -> Option<Option<Incident>> {
+        if let Some(resume) = self.first_snapshot.take() {
+            self.effects.add("snapshot");
+            resume.recv_timeout(WAIT).unwrap();
+        }
+        Some(self.state.lock().unwrap().last_ready)
     }
 
     fn take_ready_event(&mut self, _: &AtomicBool) -> Option<ReadyEvent> {
@@ -1807,6 +2038,7 @@ impl EventPublication {
             effects: Effects::default(),
             file,
             unblock_open: None,
+            first_snapshot: None,
         }
     }
 }
@@ -1844,6 +2076,31 @@ fn seed_incident(storage: &mut Storage, triggered_at_ms: i64) -> Incident {
         id: storage.start_incident(triggered_at_ms).unwrap().incident,
         triggered_at_ms,
     }
+}
+
+#[test]
+fn status_starts_unknown_and_refreshes_only_from_ready_snapshots() {
+    let fixture = Fixture::new();
+    let mut storage = Storage::open(&fixture.settings()).unwrap();
+    let ready = seed_incident(&mut storage, 1234);
+    let admitted = seed_incident(&mut storage, 2345);
+    let mut publication = EventPublication::new(&fixture);
+    publication.state.lock().unwrap().last_ready = Some(ready);
+    let published = Arc::clone(&publication.state);
+    let effects = publication.effects.clone();
+    let (release, snapshot) = mpsc::channel();
+    publication.first_snapshot = Some(snapshot);
+    let (service, transport, _) = launch(&fixture, TestRecorder::default(), publication, None);
+
+    effects.wait("snapshot");
+    assert_eq!(storage.recent_incidents().unwrap(), [admitted, ready]);
+    assert_eq!(transport.state().last_event, None);
+    release.send(()).unwrap();
+    transport.wait_state(|status| status.last_event == Some(ready));
+    published.lock().unwrap().last_ready = None;
+    transport.wait_state(|status| status.last_event.is_none());
+    assert_eq!(storage.recent_incidents().unwrap(), [admitted, ready]);
+    service.shutdown().unwrap();
 }
 
 #[test]
@@ -2002,6 +2259,97 @@ fn events_history_is_bounded_and_only_grants_available_requester_media() {
         Err(EventError::StaleHandle)
     ));
     assert_eq!(effects.count("open_event"), 0);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn events_automatic_begin_and_report_follow_committed_routes() {
+    let fixture = Fixture::new();
+    let settings = fixture.settings_with_routes("2001");
+    let mut store = crate::storage::MediaStorage::open(&settings).unwrap();
+    let previous = ALICE.route;
+    let added = Some(RouteId(3001));
+    let event = store.start_incident(1234).unwrap().incident;
+    let incident = Incident {
+        id: event,
+        triggered_at_ms: 1234,
+    };
+    let availability = EventAvailability {
+        preview_revision: Some(1),
+        recording: None,
+    };
+    let publication = EventPublication::new(&fixture);
+    publication
+        .state
+        .lock()
+        .unwrap()
+        .availability
+        .insert(event, availability);
+    let effects = publication.effects.clone();
+    let service = Service::start_with(
+        settings,
+        TestRecorder::default(),
+        publication,
+        |_, _, _| panic!("event delivery opened a device"),
+        |_, _| panic!("event delivery wrote intent"),
+    )
+    .unwrap();
+    let control = service.control();
+    let observer = control.notice_policy_observer();
+    assert!(store.delivery_route_policy().observe_notices(&observer));
+    let ready = events::EventUpdate {
+        ready: ReadyEvent {
+            incident,
+            kind: EventMediaKind::Preview,
+        },
+        availability,
+    };
+    control.signals.notify_event(ready);
+    assert!(control.take_event_notification(added).is_none());
+    let old_handle = control
+        .take_event_notification(previous)
+        .unwrap()
+        .event
+        .preview
+        .unwrap();
+    let Ok(EventReply::Delivery {
+        attempt: old_attempt,
+        ..
+    }) = automatic_reply(&control, previous, DeliveryCommand::Begin(old_handle))
+    else {
+        panic!("initial route should be allowed");
+    };
+
+    store
+        .replace_delivery_authorization(&fixture.settings_with_routes("3001"))
+        .unwrap();
+    for command in [
+        DeliveryCommand::Begin(old_handle),
+        DeliveryCommand::Report(old_attempt, DeliveryOutcome::Delivered),
+    ] {
+        assert!(matches!(
+            automatic_reply(&control, previous, command),
+            Err(EventError::Denied(Denial::Unauthorized))
+        ));
+    }
+    assert_eq!(effects.count("open_event"), 1);
+
+    control.signals.notify_event(ready);
+    let handle = control
+        .take_event_notification(added)
+        .unwrap()
+        .event
+        .preview
+        .unwrap();
+    let Ok(EventReply::Delivery { attempt, .. }) =
+        automatic_reply(&control, added, DeliveryCommand::Begin(handle))
+    else {
+        panic!("committed addition should be allowed");
+    };
+    assert!(matches!(
+        automatic_reply(&control, added, DeliveryCommand::Report(attempt, DeliveryOutcome::Delivered)),
+        Ok(EventReply::DeliveryReported { attempt: reported, outcome: DeliveryOutcome::Delivered }) if reported == attempt
+    ));
     service.shutdown().unwrap();
 }
 
@@ -2318,6 +2666,7 @@ fn manual_call(
 struct ManualBuilder {
     windows: mpsc::Sender<(u32, u32)>,
     gate: Option<mpsc::Receiver<()>>,
+    payload: Vec<u8>,
 }
 
 impl manual::MediaBuilder for ManualBuilder {
@@ -2333,7 +2682,7 @@ impl manual::MediaBuilder for ManualBuilder {
         if let Some(gate) = self.gate.take() {
             gate.recv_timeout(WAIT).unwrap();
         }
-        output.write_all(b"manual fixture")
+        output.write_all(&self.payload)
     }
 }
 
@@ -2347,7 +2696,13 @@ fn launch_manual(
     Receiver<TestSource>,
     Receiver<(u32, u32)>,
 ) {
-    launch_manual_with_recorder(settings, release, gate, TestRecorder::default())
+    launch_manual_with_recorder(
+        settings,
+        release,
+        gate,
+        TestRecorder::default(),
+        b"manual fixture",
+    )
 }
 
 fn launch_manual_with_recorder(
@@ -2355,6 +2710,7 @@ fn launch_manual_with_recorder(
     release: Option<Arc<AtomicBool>>,
     gate: Option<Receiver<()>>,
     recorder: TestRecorder,
+    payload: &[u8],
 ) -> (
     Service,
     Transport,
@@ -2379,7 +2735,11 @@ fn launch_manual_with_recorder(
             Ok(Box::new(source))
         },
         |storage, write| storage.commit_intent(write.desired()),
-        ManualBuilder { windows, gate },
+        ManualBuilder {
+            windows,
+            gate,
+            payload: payload.to_vec(),
+        },
     )
     .unwrap();
     let transport = Transport(service.control());
@@ -2496,6 +2856,7 @@ fn disarmed_snapshot_finishes_after_video_only_decode_fallback() {
         ManualBuilder {
             windows,
             gate: None,
+            payload: b"manual fixture".to_vec(),
         },
     )
     .unwrap();
@@ -2830,7 +3191,7 @@ fn manual_snapshot_completes_while_recorder_seals() {
         ..Default::default()
     };
     let (service, transport, sessions, windows) =
-        launch_manual_with_recorder(fixture.settings(), None, None, recorder);
+        launch_manual_with_recorder(fixture.settings(), None, None, recorder, b"manual fixture");
     transport.intent(Command::Arm, DesiredState::Armed);
     let shared = sessions.recv_timeout(WAIT).unwrap();
     shared.gray(100, 1, 0, true);
@@ -2867,6 +3228,266 @@ fn manual_snapshot_completes_while_recorder_seals() {
     release.send(()).unwrap();
     shared.effects.wait("video_unit");
     assert_eq!(shared.effects.count("unit"), audio_limit + 2);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn journal_setup_pressure_hides_empty_incident_and_retries_original_trigger() {
+    for (errno, hold_registration) in [(libc::ENOSPC, true), (libc::EDQUOT, false)] {
+        let fixture = Fixture::new();
+        let settings = fixture.archive_settings(false);
+        let mut store = MediaStorage::open(&settings).unwrap();
+        store.fail_next_handoff_journal_sync(errno);
+        let store = Arc::new(Mutex::new(store));
+        let db = fixture.connect();
+        let hold = if hold_registration {
+            "BEFORE UPDATE OF phase ON media
+             WHEN OLD.phase = 'writing' AND NEW.phase = 'deleting'"
+        } else {
+            "BEFORE DELETE ON media WHEN OLD.phase = 'deleting'"
+        };
+        db.execute_batch(&format!(
+            "CREATE TRIGGER defer_setup_cleanup {hold}
+             BEGIN SELECT RAISE(ABORT, 'fixture holds cleanup'); END;"
+        ))
+        .unwrap();
+        let source = TestSource::new(Effects::default(), None);
+        let opened = source.clone();
+        let service =
+            Service::with_archive_source(settings, Arc::clone(&store), move |_, mode, _| {
+                assert!(matches!(mode, SourceMode::Surveillance));
+                Ok(Box::new(opened.clone()))
+            })
+            .unwrap();
+        let transport = Transport(service.control());
+        let before = clock_ms();
+        transport.intent(Command::Arm, DesiredState::Armed);
+        transport.wait_state(|status| status.camera == TrackState::Running);
+        source.gray(100, 1, 0, true);
+        transport.actual(ActualState::Armed);
+        let after = clock_ms();
+        source.trigger(300, 1, 255);
+        eventually(|| {
+            transport
+                .notices()
+                .iter()
+                .any(|entry| entry.notice == Notice::MediaFailed(MediaFailure::RecordingStart))
+                .then_some(())
+        });
+
+        // A publication failure shows recovery already tried the blocked
+        // transition. The setup row remains recognizable in either phase.
+        eventually(|| {
+            transport
+                .notices()
+                .iter()
+                .any(|entry| entry.notice == Notice::PublicationFailed)
+                .then_some(())
+        });
+        let phase = if hold_registration {
+            "writing"
+        } else {
+            "deleting"
+        };
+        let failed: (i64, i64) = db
+            .query_row(
+                "SELECT i.id, i.triggered_at_ms FROM media m
+             JOIN event_parts p ON p.id = m.part
+             JOIN incidents i ON i.id = p.incident_id
+             WHERE m.phase = ? AND m.replay_source_bytes = 0 AND m.replay_journal_bytes = 0
+               AND m.handoff_pressure = 1 AND m.handoff_failed = 3",
+                [phase],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!((before + 500..=after + 500).contains(&failed.1));
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .storage()
+                .recent_incidents()
+                .unwrap()
+                .is_empty()
+        );
+        let EventReply::Recent(events) =
+            events_reply(&transport.0, ALICE, EventCommand::Recent).unwrap()
+        else {
+            panic!("expected history")
+        };
+        assert!(events.is_empty());
+
+        db.execute_batch("DROP TRIGGER defer_setup_cleanup")
+            .unwrap();
+        transport.actual(ActualState::Recording);
+        let incidents = store.lock().unwrap().storage().recent_incidents().unwrap();
+        assert_eq!(incidents.len(), 1);
+        assert_ne!(incidents[0].id.get(), failed.0);
+        assert_eq!(incidents[0].triggered_at_ms, failed.1);
+        let old_routes: i64 = db
+            .query_row(
+                "SELECT count(*) FROM preview_intents WHERE incident = ?",
+                [failed.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_routes, 0);
+        service.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn ready_preview_stays_in_history_during_empty_archive_retirement() {
+    use crate::storage::{MediaProducer, RecordingLimits, RecordingStart};
+    use std::io::{Read, Write};
+
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings(false);
+    let store = Mutex::new(MediaStorage::open(&settings).unwrap());
+    let producer = MediaProducer::new(&store);
+    let now = clock_ms();
+    let abandoned = producer
+        .reserve_handoff(
+            RecordingStart::Incident {
+                triggered_at_ms: now,
+            },
+            RecordingLimits {
+                source: 16,
+                output: 16,
+                journal_fragments: 512,
+                journal_terminal: 256,
+            },
+            now,
+        )
+        .unwrap();
+
+    {
+        let mut store = store.lock().unwrap();
+        let preview = store.begin_preview(abandoned.part.incident).unwrap();
+        store
+            .grow(preview, 2, 0)
+            .unwrap()
+            .source
+            .write_all(b"ok")
+            .unwrap();
+        store.publish(preview, now, &[]).unwrap();
+    }
+    let db = fixture.connect();
+    db.execute_batch(
+        "CREATE TRIGGER defer_archive_cleanup BEFORE DELETE ON media
+         WHEN OLD.phase = 'deleting' AND OLD.handoff = 1
+         BEGIN SELECT RAISE(ABORT, 'fixture holds cleanup'); END;",
+    )
+    .unwrap();
+    assert!(producer.retire_at(abandoned.media, now).is_err());
+    assert_eq!(
+        store.lock().unwrap().pending_recovery_after(None).unwrap(),
+        [(
+            abandoned.media,
+            crate::storage::RecoveryTransition::Retirement
+        )],
+    );
+
+    let store = store.lock().unwrap();
+    assert_eq!(
+        store.storage().recent_incidents().unwrap(),
+        [Incident {
+            id: abandoned.part.incident,
+            triggered_at_ms: now
+        }],
+    );
+    let ready = store
+        .event_ready_media(abandoned.part.incident, None)
+        .unwrap();
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].preview);
+    let mut bytes = [0; 2];
+    ready[0]
+        .open()
+        .unwrap()
+        .unwrap()
+        .read_exact(&mut bytes)
+        .unwrap();
+    assert_eq!(&bytes, b"ok");
+}
+
+#[test]
+fn archive_snapshot_completes_with_full_recorder_ingress_during_seal() {
+    let fixture = Fixture::new();
+    let scratch = manual_scratch(&fixture);
+    let settings = Arc::new(fixture.archive_settings(false));
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    store.stall_next_seal(move || {
+        entered.send(()).unwrap();
+        resume.recv_timeout(WAIT).unwrap();
+    });
+    let store = Arc::new(Mutex::new(store));
+    let (recorder, publication) = recording::ports(Arc::clone(&settings), Arc::clone(&store));
+    let source = TestSource::new(Effects::default(), None);
+    let source_for_worker = source.clone();
+    let (windows, staged) = mpsc::channel();
+    let ingress = crate::camera::queue_limits(&settings)
+        .into_iter()
+        .sum::<usize>();
+    let service = Service::start_coordinator(
+        settings,
+        recorder,
+        publication,
+        move |_, mode, _| {
+            assert!(matches!(mode, SourceMode::Surveillance));
+            Ok(Box::new(source_for_worker.clone()))
+        },
+        (
+            ServiceStorage::Archive(store),
+            |storage: &mut Storage, write: IntentWrite| storage.commit_intent(write.desired()),
+        ),
+        ManualBuilder {
+            windows,
+            gate: None,
+            payload: b"media".to_vec(),
+        },
+    )
+    .unwrap();
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    transport.wait_state(|status| status.camera == TrackState::Running);
+    source.gray(100, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    source.trigger(300, 1, 255);
+    transport.actual(ActualState::Recording);
+    source.gray(1500, 1, 255, true);
+    blocked.recv_timeout(WAIT).unwrap();
+
+    source.state.lock().unwrap().units += ingress + 1;
+    eventually(|| {
+        transport
+            .notices()
+            .iter()
+            .any(|entry| entry.notice == Notice::Pressure(Pressure::RecorderInput))
+            .then_some(())
+    });
+    let ticket = manual_ticket(
+        &transport,
+        ALICE,
+        ManualCommand::Capture(ManualKind::Snapshot),
+    );
+    transport.state();
+    source
+        .state
+        .lock()
+        .unwrap()
+        .manual_units
+        .push_back(manual_video(&scratch, 1, 2));
+    assert_eq!(staged.recv_timeout(WAIT).unwrap(), (0, 1));
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Ok(ManualReply::Captured(_))
+    ));
+    assert_eq!(transport.state().recording, RecordingStatus::Sealing);
+    release.send(()).unwrap();
+    transport.actual(ActualState::Armed);
     service.shutdown().unwrap();
 }
 
@@ -3020,13 +3641,20 @@ fn manual_timely_collection_survives_late_coordinator_poll() {
 }
 
 mod telegram {
-    use serde_json::json;
+    mod hosted_media;
+
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::telegram::{
-        Error, Update,
+        BotClient, Error, Failure, Update,
         control::{PollSource, Step},
         service::{ACKNOWLEDGEMENT_CAPACITY, Adapter, Outbound, REQUESTER_CAPACITY, Text},
+        tests::{
+            BLOCKED_RESPONSE, TestClock, async_response, lookup_client, mock_send, request_bytes,
+            scripted_lookup, start_test_verifier, use_storage_policy, wait_for_lookup_completion,
+            wait_for_proof, with_mock_send,
+        },
     };
 
     #[derive(Default)]
@@ -3044,7 +3672,7 @@ mod telegram {
         }
 
         fn step(&mut self, adapter: &mut Adapter) -> Step {
-            adapter.step(self, Instant::now, || false)
+            adapter.step_with_source(self, Instant::now, || false)
         }
     }
 
@@ -3057,9 +3685,13 @@ mod telegram {
     }
 
     fn update(id: i64, origin: ControlOrigin, action: &str, callback: bool) -> Update {
+        serde_json::from_value(update_body(id, origin, action, callback)).unwrap()
+    }
+
+    fn update_body(id: i64, origin: ControlOrigin, action: &str, callback: bool) -> Value {
         let chat = json!({"id": origin.route.unwrap().0, "type": "private"});
         let sender = origin.actor.map(|actor| json!({"id": actor.0}));
-        let body = if callback {
+        if callback {
             json!({
                 "update_id": id,
                 "callback_query": {
@@ -3076,8 +3708,11 @@ mod telegram {
                     "entities": [{"type": "bot_command", "offset": 0, "length": action.len() + 1}]
                 }
             })
-        };
-        serde_json::from_value(body).unwrap()
+        }
+    }
+
+    fn test_client(fixture: &Fixture) -> Arc<BotClient> {
+        Arc::new(lookup_client(&fixture.settings()))
     }
 
     fn text(outbound: Outbound) -> Text {
@@ -3088,7 +3723,7 @@ mod telegram {
     }
 
     fn next_text(adapter: &mut Adapter) -> Text {
-        text(eventually(|| adapter.take_outbound(&[])))
+        text(eventually(|| adapter.take_outbound()))
     }
 
     #[test]
@@ -3097,7 +3732,7 @@ mod telegram {
         let recorder = TestRecorder::default();
         let effects = recorder.effects.clone();
         let (service, transport, _) = launch(&fixture, recorder, TestPublication::default(), None);
-        let mut adapter = Adapter::new(service.control(), 1, None).unwrap();
+        let mut adapter = Adapter::new(service.control(), test_client(&fixture), 1, None).unwrap();
         let crossed = ControlOrigin {
             actor: ALICE.actor,
             route: BOB.route,
@@ -3135,7 +3770,7 @@ mod telegram {
         assert_eq!(ack.id, "query-4");
         assert_eq!(ack.requester, ALICE);
         assert!(adapter.take_acknowledgement().is_none());
-        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_outbound().is_none());
         assert_eq!(transport.state().lifecycle.desired, DesiredState::Disarmed);
         assert_eq!(effects.count("open"), 0);
 
@@ -3146,12 +3781,12 @@ mod telegram {
         assert_eq!(source.step(&mut adapter), Step::Ready);
         assert!(transport.0.revoke_requester(ALICE));
         assert!(transport.0.revoke_requester(BOB));
-        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_outbound().is_none());
         assert!(adapter.take_acknowledgement().is_none());
         let mut source = Poller::batch([update(8, ALICE, "arm", true)]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
         assert_eq!(adapter.offset(), 9);
-        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_outbound().is_none());
         assert!(adapter.take_acknowledgement().is_none());
         service.shutdown().unwrap();
         assert_eq!(effects.count("open"), 0);
@@ -3188,7 +3823,7 @@ mod telegram {
         let held: Vec<_> = (0..INGRESS)
             .map(|_| transport.ticket(BOB, Command::Status))
             .collect();
-        let mut adapter = Adapter::new(service.control(), 1, None).unwrap();
+        let mut adapter = Adapter::new(service.control(), test_client(&fixture), 1, None).unwrap();
         let mut source = Poller::batch([update(1, ALICE, "disarm", true)]);
         for _ in 0..REQUESTER_CAPACITY + 1 {
             assert_eq!(source.step(&mut adapter), Step::Backpressure);
@@ -3219,7 +3854,7 @@ mod telegram {
         assert!(transport.0.revoke_requester(ALICE));
         release.send(()).unwrap();
         assert_eq!(transport.state().lifecycle.desired, DesiredState::Armed);
-        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_outbound().is_none());
         assert!(adapter.take_acknowledgement().is_none());
         assert_eq!(camera.effects.count("stop"), 0);
         service.shutdown().unwrap();
@@ -3229,7 +3864,7 @@ mod telegram {
         let mut source = Poller::batch((2..=40).map(|id| update(id, BOB, "status", true)));
         assert_eq!(source.step(&mut adapter), Step::Ready);
         assert_eq!(adapter.offset(), 41);
-        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_outbound().is_none());
         assert!(adapter.take_acknowledgement().is_none());
     }
 
@@ -3256,7 +3891,7 @@ mod telegram {
         )
         .unwrap();
         let transport = Transport(service.control());
-        let mut adapter = Adapter::new(service.control(), 1, None).unwrap();
+        let mut adapter = Adapter::new(service.control(), test_client(&fixture), 1, None).unwrap();
         let mut source = Poller::batch([update(1, ALICE, "arm", true)]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
         assert_eq!(writing.recv_timeout(WAIT).unwrap(), DesiredState::Armed);
@@ -3269,7 +3904,7 @@ mod telegram {
             transport.actual(ActualState::Armed).lifecycle.desired,
             DesiredState::Armed
         );
-        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_outbound().is_none());
         assert!(adapter.take_acknowledgement().is_none());
         assert!(writing.try_recv().is_err());
         assert!(sessions.try_recv().is_err());
@@ -3292,17 +3927,13 @@ mod telegram {
             TestPublication::default(),
             None,
         );
-        let mut adapter = Adapter::new(service.control(), 0, None).unwrap();
+        let mut adapter = Adapter::new(service.control(), test_client(&fixture), 0, None).unwrap();
         let full = i64::try_from(REQUESTER_CAPACITY).unwrap();
         let mut source = Poller::batch((0..=full).map(|id| update(id, ALICE, "start", true)));
         assert_eq!(source.step(&mut adapter), Step::Backpressure);
         assert_eq!(adapter.offset(), full);
         assert_eq!(adapter.dropped_acknowledgements(), 0);
-        assert!(
-            text(adapter.take_outbound(&[ALICE.route.unwrap()]).unwrap())
-                .keyboard()
-                .is_some()
-        );
+        assert!(text(adapter.take_outbound().unwrap()).keyboard().is_some());
         assert_eq!(source.step(&mut adapter), Step::Ready);
         assert_eq!(adapter.offset(), full + 1);
         assert_eq!(source.offsets, [0]);
@@ -3318,13 +3949,9 @@ mod telegram {
         assert_eq!(source.step(&mut adapter), Step::Ready);
         assert_eq!(source.offsets, [0, full + 1]);
         for _ in 0..REQUESTER_CAPACITY {
-            assert!(
-                text(adapter.take_outbound(&[ALICE.route.unwrap()]).unwrap())
-                    .keyboard()
-                    .is_some()
-            );
+            assert!(text(adapter.take_outbound().unwrap()).keyboard().is_some());
         }
-        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_outbound().is_none());
         assert!(adapter.take_acknowledgement().is_none());
         service.shutdown().unwrap();
     }
@@ -3333,7 +3960,6 @@ mod telegram {
         let fixture = Fixture::new();
         let delivery_only = RouteId(2003);
         let unverified = RouteId(2004);
-        let verified_unconfigured = RouteId(2005);
         let settings = fixture.settings_with_routes("2003, 2004");
         let mut storage = Storage::open(&settings).unwrap();
         let events: Vec<_> = (0..105)
@@ -3345,6 +3971,7 @@ mod telegram {
         let published = Arc::clone(&publication.state);
         {
             let mut state = published.lock().unwrap();
+            state.last_ready = Some(latest);
             state.availability.insert(
                 latest.id,
                 EventAvailability {
@@ -3369,7 +3996,11 @@ mod telegram {
         )
         .unwrap();
         let control = service.control();
-        let mut adapter = Adapter::new(control.clone(), 1, None).unwrap();
+        let (mut client, lookups) = scripted_lookup(&fixture.settings_with_routes("2003, 2004"));
+        let clock = TestClock::install(&mut client);
+        let client = Arc::new(client);
+        let verifier = start_test_verifier(&client);
+        let mut adapter = Adapter::new(control.clone(), Arc::clone(&client), 1, None).unwrap();
 
         // Wait until the published event has reached both configured queues.
         eventually(|| {
@@ -3380,7 +4011,7 @@ mod telegram {
                 .then_some(())
         });
         for _ in 0..4 {
-            assert!(adapter.take_outbound(&[verified_unconfigured]).is_none());
+            assert!(adapter.take_outbound().is_none());
         }
         control
             .signals
@@ -3389,10 +4020,11 @@ mod telegram {
             Notice::TrackFailed(Source::Microphone, SourceFailure::ProcessExit),
             1,
         );
-        let verified = [delivery_only, verified_unconfigured];
+        lookups.recv_timeout(WAIT).unwrap().accept();
+        wait_for_proof(&verifier, delivery_only);
         let mut found = Vec::new();
         for _ in 0..8 {
-            if let Some(intent) = adapter.take_outbound(&verified) {
+            if let Some(intent) = adapter.take_outbound() {
                 let notice = text(intent);
                 assert_eq!(notice.destination, delivery_only);
                 found.push(notice.text);
@@ -3415,13 +4047,15 @@ mod telegram {
 "
         )
             && entry.contains("preview available | original available | duration 8.500 s")));
-        let newly_verified = [delivery_only, unverified];
+        clock.advance_to(&client, Duration::from_secs(1));
+        lookups.recv_timeout(WAIT).unwrap().accept();
+        wait_for_proof(&verifier, unverified);
         for expected in &found {
-            let notice = text(adapter.take_outbound(&newly_verified).unwrap());
+            let notice = text(adapter.take_outbound().unwrap());
             assert_eq!(notice.destination, unverified);
             assert_eq!(&notice.text, expected);
         }
-        assert!(adapter.take_outbound(&newly_verified).is_none());
+        assert!(adapter.take_outbound().is_none());
         assert_eq!(effects.count("open_event"), 0);
 
         let delivery_sender = ControlOrigin {
@@ -3455,9 +4089,8 @@ mod telegram {
         assert_eq!(source.step(&mut adapter), Step::Ready);
         let first = next_text(&mut adapter);
         let mut pages = vec![first.text];
-        pages.extend(
-            std::iter::from_fn(|| adapter.take_outbound(&[])).map(|intent| text(intent).text),
-        );
+        pages
+            .extend(std::iter::from_fn(|| adapter.take_outbound()).map(|intent| text(intent).text));
         assert!(pages.len() > 1);
         let mut rows = Vec::new();
         for page in &pages {
@@ -3484,7 +4117,7 @@ mod telegram {
         assert_eq!(source.step(&mut adapter), Step::Ready);
         assert!(next_text(&mut adapter).text.starts_with("Recent events"));
         assert!(control.revoke_requester(ALICE));
-        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_outbound().is_none());
         assert!(adapter.take_acknowledgement().is_none());
         assert_eq!(effects.count("open_event"), 0);
         service.shutdown().unwrap();
@@ -3509,13 +4142,519 @@ mod telegram {
     }
 
     #[test]
+    fn text_handoff_distinguishes_expired_automatic_scope_from_requester_permission() {
+        let fixture = Fixture::new();
+        let settings = fixture.settings_with_routes("2001");
+        let (mut client, lookups) = scripted_lookup(&settings);
+        let clock = TestClock::install(&mut client);
+        let (client, sends) = with_mock_send(client, |request| async move {
+            let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+            assert_eq!(body["chat_id"], 2001);
+            match body["text"].as_str().unwrap() {
+                "Surveillance controls" => assert_eq!(
+                    body["reply_markup"]["inline_keyboard"][0]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    8
+                ),
+                "Surveillance service started (3 occurrences)" => {
+                    assert!(body.get("reply_markup").is_none());
+                }
+                other => panic!("unexpected reply: {other}"),
+            }
+            Ok(async_response(
+                200,
+                r#"{"ok":true,"result":{"message_id":46,"chat":{"id":2001}}}"#,
+            ))
+        });
+        let client = Arc::new(client);
+        let verifier = start_test_verifier(&client);
+        let service = Service::start_with(
+            settings,
+            TestRecorder::default(),
+            TestPublication::default(),
+            |_, _, _| panic!("text handoff started a device"),
+            |_, _| panic!("text handoff wrote intent"),
+        )
+        .unwrap();
+        let mut adapter = Adapter::new(service.control(), Arc::clone(&client), 1, None).unwrap();
+        let first = lookups.recv_timeout(WAIT).unwrap();
+        assert!(adapter.take_outbound().is_none());
+        first.accept();
+        wait_for_proof(&verifier, ALICE.route.unwrap());
+
+        let automatic = next_text(&mut adapter);
+        assert!(automatic.text.starts_with("Surveillance service started"));
+        let mut source = Poller::batch([update(1, ALICE, "start", false)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        let reply = next_text(&mut adapter);
+        assert_eq!(automatic.destination, reply.destination);
+        clock.advance_to(&client, Duration::from_secs(7 * 60));
+        let refresh = lookups.recv_timeout(WAIT).unwrap();
+        clock.advance_to(&client, Duration::from_secs(15 * 60));
+        service.control().signals.notify(Notice::Started, 2);
+        assert!(matches!(
+            adapter.send_text(automatic),
+            Err(Error::NotStarted)
+        ));
+        assert_eq!(sends.load(Ordering::Relaxed), 0);
+        assert_eq!(adapter.send_text(reply).unwrap().message_id, 46);
+        assert_eq!(sends.load(Ordering::Relaxed), 1);
+        assert!(adapter.take_outbound().is_none());
+        refresh.accept();
+        wait_for_proof(&verifier, ALICE.route.unwrap());
+        let retried = next_text(&mut adapter);
+        assert_eq!(retried.text, "Surveillance service started (3 occurrences)");
+        assert_eq!(adapter.send_text(retried).unwrap().message_id, 46);
+        assert!(adapter.take_outbound().is_none());
+
+        let mut source = Poller::batch([update(2, ALICE, "help", false)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        let reply = next_text(&mut adapter);
+        assert!(service.control().revoke_requester(ALICE));
+        assert!(matches!(adapter.send_text(reply), Err(Error::NotStarted)));
+        assert_eq!(sends.load(Ordering::Relaxed), 2);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn committed_removal_cancels_stalled_binder_text_and_suppresses_late_result() {
+        let fixture = Fixture::new();
+        let settings = fixture.settings();
+        let mut store = crate::storage::MediaStorage::open(&settings).unwrap();
+        let mut client = lookup_client(&settings);
+        use_storage_policy(&mut client, &store);
+        let (started, reached_http) = mpsc::channel();
+        let (client, sends) = with_mock_send(client, move |request| {
+            let started = started.clone();
+            async move {
+                let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                assert_eq!(body["chat_id"], 2001);
+                let (late, response) = tokio::sync::oneshot::channel::<()>();
+                started.send(late).unwrap();
+                let _ = response.await;
+                Ok(async_response(
+                    200,
+                    r#"{"ok":true,"result":{"message_id":46,"chat":{"id":2001}}}"#,
+                ))
+            }
+        });
+        let client = Arc::new(client);
+        let verifier = start_test_verifier(&client);
+        wait_for_proof(&verifier, ALICE.route.unwrap());
+        let (service, _, _) = launch(
+            &fixture,
+            TestRecorder::default(),
+            TestPublication::default(),
+            None,
+        );
+        let mut adapter = Adapter::new(service.control(), client, 1, None).unwrap();
+        let notice = next_text(&mut adapter);
+        assert_eq!(notice.destination, ALICE.route.unwrap());
+        let (done, completed) = mpsc::channel();
+        let sender = thread::spawn(move || {
+            done.send(adapter.send_text(notice)).unwrap();
+        });
+        let late = reached_http.recv_timeout(WAIT).unwrap();
+        store
+            .replace_delivery_authorization(&fixture.settings_with_routes("2002"))
+            .unwrap();
+        assert!(matches!(
+            completed.recv_timeout(WAIT).unwrap(),
+            Err(Error::Ambiguous(_))
+        ));
+        assert!(late.send(()).is_err());
+        sender.join().unwrap();
+        assert_eq!(sends.load(Ordering::Relaxed), 1);
+        assert!(verifier.status(ALICE.route.unwrap()).is_none());
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn event_notice_expiry_cancels_stalled_http_and_fences_old_handoffs_after_reproof() {
+        let fixture = Fixture::new();
+        let settings = fixture.settings_with_routes("2001");
+        let mut storage = Storage::open(&settings).unwrap();
+        let incidents = [1_700_000_000_000, 1_700_000_000_001]
+            .map(|triggered| seed_incident(&mut storage, triggered));
+        let (mut client, lookups) = scripted_lookup(&settings);
+        let clock = TestClock::install(&mut client);
+        let (started, reached_http) = mpsc::channel();
+        let started = Mutex::new(Some(started));
+        let (client, sends) = with_mock_send(client, move |request| {
+            let started = started.lock().unwrap().take();
+            async move {
+                let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                assert_eq!(body["chat_id"], 2001);
+                assert!(
+                    body["text"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Event preview ready")
+                );
+                if let Some(started) = started {
+                    let (late, response) = tokio::sync::oneshot::channel::<()>();
+                    started.send(late).unwrap();
+                    let _ = response.await;
+                }
+                Ok(async_response(200, RECEIPT))
+            }
+        });
+        let client = Arc::new(client);
+        let verifier = start_test_verifier(&client);
+        let service = Service::start_with(
+            settings,
+            TestRecorder::default(),
+            TestPublication::default(),
+            |_, _, _| panic!("event notice started a device"),
+            |_, _| panic!("event notice wrote intent"),
+        )
+        .unwrap();
+        let control = service.control();
+        let mut adapter = Adapter::new(control.clone(), Arc::clone(&client), 1, None).unwrap();
+        let route = ALICE.route.unwrap();
+        lookups.recv_timeout(WAIT).unwrap().accept();
+        wait_for_proof(&verifier, route);
+        assert!(
+            next_text(&mut adapter)
+                .text
+                .starts_with("Surveillance service started")
+        );
+
+        for incident in incidents {
+            control.signals.notify_event(events::EventUpdate {
+                ready: ReadyEvent {
+                    incident,
+                    kind: EventMediaKind::Preview,
+                },
+                availability: EventAvailability {
+                    preview_revision: Some(1),
+                    recording: None,
+                },
+            });
+        }
+        let in_flight = next_text(&mut adapter);
+        let old_handoff = next_text(&mut adapter);
+        assert_ne!(in_flight.text, old_handoff.text);
+        let expected_retry = old_handoff.text.clone();
+        let (done, completed) = mpsc::channel();
+        let sender = thread::spawn(move || {
+            done.send(adapter.send_text(in_flight)).unwrap();
+            adapter
+        });
+        let late = reached_http.recv_timeout(WAIT).unwrap();
+        clock.advance_to(&client, Duration::from_secs(7 * 60));
+        let refresh = lookups.recv_timeout(WAIT).unwrap();
+        clock.advance_to(&client, Duration::from_secs(15 * 60));
+        assert!(matches!(
+            completed.recv_timeout(WAIT).unwrap(),
+            Err(Error::Ambiguous(_))
+        ));
+        assert!(late.send(()).is_err());
+        let mut adapter = sender.join().unwrap();
+        refresh.accept();
+        wait_for_proof(&verifier, route);
+        assert!(matches!(
+            adapter.send_text(old_handoff),
+            Err(Error::NotStarted)
+        ));
+        assert_eq!(sends.load(Ordering::Relaxed), 1);
+        let retried = next_text(&mut adapter);
+        assert_eq!(retried.text, expected_retry);
+        assert_eq!(adapter.send_text(retried).unwrap().message_id, 46);
+        assert!(adapter.take_outbound().is_none());
+        assert_eq!(sends.load(Ordering::Relaxed), 2);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn returned_notice_handoffs_keep_latest_health_details_and_oldest_event_eviction() {
+        let fixture = Fixture::new();
+        let settings = fixture.settings_with_routes("2001");
+        let mut storage = Storage::open(&settings).unwrap();
+        let (mut client, lookups) = scripted_lookup(&settings);
+        let clock = TestClock::install(&mut client);
+        let (client, sends) = with_mock_send(client, |_| async {
+            panic!("an expired handoff reached HTTP");
+        });
+        let client = Arc::new(client);
+        let verifier = start_test_verifier(&client);
+        let service = Service::start_with(
+            settings,
+            TestRecorder::default(),
+            TestPublication::default(),
+            |_, _, _| panic!("notice started a device"),
+            |_, _| panic!("notice wrote intent"),
+        )
+        .unwrap();
+        let control = service.control();
+        let mut adapter = Adapter::new(control.clone(), Arc::clone(&client), 1, None).unwrap();
+        let route = ALICE.route.unwrap();
+        lookups.recv_timeout(WAIT).unwrap().accept();
+        wait_for_proof(&verifier, route);
+        assert!(
+            next_text(&mut adapter)
+                .text
+                .starts_with("Surveillance service started")
+        );
+
+        control.signals.notify(
+            Notice::RecordingWriteFailed(RecordingWriteError::StorageFull),
+            1,
+        );
+        let older_failure = next_text(&mut adapter);
+        control.signals.notify(Notice::RecordingWriteRecovered, 1);
+        let recovery = next_text(&mut adapter);
+        control.signals.notify(
+            Notice::RecordingWriteFailed(RecordingWriteError::WriteFailed),
+            2,
+        );
+        let newer_failure = next_text(&mut adapter);
+
+        let mut publish_event = |index| {
+            control.signals.notify_event(events::EventUpdate {
+                ready: ReadyEvent {
+                    incident: seed_incident(&mut storage, 1_700_000_000_000 + index),
+                    kind: EventMediaKind::Preview,
+                },
+                availability: EventAvailability {
+                    preview_revision: Some(1),
+                    recording: None,
+                },
+            });
+        };
+        publish_event(0);
+        let oldest_event = next_text(&mut adapter);
+        publish_event(1);
+        let next_event = next_text(&mut adapter);
+        let expected_event = next_event.text.clone();
+
+        clock.advance_to(&client, Duration::from_secs(7 * 60));
+        let refresh = lookups.recv_timeout(WAIT).unwrap();
+        clock.advance_to(&client, Duration::from_secs(15 * 60));
+        for notice in [
+            older_failure,
+            recovery,
+            newer_failure,
+            oldest_event,
+            next_event,
+        ] {
+            assert!(matches!(adapter.send_text(notice), Err(Error::NotStarted)));
+        }
+        for index in 2..=events::EVENT_NOTICES {
+            publish_event(index as i64);
+        }
+        assert!(adapter.take_outbound().is_none());
+        refresh.accept();
+        wait_for_proof(&verifier, route);
+
+        assert_eq!(
+            next_text(&mut adapter).text,
+            "Recording writes recovered (1 occurrences)"
+        );
+        assert_eq!(
+            next_text(&mut adapter).text,
+            "Recording write failed (3 occurrences)"
+        );
+        assert_eq!(next_text(&mut adapter).text, expected_event);
+        for _ in 1..events::EVENT_NOTICES {
+            assert!(adapter.take_outbound().is_some());
+        }
+        assert!(adapter.take_outbound().is_none());
+        assert_eq!(sends.load(Ordering::Relaxed), 0);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn newly_allowed_delivery_only_route_receives_health_and_event_notices() {
+        let fixture = Fixture::new();
+        let settings = fixture.settings_with_routes("2001");
+        let mut store = crate::storage::MediaStorage::open(&settings).unwrap();
+        let (mut client, lookups) = scripted_lookup(&settings);
+        use_storage_policy(&mut client, &store);
+        let clock = TestClock::install(&mut client);
+        let (observed, texts) = mpsc::channel();
+        let (client, sends) = with_mock_send(client, move |request| {
+            let observed = observed.clone();
+            async move {
+                let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                assert_eq!(body["chat_id"], 2003);
+                observed
+                    .send(body["text"].as_str().unwrap().to_owned())
+                    .unwrap();
+                Ok(async_response(
+                    200,
+                    r#"{"ok":true,"result":{"message_id":46,"chat":{"id":2003}}}"#,
+                ))
+            }
+        });
+        let client = Arc::new(client);
+        let verifier = start_test_verifier(&client);
+        let service = Service::start_with(
+            settings,
+            TestRecorder::default(),
+            TestPublication::default(),
+            |_, _, _| panic!("delivery-only route opened a device"),
+            |_, _| panic!("delivery-only route wrote intent"),
+        )
+        .unwrap();
+        let control = service.control();
+        let mut adapter = Adapter::new(control.clone(), Arc::clone(&client), 1, None).unwrap();
+        let initial = lookups.recv_timeout(WAIT).unwrap();
+        let route = RouteId(2003);
+        store
+            .replace_delivery_authorization(&fixture.settings_with_routes("2003"))
+            .unwrap();
+        initial.accept();
+        wait_for_lookup_completion(&client);
+        clock.advance_to(&client, Duration::from_secs(1));
+        let added = lookups.recv_timeout(WAIT).unwrap();
+        assert_eq!(added.route, route);
+        control
+            .signals
+            .notify(Notice::Pressure(Pressure::RecorderInput), 2);
+        let incident = store.start_incident(1_700_000_000_000).unwrap().incident;
+        control.signals.notify_event(events::EventUpdate {
+            ready: ReadyEvent {
+                incident: Incident {
+                    id: incident,
+                    triggered_at_ms: 1_700_000_000_000,
+                },
+                kind: EventMediaKind::Preview,
+            },
+            availability: EventAvailability {
+                preview_revision: Some(1),
+                recording: None,
+            },
+        });
+        assert!(adapter.take_outbound().is_none());
+        added.accept();
+        wait_for_proof(&verifier, route);
+
+        for _ in 0..2 {
+            let notice = next_text(&mut adapter);
+            adapter.send_text(notice).unwrap();
+        }
+        assert_eq!(
+            texts.recv_timeout(WAIT).unwrap(),
+            "Recorder input queue is full (2 occurrences)"
+        );
+        assert!(
+            texts
+                .recv_timeout(WAIT)
+                .unwrap()
+                .starts_with("Event preview ready")
+        );
+        let origin = ControlOrigin {
+            actor: ALICE.actor,
+            route: Some(route),
+        };
+        let mut source = Poller::batch([
+            update(1, origin, "arm", false),
+            update(2, origin, "arm", true),
+        ]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert!(adapter.take_acknowledgement().is_none());
+        assert!(adapter.take_outbound().is_none());
+        assert_eq!(sends.load(Ordering::Relaxed), 2);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn current_bot_block_fences_refresh_and_replayed_updates_for_delivery_only_route() {
+        let fixture = Fixture::new();
+        let route = RouteId(2003);
+        let settings = fixture.settings_with_routes("2003");
+        let mut store = crate::storage::MediaStorage::open(&settings).unwrap();
+        let (mut client, lookups) = scripted_lookup(&settings);
+        use_storage_policy(&mut client, &store);
+        let clock = TestClock::install(&mut client);
+        let (client, sends) = with_mock_send(client, |request| async move {
+            let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+            assert_eq!(body["chat_id"], 2003);
+            Ok(async_response(403, BLOCKED_RESPONSE))
+        });
+        let client = Arc::new(client);
+        let verifier = start_test_verifier(&client);
+        let request = lookups.recv_timeout(WAIT).unwrap();
+        assert_eq!(request.route, route);
+        request.accept();
+        wait_for_proof(&verifier, route);
+        let recorder = TestRecorder::default();
+        let effects = recorder.effects.clone();
+        let service = Service::start_with(
+            settings,
+            recorder,
+            TestPublication::default(),
+            |_, _, _| panic!("a delivery-only route started a device"),
+            |_, _| panic!("a delivery-only route wrote intent"),
+        )
+        .unwrap();
+        let mut adapter = Adapter::new(service.control(), Arc::clone(&client), 1, None).unwrap();
+        let notice = next_text(&mut adapter);
+        let delivery_only = ControlOrigin {
+            actor: ALICE.actor,
+            route: Some(route),
+        };
+        let mut source = Poller::batch([update(1, delivery_only, "arm", true)]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert!(adapter.take_acknowledgement().is_none());
+
+        clock.advance_to(&client, Duration::from_secs(7 * 60));
+        let old_refresh = lookups.recv_timeout(WAIT).unwrap();
+        assert!(matches!(
+            adapter.send_text(notice),
+            Err(Error::Terminal(crate::telegram::Failure::BotBlocked))
+        ));
+        old_refresh.accept();
+        wait_for_lookup_completion(&client);
+        assert!(adapter.take_outbound().is_none());
+        assert_eq!(verifier.status(route).unwrap().expires_at, None);
+        store
+            .replace_delivery_authorization(&fixture.settings_with_routes("2002"))
+            .unwrap();
+        store
+            .replace_delivery_authorization(&fixture.settings_with_routes("2003"))
+            .unwrap();
+        clock.advance_to(&client, Duration::from_secs(60 * 60));
+
+        let mut source = Poller::batch([
+            update(1, delivery_only, "arm", true),
+            update(2, delivery_only, "help", false),
+        ]);
+        assert_eq!(source.step(&mut adapter), Step::Ready);
+        assert!(adapter.take_outbound().is_none());
+        assert!(adapter.take_acknowledgement().is_none());
+        assert_eq!(effects.count("start"), 0);
+        assert_eq!(sends.load(Ordering::Relaxed), 1);
+        let status = verifier.status(route).unwrap();
+        assert!(status.blocked);
+        assert_eq!(status.expires_at, None);
+        assert_eq!(status.next_check, None);
+        assert!(matches!(
+            lookups.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(verifier);
+
+        let mut fresh = lookup_client(&fixture.settings_with_routes("2003"));
+        use_storage_policy(&mut fresh, &store);
+        let fresh = Arc::new(fresh);
+        let fresh = start_test_verifier(&fresh);
+        wait_for_proof(&fresh, route);
+        assert!(!fresh.status(route).unwrap().blocked);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
     fn stalled_clip_keeps_status_responsive_and_media_survives_saturation_and_retry() {
         let fixture = Fixture::new();
         let scratch = manual_scratch(&fixture);
         let (unblock, gate) = mpsc::channel();
         let (service, transport, sessions, windows) =
             launch_manual(fixture.settings(), None, Some(gate));
-        let mut adapter = Adapter::new(service.control(), 1, None).unwrap();
+        let mut adapter = Adapter::new(service.control(), test_client(&fixture), 1, None).unwrap();
         let mut source = Poller::batch([update(1, ALICE, "clip", true)]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
         let camera = sessions.recv_timeout(WAIT).unwrap();
@@ -3542,7 +4681,7 @@ mod telegram {
             status.text
         );
         assert!(status.text.contains("Pending deliveries: 4"));
-        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_outbound().is_none());
 
         let end = 2 + i64::try_from(REQUESTER_CAPACITY).unwrap();
         let mut source = Poller::batch((3..=end).map(|id| update(id, BOB, "help", false)));
@@ -3551,7 +4690,7 @@ mod telegram {
         unblock.send(()).unwrap();
         let mut helps = 0;
         let (requester, media) = loop {
-            match eventually(|| adapter.take_outbound(&[])) {
+            match eventually(|| adapter.take_outbound()) {
                 Outbound::Manual { requester, media } => break (requester, media),
                 Outbound::Text(reply) => {
                     assert_eq!(reply.destination, BOB.route.unwrap());
@@ -3565,7 +4704,7 @@ mod telegram {
         assert_eq!(source.step(&mut adapter), Step::Ready);
         assert_eq!(source.offsets, [3]);
         assert_eq!(adapter.offset(), end + 1);
-        helps += std::iter::from_fn(|| adapter.take_outbound(&[])).count();
+        helps += std::iter::from_fn(|| adapter.take_outbound()).count();
         assert_eq!(helps, REQUESTER_CAPACITY);
         assert_eq!(adapter.take_acknowledgement().unwrap().requester, ALICE);
         assert!(adapter.take_acknowledgement().is_none());
@@ -3621,14 +4760,13 @@ mod telegram {
         let scratch = manual_scratch(&fixture);
         let (service, transport, sessions, windows) =
             launch_manual(fixture.settings_with_delivery("2001, 2002", 1), None, None);
-        let mut adapter = Adapter::new(service.control(), 1, None).unwrap();
+        let mut adapter = Adapter::new(service.control(), test_client(&fixture), 1, None).unwrap();
         let mut source = Poller::batch([update(1, ALICE, "snapshot", true)]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
         let camera = sessions.recv_timeout(WAIT).unwrap();
         queue_video(&camera, &scratch, 0);
         assert_eq!(windows.recv_timeout(WAIT).unwrap(), (0, 1));
-        let Outbound::Manual { requester, media } = eventually(|| adapter.take_outbound(&[]))
-        else {
+        let Outbound::Manual { requester, media } = eventually(|| adapter.take_outbound()) else {
             panic!("expected snapshot");
         };
         let begin = ManualCommand::BeginDelivery(media.handle);
@@ -3649,11 +4787,1633 @@ mod telegram {
         queue_video(&camera, &scratch, 1);
         assert_eq!(windows.recv_timeout(WAIT).unwrap(), (0, 1));
         // Keep the successful capture in its reservation until revocation.
-        eventually(|| adapter.has_ready_capture(BOB).then_some(()));
+        eventually(|| adapter.ready_capture(BOB));
         assert!(transport.0.revoke_requester(BOB));
-        assert!(adapter.take_outbound(&[]).is_none());
+        assert!(adapter.take_outbound().is_none());
         assert_eq!(adapter.take_acknowledgement().unwrap().requester, ALICE);
         assert!(adapter.take_acknowledgement().is_none());
         service.shutdown().unwrap();
+    }
+
+    const TABLELESS_PHOTO: &[u8] = &[
+        0xff, 0xd8, // SOI
+        0xff, 0xc0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, // baseline frame, 1x1
+        0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0, // scan header
+        0x3f, 0xff, 0xd9, // synthetic scan and EOI
+    ];
+    // One grayscale block at level 128. Its DC difference and AC end-of-block
+    // use one-bit codes, and its quantization coefficients are all one.
+    const PHOTO: &[u8] = &{
+        let mut photo = [0; 109 + TABLELESS_PHOTO.len()];
+        photo[0] = 0xff;
+        photo[1] = 0xd8;
+        photo[2] = 0xff;
+        photo[3] = 0xdb;
+        photo[5] = 67;
+        let mut i = 7;
+        while i < 71 {
+            photo[i] = 1;
+            i += 1;
+        }
+        photo[71] = 0xff;
+        photo[72] = 0xc4;
+        photo[74] = 38;
+        photo[76] = 1; // DC table 0 has one symbol of length one.
+        photo[93] = 0x10; // AC table 0.
+        photo[94] = 1;
+        let mut i = 2;
+        while i < TABLELESS_PHOTO.len() {
+            photo[109 + i] = TABLELESS_PHOTO[i];
+            i += 1;
+        }
+        photo
+    };
+    const CLIP: &[u8] = b"\0\0\0\x14ftypisom\0\0\x02\0isom";
+    const RECEIPT: &str = r#"{"ok":true,"result":{"message_id":46,"chat":{"id":2001}}}"#;
+
+    fn hosted_capture(
+        adapter: &mut Adapter,
+        sessions: &Receiver<TestSource>,
+        scratch: &crate::camera::CaptureSession,
+        clip: bool,
+    ) -> ManualMedia {
+        let action = if clip { "clip" } else { "snapshot" };
+        let mut source = Poller::batch([update(1, ALICE, action, clip)]);
+        assert_eq!(source.step(adapter), Step::Ready);
+        let camera = sessions.recv_timeout(WAIT).unwrap();
+        for second in 0..if clip { 5 } else { 1 } {
+            queue_video(&camera, scratch, second);
+        }
+        eventually(|| adapter.ready_capture(ALICE))
+    }
+
+    async fn assert_multipart(
+        request: reqwest::Request,
+        method: &str,
+        filename: &str,
+        mime: &str,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        assert_eq!(request.url().path(), format!("/botsynthetic/{method}"));
+        let length: usize = request.headers()["content-length"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let boundary = request.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap()
+            .to_owned();
+        let body = request_bytes(request).await.unwrap();
+        assert_eq!(length, body.len());
+        let trailer = format!("\r\n--{boundary}--\r\n");
+        assert!(body.ends_with(trailer.as_bytes()));
+        let start = body.len() - trailer.len() - payload.len();
+        assert_eq!(&body[start..start + payload.len()], payload);
+        let headers = std::str::from_utf8(&body[..start]).unwrap();
+        assert!(headers.contains("name=\"chat_id\"\r\n\r\n2001\r\n"));
+        assert!(headers.contains(&format!("filename=\"{filename}\"")));
+        assert!(headers.ends_with(&format!("Content-Type: {mime}\r\n\r\n")));
+        body
+    }
+
+    #[test]
+    fn hosted_manual_photo_retries_settlement_under_pressure_before_a_fresh_send() {
+        let fixture = Fixture::new();
+        let scratch = manual_scratch(&fixture);
+        let settings = fixture.settings_with_routes("2002");
+        let client = lookup_client(&settings);
+        let (service, transport, sessions, _windows) =
+            launch_manual_with_recorder(settings, None, None, TestRecorder::default(), PHOTO);
+        let (first_sent, first) = mpsc::channel();
+        let (retryable, response) = tokio::sync::oneshot::channel();
+        let response = Mutex::new(Some(response));
+        let sends = AtomicUsize::new(0);
+        let (second_sent, second) = mpsc::channel();
+        let (retried, retry) = mpsc::channel();
+        let (confirm, receipt) = tokio::sync::oneshot::channel();
+        let receipt = Mutex::new(Some(receipt));
+        let (client, calls) = with_mock_send(client, move |request| {
+            let index = sends.fetch_add(1, Ordering::Relaxed);
+            let response = (index == 0).then(|| response.lock().unwrap().take().unwrap());
+            let first_sent = first_sent.clone();
+            let second_sent = second_sent.clone();
+            let retried = retried.clone();
+            let receipt = (index == 2).then(|| receipt.lock().unwrap().take().unwrap());
+            async move {
+                if index == 1 {
+                    second_sent.send(Instant::now()).unwrap();
+                    // The connector failed before sending a request.
+                    return Err(Failure::Connect);
+                }
+                if index == 3 {
+                    assert!(request.url().path().ends_with("/sendMessage"));
+                    let body: Value =
+                        serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                    assert_eq!(body["chat_id"], 2001);
+                    assert_eq!(body["text"], "Manual capture delivered.");
+                    return Ok(async_response(200, RECEIPT));
+                }
+                assert_multipart(request, "sendPhoto", "photo.jpg", "image/jpeg", PHOTO).await;
+                match index {
+                    0 => {
+                        first_sent.send(()).unwrap();
+                        response.unwrap().await.unwrap();
+                        Ok(async_response(
+                            429,
+                            r#"{"ok":false,"error_code":429,"parameters":{"retry_after":1}}"#,
+                        ))
+                    }
+                    2 => {
+                        retried.send(()).unwrap();
+                        Ok(async_response(200, receipt.unwrap().await.unwrap()))
+                    }
+                    _ => panic!("unexpected media redispatch"),
+                }
+            }
+        });
+        let mut adapter = Adapter::new(service.control(), Arc::new(client), 1, None)
+            .unwrap()
+            .with_manual_delivery()
+            .unwrap();
+        let media = hosted_capture(&mut adapter, &sessions, &scratch, false);
+        let ManualReply::Opened(original) =
+            manual_call(&transport, ALICE, ManualCommand::Open(media.handle)).unwrap()
+        else {
+            panic!("expected original photo lease")
+        };
+        let hold_replies = || {
+            (1..=REPLIES)
+                .map(|used| {
+                    let ticket = transport.ticket(BOB, Command::Status);
+                    if used < REPLIES {
+                        transport.state();
+                    }
+                    ticket
+                })
+                .collect::<Vec<_>>()
+        };
+        let wait_for_pressure = || {
+            eventually(|| {
+                transport.0.take_notification().and_then(|notification| {
+                    matches!(notification.notice, Notice::Pressure(Pressure::Control)).then_some(())
+                })
+            });
+        };
+
+        let held = hold_replies();
+        assert!(adapter.take_outbound().is_none());
+        wait_for_pressure();
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        drop(held);
+        first.recv_timeout(WAIT).unwrap();
+        while transport.0.take_notification().is_some() {}
+
+        let held = hold_replies();
+        let released_at = Instant::now();
+        retryable.send(()).unwrap();
+        wait_for_pressure();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(!original.is_cancelled());
+        drop(held);
+
+        assert!(second.recv_timeout(WAIT).unwrap() >= released_at + Duration::from_secs(1));
+        retry.recv_timeout(WAIT).unwrap();
+        let retained_until = original.retained_until().unwrap();
+        assert!(Instant::now() < retained_until && retained_until < media.expires_at);
+        assert!(retained_until <= Instant::now() + Duration::from_secs(10));
+        assert!(matches!(
+            manual_call(
+                &transport,
+                ALICE,
+                ManualCommand::BeginDelivery(media.handle)
+            ),
+            Err(ManualError::Busy)
+        ));
+        confirm.send(RECEIPT).unwrap();
+        let reply = next_text(&mut adapter);
+        assert_eq!(reply.destination, ALICE.route.unwrap());
+        assert_eq!(reply.text, "Manual capture delivered.");
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(adapter.send_text(reply).unwrap().message_id, 46);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert!(original.is_cancelled());
+        assert!(matches!(
+            manual_call(
+                &transport,
+                ALICE,
+                ManualCommand::BeginDelivery(media.handle)
+            ),
+            Err(ManualError::StaleHandle)
+        ));
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn hosted_manual_clip_reports_degraded_audio_and_never_replays_uncertain_acceptance() {
+        for (response, expected) in [
+            (
+                Some((403, r#"{"ok":false,"error_code":403}"#)),
+                "Manual delivery failed.",
+            ),
+            (
+                Some((
+                    200,
+                    r#"{"ok":true,"result":{"message_id":46,"chat":{"id":2002}}}"#,
+                )),
+                "Manual delivery could not be confirmed.",
+            ),
+            (None, "Manual delivery could not be confirmed."),
+        ] {
+            let fixture = Fixture::new();
+            let scratch = manual_scratch(&fixture);
+            let (service, transport, sessions, _windows) = launch_manual_with_recorder(
+                fixture.settings(),
+                None,
+                None,
+                TestRecorder::default(),
+                CLIP,
+            );
+            let (client, calls) = mock_send(move |request| async move {
+                let body =
+                    assert_multipart(request, "sendVideo", "video.mp4", "video/mp4", CLIP).await;
+                let wire = String::from_utf8_lossy(&body);
+                assert!(wire.contains("name=\"caption\"\r\n\r\nAudio is degraded."));
+                assert!(!wire.contains("name=\"supports_streaming\""));
+                // The complete upload was consumed. Losing the response
+                // leaves remote acceptance possible.
+                response
+                    .map(|(status, body)| async_response(status, body))
+                    .ok_or(Failure::Exchange)
+            });
+            let client = Arc::new(client);
+            let mut adapter = Adapter::new(service.control(), client.clone(), 1, None)
+                .unwrap()
+                .with_manual_delivery()
+                .unwrap();
+            let media = hosted_capture(&mut adapter, &sessions, &scratch, true);
+            assert_eq!(adapter.take_acknowledgement().unwrap().requester, ALICE);
+            let ManualReply::Opened(reader) =
+                manual_call(&transport, ALICE, ManualCommand::Open(media.handle)).unwrap()
+            else {
+                panic!("expected clip lease")
+            };
+            let reply = next_text(&mut adapter);
+            assert_eq!(reply.destination, ALICE.route.unwrap());
+            assert_eq!(reply.text, expected);
+            assert!(matches!(
+                manual_call(
+                    &transport,
+                    ALICE,
+                    ManualCommand::BeginDelivery(media.handle)
+                ),
+                Err(ManualError::StaleHandle)
+            ));
+            assert_released(&reader);
+            assert!(adapter.revoke_requester(ALICE));
+            assert!(matches!(adapter.send_text(reply), Err(Error::NotStarted)));
+            drop(adapter);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            service.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn hosted_manual_fences_expired_and_invalid_photos_before_http() {
+        let mut wide = PHOTO.to_vec();
+        let frame = PHOTO.len() - TABLELESS_PHOTO.len();
+        wide[frame + 10] = 21;
+        let mut large = PHOTO.to_vec();
+        large[frame + 7..frame + 11].copy_from_slice(&[0x13, 0x89, 0x13, 0x89]);
+        let mut missing_quantization = PHOTO.to_vec();
+        missing_quantization[frame + 14] = 1;
+        let mut missing_huffman = PHOTO.to_vec();
+        missing_huffman[frame + 21] = 0x01;
+        let mut invalid_huffman = PHOTO.to_vec();
+        invalid_huffman[76] = 2;
+
+        let cases = [
+            (PHOTO, true),
+            (b"not a JPEG".as_slice(), false),
+            (TABLELESS_PHOTO, false),
+            (missing_quantization.as_slice(), false),
+            (missing_huffman.as_slice(), false),
+            (invalid_huffman.as_slice(), false),
+            (wide.as_slice(), false),
+            (large.as_slice(), false),
+        ];
+        for (payload, expire) in cases {
+            let fixture = Fixture::new();
+            let scratch = manual_scratch(&fixture);
+            let seconds = if expire { 1 } else { 30 };
+            let (service, transport, sessions, _windows) = launch_manual_with_recorder(
+                fixture.settings_with_delivery("2001, 2002", seconds),
+                None,
+                None,
+                TestRecorder::default(),
+                payload,
+            );
+            let (client, calls) = mock_send(|_| async { panic!("unexpected send") });
+            let mut adapter = Adapter::new(service.control(), Arc::new(client), 1, None)
+                .unwrap()
+                .with_manual_delivery()
+                .unwrap();
+            let media = hosted_capture(&mut adapter, &sessions, &scratch, false);
+            let ManualReply::Opened(reader) =
+                manual_call(&transport, ALICE, ManualCommand::Open(media.handle)).unwrap()
+            else {
+                panic!("expected photo lease")
+            };
+            if expire {
+                eventually(|| reader.released().then_some(()));
+            }
+            let reply = next_text(&mut adapter);
+            assert_eq!(reply.destination, ALICE.route.unwrap());
+            assert_eq!(
+                reply.text,
+                if expire {
+                    "Manual capture expired or was cancelled."
+                } else {
+                    "Manual delivery failed."
+                }
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert!(reader.is_cancelled());
+            service.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn hosted_manual_drops_retry_after_beyond_shortened_retention() {
+        let fixture = Fixture::new();
+        let scratch = manual_scratch(&fixture);
+        let (service, transport, sessions, _windows) = launch_manual_with_recorder(
+            fixture.settings(),
+            None,
+            None,
+            TestRecorder::default(),
+            PHOTO,
+        );
+        let (client, calls) = mock_send(|_| async {
+            Ok(async_response(
+                429,
+                r#"{"ok":false,"error_code":429,"parameters":{"retry_after":12}}"#,
+            ))
+        });
+        let mut adapter = Adapter::new(service.control(), Arc::new(client), 1, None)
+            .unwrap()
+            .with_manual_delivery()
+            .unwrap();
+        let media = hosted_capture(&mut adapter, &sessions, &scratch, false);
+        let ManualReply::Opened(reader) =
+            manual_call(&transport, ALICE, ManualCommand::Open(media.handle)).unwrap()
+        else {
+            panic!("expected photo lease")
+        };
+        let reply = next_text(&mut adapter);
+        assert_eq!(
+            reply.text,
+            "Manual delivery retry is outside the retention window."
+        );
+        assert!(reader.retained_until().unwrap() < media.expires_at);
+        assert!(!reader.is_cancelled());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        service.shutdown().unwrap();
+    }
+
+    struct StalledPoll {
+        entered: mpsc::Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl PollSource for StalledPoll {
+        fn poll(&mut self, _: i64, _: u32, _: usize) -> Result<Vec<Update>, Error> {
+            self.entered.send(()).unwrap();
+            self.release.recv_timeout(2 * WAIT).unwrap();
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn polling_accepts_a_thread_local_stop_predicate() {
+        let fixture = Fixture::new();
+        let (service, _, _, _windows) = launch_manual(fixture.settings(), None, None);
+        let mut adapter = Adapter::new(service.control(), test_client(&fixture), 1, None).unwrap();
+        let stop = std::cell::Cell::new(false);
+        let mut source = Poller::default();
+        assert_eq!(
+            adapter.step_with_source(&mut source, Instant::now, || stop.get()),
+            Step::Ready
+        );
+        stop.set(true);
+        assert_eq!(
+            adapter.step_with_source(&mut source, Instant::now, || stop.get()),
+            Step::Stopped
+        );
+        assert_eq!(source.offsets, [1]);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn hosted_manual_shutdown_during_poll_closes_exchange_before_poll_returns() {
+        hosted_manual_shutdown_closes_exchange(true);
+    }
+
+    #[test]
+    fn hosted_manual_shutdown_between_polls_closes_exchange() {
+        hosted_manual_shutdown_closes_exchange(false);
+    }
+
+    fn hosted_manual_shutdown_closes_exchange(polling_in_progress: bool) {
+        let fixture = Fixture::new();
+        let scratch = manual_scratch(&fixture);
+        let (service, transport, sessions, windows) = launch_manual_with_recorder(
+            fixture.settings(),
+            None,
+            None,
+            TestRecorder::default(),
+            PHOTO,
+        );
+        let (entered, pending) = mpsc::channel();
+        let (holding, closed) = mpsc::channel::<()>();
+        let (late, response) = tokio::sync::oneshot::channel::<&'static str>();
+        let exchange = Mutex::new(Some((response, holding)));
+        let (client, calls) = mock_send(move |request| {
+            let (response, holding) = exchange.lock().unwrap().take().unwrap();
+            entered.send(()).unwrap();
+            async move {
+                let _unread = (request, holding);
+                Ok(async_response(200, response.await.unwrap()))
+            }
+        });
+        let mut adapter = Adapter::new(service.control(), Arc::new(client), 1, None)
+            .unwrap()
+            .with_manual_delivery()
+            .unwrap();
+        let media = hosted_capture(&mut adapter, &sessions, &scratch, false);
+        let ManualReply::Opened(reader) =
+            manual_call(&transport, ALICE, ManualCommand::Open(media.handle)).unwrap()
+        else {
+            panic!("expected photo lease");
+        };
+        assert!(adapter.take_outbound().is_none());
+        pending.recv_timeout(WAIT).unwrap();
+
+        let shutdown = adapter.manual_shutdown().unwrap();
+        if polling_in_progress {
+            let (entered, polling) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            thread::scope(|scope| {
+                let poll = scope.spawn(|| {
+                    adapter.step_with_source(
+                        &mut StalledPoll {
+                            entered,
+                            release: resume,
+                        },
+                        Instant::now,
+                        || false,
+                    )
+                });
+                polling.recv_timeout(WAIT).unwrap();
+                shutdown.request();
+                let exchange = closed.recv_timeout(WAIT);
+                release.send(()).unwrap();
+                assert_eq!(exchange, Err(mpsc::RecvTimeoutError::Disconnected));
+                assert_eq!(poll.join().unwrap(), Step::Stopped);
+            });
+        } else {
+            shutdown.request();
+            assert_eq!(
+                closed.recv_timeout(WAIT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+            let mut source = Poller::default();
+            assert_eq!(source.step(&mut adapter), Step::Stopped);
+            assert!(source.offsets.is_empty());
+        }
+        assert!(late.send(RECEIPT).is_err());
+        assert!(adapter.take_outbound().is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        assert!(reader.is_cancelled());
+        eventually(|| reader.released().then_some(()));
+        assert!(matches!(
+            manual_call(&transport, ALICE, ManualCommand::Open(media.handle)),
+            Err(ManualError::StaleHandle)
+        ));
+        let fresh = submit_snapshot(&transport, &sessions, &scratch, &windows, 1);
+        assert_ne!(fresh.handle, media.handle);
+        assert!(Instant::now() < media.expires_at);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn hosted_manual_denies_unverified_and_mismatched_updates_before_effects() {
+        let fixture = Fixture::new();
+        let recorder = TestRecorder::default();
+        let effects = recorder.effects.clone();
+        let (service, transport, sessions, builds) =
+            launch_manual_with_recorder(fixture.settings(), None, None, recorder, PHOTO);
+        let (client, calls) = mock_send(|_| async { panic!("unexpected send") });
+        let mut adapter = Adapter::new(service.control(), Arc::new(client), 1, None)
+            .unwrap()
+            .with_manual_delivery()
+            .unwrap();
+        let mismatched = ControlOrigin {
+            actor: ALICE.actor,
+            route: BOB.route,
+        };
+        let unknown = ControlOrigin {
+            actor: Some(crate::orchestrator::ActorId(999)),
+            route: ALICE.route,
+        };
+        let mut id = 0;
+        for origin in [
+            unknown,
+            mismatched,
+            ControlOrigin {
+                actor: None,
+                route: ALICE.route,
+            },
+        ] {
+            for action in ["snapshot", "clip"] {
+                for callback in [false, true] {
+                    id += 1;
+                    assert_eq!(
+                        Poller::batch([update(id, origin, action, callback)]).step(&mut adapter),
+                        Step::Ready
+                    );
+                }
+            }
+        }
+        assert_eq!(adapter.offset(), id + 1);
+        assert!(adapter.take_acknowledgement().is_none());
+        assert!(adapter.take_outbound().is_none());
+        assert_eq!(transport.state().lifecycle.desired, DesiredState::Disarmed);
+        service.shutdown().unwrap();
+        assert_eq!(effects.count("open"), 0);
+        assert!(sessions.try_recv().is_err());
+        assert!(builds.try_recv().is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn hosted_manual_stall_stops_on_verification_loss_expiry_disarm_or_shutdown() {
+        use crate::telegram::ManualDeliveryEvent;
+
+        enum Stop {
+            Withdraw,
+            Expire,
+            Disarm,
+            Shutdown,
+        }
+
+        // More than two upload chunks so a body held unread applies producer
+        // backpressure. The separate FFmpeg cases verify playable payloads.
+        let clip = [b'v'; 256 * 1024];
+        for stop in [Stop::Withdraw, Stop::Expire, Stop::Disarm, Stop::Shutdown] {
+            let fixture = Fixture::new();
+            let scratch = manual_scratch(&fixture);
+            let seconds = if matches!(stop, Stop::Expire) { 2 } else { 30 };
+            let (service, transport, sessions, _windows) = launch_manual_with_recorder(
+                fixture.settings_with_delivery("2001, 2002", seconds),
+                None,
+                None,
+                TestRecorder::default(),
+                &clip,
+            );
+            let (entered, pending) = mpsc::channel();
+            let (closed, stopped) = mpsc::channel::<()>();
+            let (late, response) = tokio::sync::oneshot::channel::<&'static str>();
+            let exchange = Mutex::new(Some((response, closed)));
+            let (mut client, calls) = mock_send(move |request| {
+                let (response, closed) = exchange.lock().unwrap().take().unwrap();
+                entered.send(()).unwrap();
+                async move {
+                    // Hold the real multipart body without polling it at all.
+                    let _kept = (request, closed);
+                    Ok(async_response(200, response.await.unwrap()))
+                }
+            });
+            let (observed, events) = mpsc::channel();
+            let (resume, producer_gate) = mpsc::channel();
+            let producer_gate = Mutex::new(producer_gate);
+            client.manual_delivery_probe = Some(Box::new(move |event| {
+                let finishing = matches!(event, ManualDeliveryEvent::ProducerFinishing);
+                observed.send(event).unwrap();
+                if finishing {
+                    producer_gate.lock().unwrap().recv_timeout(WAIT).unwrap();
+                }
+            }));
+            let mut adapter = Adapter::new(service.control(), Arc::new(client), 1, None)
+                .unwrap()
+                .with_manual_delivery()
+                .unwrap();
+            let media = hosted_capture(&mut adapter, &sessions, &scratch, true);
+            assert_eq!(adapter.take_acknowledgement().unwrap().requester, ALICE);
+            let ManualReply::Opened(reader) =
+                manual_call(&transport, ALICE, ManualCommand::Open(media.handle)).unwrap()
+            else {
+                panic!("expected clip lease")
+            };
+            let (previous, previous_reader) = begin_manual(&transport, media);
+            assert!(matches!(
+                manual_call(
+                    &transport,
+                    ALICE,
+                    ManualCommand::Report(previous, DeliveryOutcome::RetryableFailure)
+                ),
+                Ok(ManualReply::DeliveryReported(
+                    DeliveryOutcome::RetryableFailure
+                ))
+            ));
+            assert!(previous_reader.is_cancelled());
+            assert!(adapter.take_outbound().is_none());
+            pending.recv_timeout(WAIT).unwrap();
+            let ManualDeliveryEvent::Attempt(attempt_reader) = events.recv_timeout(WAIT).unwrap()
+            else {
+                panic!("expected worker custody");
+            };
+
+            let report = ManualCommand::Report(previous, DeliveryOutcome::Delivered);
+            assert!(matches!(
+                manual_call(&transport, ALICE, report),
+                Err(ManualError::StaleAttempt)
+            ));
+            assert!(!reader.is_cancelled());
+            let mut poll = Poller::batch([
+                update(2, BOB, "status", false),
+                update(3, BOB, "snapshot", true),
+                update(4, BOB, "help", false),
+            ]);
+            assert_eq!(poll.step(&mut adapter), Step::Ready);
+            assert_eq!(adapter.take_acknowledgement().unwrap().requester, BOB);
+            let mut replies = (0..3)
+                .map(|_| {
+                    let reply = next_text(&mut adapter);
+                    assert_eq!(reply.destination, BOB.route.unwrap());
+                    reply.text
+                })
+                .collect::<Vec<_>>();
+            replies.sort_unstable();
+            assert!(replies[0].starts_with("Available commands"));
+            assert!(replies[1].contains("Desired state: disarmed"));
+            assert_eq!(replies[2], "Manual capture is busy. Try again.");
+            assert!(sessions.try_recv().is_err());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+            let mut next = 5;
+            if matches!(stop, Stop::Disarm) {
+                let overflow = next + REQUESTER_CAPACITY as i64;
+                let mut poll = Poller::batch((next..=overflow).map(|id| {
+                    update(id, BOB, if id == overflow { "clip" } else { "help" }, false)
+                }));
+                assert_eq!(poll.step(&mut adapter), Step::Backpressure);
+                assert_eq!(adapter.offset(), overflow);
+                assert_eq!(next_text(&mut adapter).destination, BOB.route.unwrap());
+                assert_eq!(poll.step(&mut adapter), Step::Ready);
+                assert_eq!(poll.offsets, [next]);
+                assert_eq!(adapter.offset(), overflow + 1);
+                let mut busy = 0;
+                for _ in 0..REQUESTER_CAPACITY {
+                    let reply = next_text(&mut adapter);
+                    assert_eq!(reply.destination, BOB.route.unwrap());
+                    if reply.text == "Manual capture is busy. Try again." {
+                        busy += 1;
+                    } else {
+                        assert!(reply.text.starts_with("Available commands"));
+                    }
+                }
+                assert_eq!(busy, 1);
+                assert!(sessions.try_recv().is_err());
+                next = overflow + 1;
+            }
+
+            match stop {
+                Stop::Withdraw => {
+                    assert!(adapter.revoke_requester(ALICE));
+                    assert!(transport.0.authorize_requester(ALICE).is_err());
+                    let notice = transport
+                        .0
+                        .take_verified_notification(&[ALICE.route.unwrap()])
+                        .unwrap();
+                    assert_eq!(notice.destination, ALICE.route.unwrap());
+                }
+                Stop::Expire => {}
+                Stop::Disarm => {
+                    assert_eq!(
+                        Poller::batch([update(next, BOB, "disarm", false)]).step(&mut adapter),
+                        Step::Ready
+                    );
+                    let reply = next_text(&mut adapter);
+                    assert_eq!(reply.destination, BOB.route.unwrap());
+                    assert!(reply.text.contains("set to disarmed"));
+                }
+                Stop::Shutdown => transport.0.request_shutdown(),
+            }
+            assert_eq!(
+                stopped.recv_timeout(WAIT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+            assert!(late.send(RECEIPT).is_err());
+            assert!(matches!(
+                events.recv_timeout(WAIT).unwrap(),
+                ManualDeliveryEvent::ProducerFinishing
+            ));
+            // The coordinator can reclaim the file while the worker still
+            // owns its attempt reader and waits for the upload thread.
+            eventually(|| reader.released().then_some(()));
+            assert_released(&reader);
+            assert!(matches!(
+                events.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(attempt_reader.upgrade().is_some());
+            resume.send(()).unwrap();
+            assert!(matches!(
+                events.recv_timeout(WAIT).unwrap(),
+                ManualDeliveryEvent::JobFinished
+            ));
+            assert!(attempt_reader.upgrade().is_none());
+            assert!(adapter.take_outbound().is_none());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            if matches!(stop, Stop::Expire | Stop::Disarm) {
+                assert!(matches!(
+                    manual_call(&transport, ALICE, report),
+                    Err(ManualError::StaleAttempt)
+                ));
+                assert!(matches!(
+                    manual_call(
+                        &transport,
+                        ALICE,
+                        ManualCommand::BeginDelivery(media.handle)
+                    ),
+                    Err(ManualError::StaleHandle)
+                ));
+            }
+            service.shutdown().unwrap();
+        }
+    }
+}
+
+const ARCHIVE_WAIT: Duration = Duration::from_secs(45);
+
+#[track_caller]
+fn wait_for_archive(transport: &Transport, incident: Incident) -> ServiceStatus {
+    eventually_within(ARCHIVE_WAIT, || {
+        let status = transport.state();
+        (status.last_event == Some(incident)).then_some(status)
+    })
+}
+
+fn archived_fixture_service(
+    settings: Settings,
+    store: Arc<Mutex<MediaStorage>>,
+    detector: TestSource,
+) -> Service {
+    Service::with_archive_source(settings, store, move |capture, mode, cancelled| {
+        assert!(matches!(mode, SourceMode::Surveillance));
+        let capture = capture
+            .start_synthetic_surveillance(SyntheticInput::default(), Arc::clone(cancelled))?;
+        detector.effects.add("archive-open");
+        Ok(Box::new(GeneratedSource {
+            capture,
+            detector: detector.clone(),
+        }))
+    })
+    .unwrap()
+}
+
+fn clock_ms() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+fn archived_file(fixture: &Fixture, part: i64, audio: bool) {
+    let path = fixture
+        .0
+        .join("recordings")
+        .join(format!("part-{part}.mp4"));
+    let audio_track = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(audio_track.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&audio_track.stdout).trim(),
+        if audio { "aac" } else { "" }
+    );
+    let mut ffmpeg = std::process::Command::new("ffmpeg");
+    ffmpeg
+        .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0"]);
+    if audio {
+        ffmpeg.args(["-map", "0:a:0"]);
+    }
+    let decoded = ffmpeg.args(["-f", "null", "-"]).output().unwrap();
+    assert!(
+        decoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+}
+
+#[test]
+fn archive_snapshot_pages_sparse_history_and_busy_delivery_queue() {
+    use std::io::Write;
+
+    let fixture = Fixture::new();
+    let settings = Arc::new(fixture.archive_settings(false));
+    let now = clock_ms();
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let mut publish = |trigger| {
+        let part = store.start_incident(trigger).unwrap();
+        let media = store.begin_archive(part).unwrap();
+        let mut grant = store.grow(media, 1, 4).unwrap();
+        grant.output.as_mut().unwrap().write_all(b"full").unwrap();
+        drop(grant);
+        store
+            .publish(media, now, settings.delivery_routes())
+            .unwrap();
+        (part.incident, media)
+    };
+    let (older, _) = publish(now - 2);
+    let (_, unreadable) = publish(now - 1);
+    // Keep an unreadable newest ready row in the same scan as an older
+    // readable one, behind more than one page of unready incidents.
+    store.mark_snapshot_unreadable(unreadable);
+    for _ in 0..70 {
+        store.start_incident(now).unwrap();
+    }
+    let store = Arc::new(Mutex::new(store));
+    let db = fixture.connect();
+    for index in 0..70 {
+        db.execute(
+            "INSERT INTO media_jobs(media_key, route, kind) VALUES (?, 2001, 'legacy_spool')",
+            [10_000 + index],
+        )
+        .unwrap();
+    }
+    let (_, mut publisher) = recording::ports(Arc::clone(&settings), Arc::clone(&store));
+    let shutdown = AtomicBool::new(false);
+    assert_eq!(publisher.status(&shutdown).pending_deliveries, None);
+    assert_eq!(publisher.last_ready_event(&shutdown), None);
+    assert_eq!(publisher.status(&shutdown).pending_deliveries, None);
+    assert_eq!(publisher.last_ready_event(&shutdown), None);
+    assert_eq!(publisher.status(&shutdown).pending_deliveries, Some(74));
+    assert_eq!(publisher.last_ready_event(&shutdown), None); // Unreadable newest ready file.
+    let incident = publisher.last_ready_event(&shutdown).flatten().unwrap();
+    assert_eq!(incident.id, older);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_archive_stabilizes_after_pressure_and_keeps_ready_status_during_io() {
+    use crate::storage::{MediaProducer, RecordingLimits, RecordingStart};
+
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings(true);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let service = archived_fixture_service(settings, Arc::clone(&store), detector.clone());
+    let transport = Transport(service.control());
+    assert_eq!(transport.actual(ActualState::Disarmed).last_event, None);
+    assert_eq!(effects.count("archive-open"), 0);
+
+    // One existing owner consumes the only local slot. An automatic
+    // admission rejected at this boundary cannot allocate an incident.
+    let now = clock_ms();
+    let occupied = store
+        .lock()
+        .unwrap()
+        .reserve_recording(
+            RecordingStart::Incident {
+                triggered_at_ms: now,
+            },
+            RecordingLimits {
+                source: 4096,
+                output: 4096,
+                journal_fragments: 4096,
+                journal_terminal: 256,
+            },
+            now,
+        )
+        .unwrap();
+    let epoch_before = clock_ms();
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    let epoch_after = clock_ms();
+    effects.wait("capture-audio");
+    eventually_within(ARCHIVE_WAIT, || {
+        (effects.count("capture-video") >= 2).then_some(())
+    });
+    assert_eq!(
+        fs::read_dir(fixture.0.join("recordings")).unwrap().count(),
+        0
+    );
+
+    let first_video = detector.state.lock().unwrap().first_video_ns.unwrap();
+    let trigger_ns = 600_000_000;
+    assert!(
+        first_video < trigger_ns,
+        "fixture needs video before the trigger"
+    );
+    detector.trigger(400, 1, 100);
+    eventually(|| {
+        transport
+            .notices()
+            .iter()
+            .any(|entry| entry.notice == Notice::MediaFailed(MediaFailure::RecordingStart))
+            .then_some(())
+    });
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .storage()
+            .recent_incidents()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fs::read_dir(fixture.0.join("recordings")).unwrap().count(),
+        0
+    );
+
+    detector.event(
+        Source::Camera,
+        track(TrackState::Reopening, 1),
+        EventKind::Reopening { attempt: 1 },
+    );
+    transport.wait_state(|state| state.camera == TrackState::Reopening);
+    MediaProducer::new(&store)
+        .retire_at(occupied.media, clock_ms())
+        .unwrap();
+    detector.event(
+        Source::Camera,
+        track(TrackState::Running, 2),
+        EventKind::Recovered,
+    );
+    detector.gray(800, 1, 100, true);
+    detector.gray(1000, 2, 100, false);
+    assert_eq!(transport.state().recording, RecordingStatus::Idle);
+    detector.gray(1200, 2, 100, true);
+    transport.actual(ActualState::Recording);
+    let [incident] = store
+        .lock()
+        .unwrap()
+        .storage()
+        .recent_incidents()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!((epoch_before + 600..=epoch_after + 600).contains(&incident.triggered_at_ms));
+    assert_eq!(transport.state().last_event, None);
+
+    // Make coverage through the intended cut available before advancing the
+    // controlled detector clock. Capture and archive I/O run at real speed.
+    eventually_within(ARCHIVE_WAIT, || {
+        (effects.count("capture-video") >= 3 && effects.count("capture-audio") >= 42).then_some(())
+    });
+
+    let (entered_mux, mux_waiting) = mpsc::channel();
+    let (allow_mux, resume_mux) = mpsc::channel();
+    let mut owner = store.lock().unwrap();
+    owner.stall_next_mux(move || {
+        entered_mux.send(()).unwrap();
+        resume_mux.recv_timeout(WAIT).unwrap();
+    });
+    // The dark-to-bright change at 1.6 s breaks the first quiet interval.
+    detector.gray(1400, 2, 100, true);
+    detector.gray(1600, 2, 170, true);
+    for at in [1800, 2200, 2400] {
+        detector.gray(at, 2, 170, true);
+        assert_eq!(transport.state().recording, RecordingStatus::Active);
+    }
+    detector.gray(2600, 2, 170, true);
+    transport.wait_state(|status| status.recording == RecordingStatus::Sealing);
+    assert_eq!(transport.state().last_event, None);
+    drop(owner);
+
+    if let Err(error) = mux_waiting.recv_timeout(ARCHIVE_WAIT) {
+        let db = fixture.connect();
+        let media = db.prepare("SELECT phase, replay_source_bytes, replay_journal_bytes, handoff_failed, handoff_pending, seal_bytes, handoff_closed_ms FROM media").unwrap()
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Option<i64>>(2)?, row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?, row.get::<_, Option<i64>>(6)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        panic!(
+            "mux did not start ({error}) with status {:?}, media {media:?}, and notices {:?}",
+            transport.state(),
+            transport.notices()
+        );
+    }
+    assert_eq!(transport.actual(ActualState::Armed).last_event, None);
+    assert_eq!(
+        store.lock().unwrap().storage().recent_incidents().unwrap(),
+        [incident]
+    );
+    allow_mux.send(()).unwrap();
+    let ready = wait_for_archive(&transport, incident);
+    assert_eq!(ready.publication.pending_deliveries, Some(2));
+
+    let db = fixture.connect();
+    let (part, start_ns, end_ns, closed_ms): (i64, i64, i64, i64) = db
+        .query_row(
+            "SELECT m.part, r.start_ns, r.end_ns, r.closed_ms FROM media m
+         JOIN recording_outcomes r ON r.media = m.id WHERE m.phase = 'ready'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert!(start_ns < trigger_ns, "expected pre-roll, got {start_ns}");
+    // The journal cut is on the capture clock. The muxer rounds the playable
+    // tail to the 90 kHz video clock.
+    let video_tick_ns = 1_000_000_000_u64.div_ceil(90_000) as i64;
+    let latest_end = 2_600_000_000 + video_tick_ns;
+    assert!(
+        (1_600_000_001..=latest_end).contains(&end_ns),
+        "playable end {end_ns}"
+    );
+    assert_eq!(closed_ms, incident.triggered_at_ms + 2000);
+    let path = fixture
+        .0
+        .join("recordings")
+        .join(format!("part-{part}.mp4"));
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=start_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let video_start_seconds: f64 = std::str::from_utf8(&probe.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(start_ns + ((video_start_seconds * 1_000_000_000.0).round() as i64) < trigger_ns);
+    let announced = eventually(|| transport.0.take_event_notification(Some(RouteId(2001))));
+    let automatic = announced.event.recording.unwrap();
+    assert!(
+        automatic.media.is_none(),
+        "verified route must get metadata only"
+    );
+    archived_file(&fixture, part, true);
+    let EventReply::Recent(events) =
+        events_reply(&transport.0, ALICE, EventCommand::Recent).unwrap()
+    else {
+        panic!("expected event history")
+    };
+    assert_eq!(events[0].incident, incident);
+    let summary = events[0].recording.unwrap();
+    assert_eq!(
+        summary.total_duration,
+        Duration::from_nanos((end_ns - start_ns) as u64)
+    );
+    let handle = summary.media.unwrap();
+    let automatic_reply = transport
+        .0
+        .submit_automatic_delivery(Some(RouteId(2001)), DeliveryCommand::Begin(handle))
+        .unwrap()
+        .wait(WAIT)
+        .unwrap();
+    assert!(matches!(
+        automatic_reply.result,
+        Err(EventError::StaleHandle)
+    ));
+
+    assert!(matches!(
+        events_reply(&transport.0, BOB, EventCommand::Open(handle)),
+        Err(EventError::StaleHandle)
+    ));
+    let crossed = ControlOrigin {
+        actor: ALICE.actor,
+        route: BOB.route,
+    };
+    assert!(matches!(
+        events_reply(&transport.0, crossed, EventCommand::Recent),
+        Err(EventError::Denied(_))
+    ));
+    let EventReply::Opened(file) =
+        events_reply(&transport.0, ALICE, EventCommand::Open(handle)).unwrap()
+    else {
+        panic!("expected the validated recording")
+    };
+    let bytes = file.metadata().unwrap().len();
+    let saved = path.with_extension("fixture");
+    fs::rename(&path, &saved).unwrap();
+    File::create(&path).unwrap().set_len(bytes).unwrap();
+    assert!(matches!(
+        events_reply(&transport.0, ALICE, EventCommand::Open(handle)),
+        Err(EventError::Unavailable)
+    ));
+    fs::remove_file(&path).unwrap();
+    fs::rename(&saved, &path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), bytes);
+
+    let route_jobs = || -> Vec<(i64, i64)> {
+        db.prepare("SELECT id, route FROM media_jobs ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let jobs = route_jobs();
+    assert_eq!(
+        jobs.iter().map(|(_, route)| *route).collect::<Vec<_>>(),
+        [2001, 2002]
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM ready_media_jobs", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+
+    // An admitted newer event remains in history through the periodic refresh
+    // and through a fresh coordinator's initial ready snapshot.
+    let now = clock_ms();
+    let newer = store
+        .lock()
+        .unwrap()
+        .reserve_recording(
+            RecordingStart::Incident {
+                triggered_at_ms: now,
+            },
+            RecordingLimits {
+                source: 4096,
+                output: 4096,
+                journal_fragments: 4096,
+                journal_terminal: 256,
+            },
+            now,
+        )
+        .unwrap();
+    assert_ne!(newer.part.incident, incident.id);
+    {
+        let _blocked = store.lock().unwrap();
+        assert_eq!(transport.state().last_event, Some(incident));
+    }
+    thread::sleep(STATUS_REFRESH + IDLE_POLL * 2);
+    assert_eq!(transport.state().last_event, Some(incident));
+    transport.intent(Command::Disarm, DesiredState::Disarmed);
+    service.shutdown().unwrap();
+    drop(store);
+
+    let settings = fixture.archive_settings(true);
+    let reopened = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let restart = archived_fixture_service(settings, Arc::clone(&reopened), detector);
+    let transport = Transport(restart.control());
+    wait_for_archive(&transport, incident);
+    assert_eq!(
+        reopened
+            .lock()
+            .unwrap()
+            .storage()
+            .recent_incidents()
+            .unwrap()[0]
+            .id,
+        newer.part.incident
+    );
+    assert_eq!(effects.count("archive-open"), 1);
+    assert_eq!(route_jobs(), jobs);
+    restart.shutdown().unwrap();
+}
+
+fn stage_interrupted_archive(
+    fixture: &Fixture,
+    settings: Settings,
+    store: MediaStorage,
+    detector: TestSource,
+) -> (Connection, Incident, i64, i64) {
+    let store = Arc::new(Mutex::new(store));
+    let service = archived_fixture_service(settings, Arc::clone(&store), detector.clone());
+    let effects = &detector.effects;
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(200, 1, 100);
+    transport.actual(ActualState::Recording);
+    let db = fixture.connect();
+    let (media, part) = eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT id, part FROM media WHERE handoff = 1 AND replay_source_bytes > 0",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .ok()
+    });
+    let incident = store
+        .lock()
+        .unwrap()
+        .storage()
+        .recent_incidents()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    service.shutdown().unwrap();
+    drop(store);
+
+    // Reproduce the durable state after a crash before committing the seal.
+    // The exact committed prefix and claims remain available to replay.
+    assert_eq!(
+        db.execute(
+            "UPDATE media SET seal_bytes = 0, seal_digest = NULL WHERE id = ? AND phase = 'writing'",
+            [media],
+        )
+        .unwrap(),
+        1,
+    );
+    (db, incident, media, part)
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_archive_recovers_interrupted_video_after_reopen() {
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings(false);
+    let store = MediaStorage::open(&settings).unwrap();
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let (db, incident, media, part) =
+        stage_interrupted_archive(&fixture, settings, store, detector.clone());
+    Storage::open(&fixture.archive_settings(false))
+        .unwrap()
+        .commit_intent(DesiredState::Disarmed)
+        .unwrap();
+    let settings = fixture.archive_settings(false);
+    let reopened = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let service = archived_fixture_service(settings, reopened, detector);
+    let transport = Transport(service.control());
+    wait_for_archive(&transport, incident);
+    assert_eq!(effects.count("archive-open"), 1);
+    let recovered: (i64, i64, i64) = db
+        .query_row(
+            "SELECT m.id, m.part, count(j.id) FROM media m JOIN media_jobs j ON j.media = m.id
+         WHERE m.phase = 'ready' GROUP BY m.id",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(recovered, (media, part, 2));
+    archived_file(&fixture, part, false);
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
+    use crate::{
+        service::runtime::{ArchiveRuntime, RuntimeError},
+        storage::{MediaError, StartupProgress, StoragePreflight},
+        telegram::tests::{
+            async_response, lookup_client, request_bytes, use_storage_policy, with_mock_send,
+        },
+    };
+    use std::{io::Write, os::unix::fs::DirBuilderExt};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Outcome {
+        Armed,
+        Disarmed,
+        Cancelled,
+        Fatal,
+    }
+
+    for outcome in [
+        Outcome::Armed,
+        Outcome::Disarmed,
+        Outcome::Cancelled,
+        Outcome::Fatal,
+    ] {
+        let fixture = Fixture::new();
+        let settings = || fixture.archive_settings_with_routes(false, "2001");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&settings().storage().scratch_path)
+            .unwrap();
+        let mut store = MediaStorage::open(&settings()).unwrap();
+        let now = clock_ms();
+        let preview_path = fixture.0.join("preview.mp4");
+        let preview_status = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=15",
+                "-t",
+                "1.2",
+                "-threads",
+                "1",
+                "-c:v",
+                "libx264",
+                "-g",
+                "15",
+                "-bf",
+                "0",
+                "-movie_timescale",
+                "1000000",
+            ])
+            .arg(&preview_path)
+            .status()
+            .unwrap();
+        assert!(preview_status.success());
+        let bytes = fs::read(preview_path).unwrap();
+        let ready = store.start_incident(now).unwrap();
+        let preview = store.begin_preview(ready.incident).unwrap();
+        store
+            .grow(preview, bytes.len() as u64, 0)
+            .unwrap()
+            .source
+            .write_all(&bytes)
+            .unwrap();
+        store.publish(preview, now, &[]).unwrap();
+
+        let effects = Effects::default();
+        let detector = TestSource::new(effects.clone(), None);
+        let (db, _, media, part) = stage_interrupted_archive(&fixture, settings(), store, detector);
+
+        // Make writer classification page again after the first real handoff
+        // in the fatal case. The live scheduler must leave these rows alone.
+        let writer_index: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name = 'media_writers'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if outcome == Outcome::Fatal {
+            for _ in 0..32 {
+                db.execute("INSERT INTO media(phase) VALUES ('writing')", [])
+                    .unwrap();
+            }
+        }
+        let prepare =
+            || MediaStorage::prepare(&settings(), StoragePreflight::check(&settings()).unwrap());
+        let mut replay = prepare().unwrap().startup_replay();
+        let (replay_probe, replay_exited) = mpsc::channel();
+        replay.exit_probe = Some(replay_probe);
+        let (source_entered, source_wait) = mpsc::channel();
+        let (release_source, source_gate) = mpsc::channel();
+        let (entered, wait) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let owner = replay.shared_storage();
+        let admission = owner.lock().unwrap().startup_admission().unwrap();
+        owner.lock().unwrap().stall_next_mux(move || {
+            entered.send(()).unwrap();
+            let _ = stalled.recv_timeout(ARCHIVE_WAIT);
+        });
+        drop(owner);
+
+        let runtime = ArchiveRuntime::start_replay(
+            settings(),
+            replay,
+            {
+                let effects = effects.clone();
+                move |capture, mode, cancelled| {
+                    let source = match mode {
+                        SourceMode::Surveillance => {
+                            effects.add("replay-open");
+                            capture.start_synthetic_surveillance(
+                                SyntheticInput::default(),
+                                Arc::clone(cancelled),
+                            )
+                        }
+                        SourceMode::Snapshot => {
+                            effects.add("manual-open");
+                            capture.start_synthetic_manual(SyntheticInput::default(), false)
+                        }
+                        SourceMode::Clip => {
+                            source_entered.send(()).unwrap();
+                            let _ = source_gate.recv_timeout(ARCHIVE_WAIT);
+                            return Err(CaptureError::Cancelled);
+                        }
+                    }?;
+                    Ok(Box::new(source))
+                }
+            },
+            {
+                let settings = settings();
+                move |store| {
+                    let mut client = lookup_client(&settings);
+                    use_storage_policy(&mut client, store);
+                    let (client, _) = with_mock_send(client, |request| async move {
+                        assert!(
+                            request.url().path().ends_with("/sendVideo")
+                                || request.url().path().ends_with("/sendMessage")
+                        );
+                        assert!(!request_bytes(request).await?.is_empty());
+                        Ok(async_response(
+                            200,
+                            r#"{"ok":true,"result":{"message_id":62,"chat":{"id":2001}}}"#,
+                        ))
+                    });
+                    Ok(client)
+                }
+            },
+        )
+        .unwrap();
+        // Release both blocked workers if an assertion fails before joining.
+        let (release, release_source) = (release, release_source);
+        wait.recv_timeout(ARCHIVE_WAIT).unwrap();
+        let control = runtime.control();
+        let transport = Transport(control.clone());
+        let status = transport.state();
+        assert_eq!(status.lifecycle.desired, DesiredState::Armed);
+        assert_eq!(status.camera, TrackState::Stopped);
+        assert_eq!(effects.count("replay-open"), 0);
+
+        let client = eventually(|| runtime.hosted_client());
+        assert!(Arc::ptr_eq(&client, &runtime.hosted_client().unwrap()));
+        let _manual_adapter =
+            crate::telegram::service::Adapter::new(control.clone(), client, 0, None)
+                .unwrap()
+                .with_manual_delivery()
+                .unwrap();
+        let confirmed = eventually_within(ARCHIVE_WAIT, || {
+            db.query_row(
+                "SELECT id, confirmed FROM media_jobs WHERE kind = 'preview' AND route = 2001",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .ok()
+            .and_then(|(id, confirmed)| confirmed.then_some(id))
+        });
+        let capture = manual_ticket(
+            &transport,
+            ALICE,
+            ManualCommand::Capture(ManualKind::Snapshot),
+        );
+        let reply = capture.wait(ARCHIVE_WAIT).unwrap();
+        let Ok(ManualReply::Captured(manual)) = reply.result else {
+            panic!("authorized manual capture did not complete");
+        };
+        let Ok(ManualReply::Delivery {
+            attempt, reader, ..
+        }) = manual_call(
+            &transport,
+            ALICE,
+            ManualCommand::BeginDelivery(manual.handle),
+        )
+        else {
+            panic!("manual media could not be attached");
+        };
+        assert_eq!(effects.count("manual-open"), 1);
+        assert_eq!(transport.state().camera, TrackState::Stopped);
+        drop(reader);
+        assert!(matches!(
+            manual_call(
+                &transport,
+                ALICE,
+                ManualCommand::Report(attempt, DeliveryOutcome::Delivered)
+            ),
+            Ok(ManualReply::DeliveryReported(DeliveryOutcome::Delivered))
+        ));
+        assert_eq!(
+            db.query_row("SELECT phase FROM media WHERE id = ?", [media], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap(),
+            "writing"
+        );
+        assert_eq!(prepare().err(), Some(MediaError::State(StorageError::Busy)));
+
+        let stopping = matches!(outcome, Outcome::Cancelled | Outcome::Fatal);
+        let pending_clip = stopping.then(|| {
+            let ticket = manual_ticket(&transport, ALICE, ManualCommand::Capture(ManualKind::Clip));
+            source_wait.recv_timeout(WAIT).unwrap();
+            ticket
+        });
+
+        if outcome == Outcome::Disarmed {
+            transport.intent(Command::Disarm, DesiredState::Disarmed);
+        }
+        if outcome == Outcome::Cancelled {
+            control.request_shutdown();
+        }
+        if outcome == Outcome::Fatal {
+            db.execute("DROP INDEX media_writers", []).unwrap();
+        }
+        if outcome == Outcome::Cancelled {
+            assert!(runtime.hosted_client().is_none());
+            assert_eq!(prepare().err(), Some(MediaError::State(StorageError::Busy)));
+        }
+        release.send(()).unwrap();
+        if stopping {
+            assert_eq!(
+                replay_exited.recv_timeout(ARCHIVE_WAIT),
+                Err(RecvTimeoutError::Disconnected),
+            );
+            assert_eq!(prepare().err(), Some(MediaError::State(StorageError::Busy)));
+            release_source.send(()).unwrap();
+        }
+        drop(pending_clip);
+
+        let original = || {
+            db.query_row(
+                "SELECT m.phase, j.id
+                 FROM media m JOIN media_jobs j ON j.media = m.id
+                 WHERE m.id = ? AND j.kind = 'archive' AND j.route = 2001",
+                [media],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .ok()
+            .and_then(|(phase, job)| (phase == "ready").then_some(job))
+        };
+        let original_job = match outcome {
+            Outcome::Armed | Outcome::Disarmed => {
+                let job = eventually_within(ARCHIVE_WAIT, original);
+                eventually(|| admission.complete().then_some(()));
+                if outcome == Outcome::Armed {
+                    effects.wait("replay-open");
+                    assert_eq!(effects.count("replay-open"), 1);
+                } else {
+                    assert_eq!(transport.state().lifecycle.desired, DesiredState::Disarmed);
+                    assert_eq!(effects.count("replay-open"), 0);
+                }
+                Some(job)
+            }
+            Outcome::Cancelled | Outcome::Fatal => None,
+        };
+        let finish = thread::spawn(move || {
+            if outcome == Outcome::Fatal {
+                runtime.join()
+            } else {
+                runtime.shutdown()
+            }
+        });
+        eventually_within(ARCHIVE_WAIT, || finish.is_finished().then_some(()));
+        let result = finish.join().unwrap();
+        if outcome == Outcome::Fatal {
+            assert!(matches!(result, Err(RuntimeError::Replay(_))));
+            db.execute(&writer_index, []).unwrap();
+        } else {
+            result.unwrap();
+        }
+        if outcome != Outcome::Armed {
+            assert_eq!(effects.count("replay-open"), 0);
+        }
+
+        let original_job = original_job.or_else(original);
+        let mut replay = prepare().unwrap().startup_replay();
+        while replay.progress() != StartupProgress::Complete {
+            replay.advance_durable(|| false).unwrap();
+        }
+        let recovered = original().expect("replay must install the original under its existing ID");
+        if let Some(job) = original_job {
+            assert_eq!(recovered, job);
+        }
+        let count = db
+            .query_row(
+                "SELECT count(*) FROM media_jobs WHERE media_key = ? AND kind = 'archive'",
+                [media],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let settled = db
+            .query_row(
+                "SELECT confirmed FROM media_jobs WHERE id = ?",
+                [confirmed],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap();
+        assert!(settled);
+        archived_file(&fixture, part, false);
     }
 }

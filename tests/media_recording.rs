@@ -1654,12 +1654,75 @@ fn extend_last_video_sample(path: &std::path::Path) {
     file.sync_all().unwrap();
 }
 
+fn stage_archive_prefix(
+    settings: &Settings,
+    producer: &nas_surveillance::storage::MediaProducer<'_>,
+    interrupted: bool,
+) -> nas_surveillance::storage::RecordingAllocation {
+    use nas_surveillance::{
+        recording::ArchiveStageRequest,
+        storage::{RecordingLimits, RecordingStart},
+    };
+
+    let (mut core, Some(MediaEffect::Acquire(session))) =
+        Orchestrator::new(DesiredState::Armed, &[])
+    else {
+        panic!("expected acquisition");
+    };
+    let capture = Capture::new(settings)
+        .start_synthetic(SyntheticInput::default())
+        .unwrap();
+    let mut monitor = RecordingMonitor::new(session, capture, settings);
+    core.complete_media(MediaCompletion::Acquisition(
+        session,
+        EffectOutcome::Succeeded,
+    ));
+    let Some(MediaEffect::StartRecording(recording)) = core.start_recording() else {
+        panic!("expected recording start");
+    };
+    let mut stager = PartStager::start_archive(
+        recording,
+        &monitor,
+        Duration::ZERO,
+        producer,
+        ArchiveStageRequest {
+            start: RecordingStart::Incident {
+                triggered_at_ms: 100,
+            },
+            limits: RecordingLimits {
+                source: 2 * 1024 * 1024,
+                output: 2 * 1024 * 1024,
+                journal_fragments: 256 * 1024,
+                journal_terminal: 256,
+            },
+            now_ms: 100,
+            queue_slots: 256,
+        },
+    )
+    .unwrap();
+    let allocation = stager.archive_allocation().unwrap();
+    let endpoint = seconds(2.5);
+    poll_until(&mut monitor, |monitor, _| {
+        assert_eq!(stager.collect(monitor, endpoint).unwrap(), None);
+        stager.ready_to_seal()
+    });
+    if interrupted {
+        // Draining without a seal simulates interrupted staging. The
+        // complete committed prefix remains available after reopen.
+        drop(stager);
+    } else {
+        assert_eq!(stager.seal_archive(None).unwrap(), allocation);
+    }
+    monitor.stop_capture().unwrap();
+    allocation
+}
+
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
 fn archive_handoff_decodes_sealed_av_and_reopened_interrupted_video() {
     use nas_surveillance::{
-        recording::{ArchivePublication, ArchiveStageRequest, publish_archive},
-        storage::{MediaError, MediaProducer, MediaStorage, RecordingLimits, RecordingStart},
+        recording::{ArchivePublication, publish_archive},
+        storage::{MediaError, MediaProducer, MediaStorage},
     };
     use std::sync::Mutex;
 
@@ -1689,56 +1752,7 @@ fn archive_handoff_decodes_sealed_av_and_reopened_interrupted_video() {
         let settings = configuration("1");
         let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
         let producer = MediaProducer::new(&storage);
-        let (mut core, Some(MediaEffect::Acquire(session))) =
-            Orchestrator::new(DesiredState::Armed, &[])
-        else {
-            panic!("expected acquisition");
-        };
-        let capture = Capture::new(&settings)
-            .start_synthetic(SyntheticInput::default())
-            .unwrap();
-        let mut monitor = RecordingMonitor::new(session, capture, &settings);
-        core.complete_media(MediaCompletion::Acquisition(
-            session,
-            EffectOutcome::Succeeded,
-        ));
-        let Some(MediaEffect::StartRecording(recording)) = core.start_recording() else {
-            panic!("expected recording start");
-        };
-        let mut stager = PartStager::start_archive(
-            recording,
-            &monitor,
-            Duration::ZERO,
-            &producer,
-            ArchiveStageRequest {
-                start: RecordingStart::Incident {
-                    triggered_at_ms: 100,
-                },
-                limits: RecordingLimits {
-                    source: 2 * 1024 * 1024,
-                    output: 2 * 1024 * 1024,
-                    journal_fragments: 256 * 1024,
-                    journal_terminal: 256,
-                },
-                now_ms: 100,
-                queue_slots: 256,
-            },
-        )
-        .unwrap();
-        let allocation = stager.archive_allocation().unwrap();
-        let endpoint = seconds(2.5);
-        poll_until(&mut monitor, |monitor, _| {
-            assert_eq!(stager.collect(monitor, endpoint).unwrap(), None);
-            stager.ready_to_seal()
-        });
-        if interrupted {
-            // Draining without a seal simulates interrupted staging. The
-            // complete committed prefix remains available after reopen.
-            drop(stager);
-        } else {
-            assert_eq!(stager.seal_archive(None).unwrap(), allocation);
-        }
-        monitor.stop_capture().unwrap();
+        let allocation = stage_archive_prefix(&settings, &producer, interrupted);
         assert_eq!(
             producer.publish(allocation.media, 200, &[]),
             Err(MediaError::Unavailable)
@@ -2000,4 +2014,259 @@ fn archive_handoff_decodes_sealed_av_and_reopened_interrupted_video() {
             std::io::copy(&mut preparation.source().unwrap(), &mut std::io::sink()).unwrap();
         assert_eq!(bytes, fs::metadata(path).unwrap().len());
     }
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn archive_startup_retries_the_same_replacement_after_headroom_returns() {
+    use nas_surveillance::{
+        delivery::{
+            DeliveryAdapter, DeliveryLoop, DeliveryNotice, Dispatch, NoticeOutcome, Operation,
+            PartRequest, PayloadError, PayloadIo, PreparedPart, PreparedReader, SendOutcome,
+            SourceReader,
+        },
+        storage::{
+            MediaError, MediaProducer, MediaStorage, PreviewRecovery, RecoveryFailure,
+            RecoveryTransition, StartupProgress, StorageError, StoragePreflight,
+        },
+    };
+    use std::{
+        mem::MaybeUninit,
+        os::{fd::AsRawFd, unix::fs::MetadataExt},
+        sync::Mutex,
+    };
+
+    struct HeldRoute;
+
+    impl PayloadIo for HeldRoute {
+        fn read(&mut self, _: &mut [u8], _: &Operation) -> std::io::Result<usize> {
+            unreachable!()
+        }
+
+        fn seek(&mut self, _: std::io::SeekFrom, _: &Operation) -> std::io::Result<u64> {
+            unreachable!()
+        }
+    }
+
+    impl DeliveryAdapter for HeldRoute {
+        type Payload = Self;
+
+        fn prepare(
+            &self,
+            _: SourceReader<'_>,
+            _: PartRequest,
+            _: u64,
+            _: &Operation,
+        ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
+            panic!("the unresolved preview holds the route")
+        }
+
+        fn send(
+            &self,
+            _: &mut Dispatch<PreparedReader<Self::Payload>>,
+            _: &Operation,
+        ) -> SendOutcome {
+            panic!("the unresolved preview holds the route")
+        }
+
+        fn notify(&self, _: DeliveryNotice, _: &Operation) -> NoticeOutcome {
+            panic!("no delivery notice is due")
+        }
+    }
+
+    fn available(directory: &fs::File) -> u64 {
+        let mut stat = MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: The directory descriptor and output buffer are live.
+        assert_eq!(
+            unsafe { libc::fstatvfs(directory.as_raw_fd(), stat.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: fstatvfs succeeded.
+        let stat = unsafe { stat.assume_init() };
+        stat.f_frsize * stat.f_bavail
+    }
+
+    let fixture = Archive::new();
+    let scratch = fixture.0.join("scratch");
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+    let archive_path = fixture.0.join("recordings");
+    let state_path = fixture.0.join("state");
+    let spool_path = fixture.0.join("spool");
+    let config = |floor: &str| {
+        settings(&[
+            ("/data/recordings", archive_path.to_str().unwrap()),
+            ("/data/state", state_path.to_str().unwrap()),
+            ("/data/spool", spool_path.to_str().unwrap()),
+            ("/run/surveillance/scratch", scratch.to_str().unwrap()),
+            ("10000000000", floor),
+            ("enabled = true", "enabled = false"),
+        ])
+    };
+    let settings = config("1");
+    let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+    let allocation = stage_archive_prefix(&settings, &MediaProducer::new(&storage), true);
+    let output = archive_path.join("media-1.output");
+    let ready = archive_path.join(allocation.part.archive_name());
+    drop(storage);
+
+    // Model an interrupted output write with synced credit on the old inode.
+    fs::write(&output, [0x5a; 128 * 1024]).unwrap();
+    let old_output = fs::File::open(&output).unwrap();
+    old_output.sync_all().unwrap();
+    let placed = old_output.metadata().unwrap().blocks() * 512;
+    assert!(placed > 0);
+    drop(old_output);
+    let db = rusqlite::Connection::open(state_path.join("surveillance.db")).unwrap();
+    db.execute(
+        "UPDATE media SET handoff_pending = 2, handoff_guard_generation = output_generation,
+                          handoff_output_placed = ?",
+        [placed],
+    )
+    .unwrap();
+    let saved = || {
+        db.query_row(
+            "SELECT id, source_identity, journal_identity, prefix_digest, source_bytes,
+                journal_fragment_bytes + journal_terminal_bytes, output_bytes
+         FROM media WHERE phase = 'writing'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, u64>(4)?,
+                    row.get::<_, u64>(5)?,
+                    row.get::<_, u64>(6)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let original = saved();
+    let reserved = original.4 + original.5 + original.6;
+    let replacement = || {
+        db.query_row(
+            "SELECT replacement_attempt, output_identity IS NULL, handoff_output_placed,
+                (SELECT bytes FROM media_usage WHERE spool = 0), (SELECT count(*) FROM media_jobs),
+                (SELECT count(*) FROM recording_conflicts)
+         FROM media",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, u8>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, u64>(3)?,
+                    row.get::<_, u64>(4)?,
+                    row.get::<_, u64>(5)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+
+    // Consume a bounded amount in the fixture's filesystem. Set a floor
+    // between its constrained and released availability.
+    let directory = fs::File::open(&archive_path).unwrap();
+    let filler = fixture.0.join("reserved-blocks");
+    let file = fs::File::create(&filler).unwrap();
+    // SAFETY: The descriptor is writable and the bounded range starts at zero.
+    assert_eq!(
+        unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, 64 * 1024 * 1024) },
+        0
+    );
+    file.sync_all().unwrap();
+    drop(file);
+    let floor = available(&directory) + 32 * 1024 * 1024;
+    let pressure = config(&floor.to_string());
+    let prepare =
+        || MediaStorage::prepare(&pressure, StoragePreflight::check(&pressure).unwrap()).unwrap();
+    let mut startup = prepare().startup_replay();
+    while startup.progress() != StartupProgress::Complete {
+        startup
+            .advance(|| false, |_, _| PreviewRecovery::Recoverable)
+            .unwrap();
+    }
+    let storage = startup.delivery_storage().unwrap();
+    {
+        let store = storage.lock().unwrap();
+        assert_eq!(store.writers_after(None).unwrap(), [allocation.media]);
+        assert_eq!(
+            store.recovery_failures(),
+            [RecoveryFailure {
+                media: allocation.media,
+                transition: RecoveryTransition::Recording,
+                error: MediaError::Pressure,
+            }]
+        );
+    }
+    assert!(!output.exists());
+    assert!(!ready.exists());
+    assert_eq!(saved(), original);
+    assert_eq!(replacement(), (1, true, 0, reserved, 0, 0));
+
+    let scheduler = DeliveryLoop::new(storage.clone(), HeldRoute).unwrap();
+    let handle = scheduler.handle();
+    let delivery = thread::spawn(move || scheduler.run());
+    let release = fs::remove_file(filler);
+    handle.wake();
+    let deadline = Instant::now() + seconds(12.0);
+    let published = loop {
+        let state = storage.lock().unwrap().recording_state(allocation.media);
+        match state {
+            Ok(Some(state)) if state.published_ms.is_some() => break true,
+            Ok(Some(_)) | Err(MediaError::State(StorageError::Busy))
+                if Instant::now() < deadline => {}
+            _ => break false,
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    handle.stop();
+    delivery.join().unwrap().unwrap();
+    release.unwrap();
+    assert!(available(&directory) > floor + reserved);
+    assert!(published, "archive retry did not settle");
+    assert!(!decode_frames(&ready).is_empty());
+    let mut store = storage.lock().unwrap();
+    assert!(store.recovery_failures().is_empty());
+    assert_eq!(
+        store
+            .recording_state(allocation.media)
+            .unwrap()
+            .unwrap()
+            .allocation,
+        allocation
+    );
+    store.fail_preview(allocation.part.incident).unwrap();
+    let jobs = store.automatic_jobs_after(allocation.media, None).unwrap();
+    assert_eq!(jobs.len(), 1);
+    let (outcomes, jobs_count, conflicts): (u64, u64, u64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM recording_outcomes), (SELECT count(*) FROM media_jobs),
+                (SELECT count(*) FROM recording_conflicts)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((outcomes, jobs_count, conflicts), (1, 1, 0));
+    drop(store);
+    drop(storage);
+    drop(startup);
+    drop(db);
+
+    let mut startup = prepare().startup_replay();
+    while startup.progress() != StartupProgress::Complete {
+        startup
+            .advance(|| false, |_, _| PreviewRecovery::Recoverable)
+            .unwrap();
+    }
+    let storage = startup.delivery_storage().unwrap();
+    let store = storage.lock().unwrap();
+    assert_eq!(
+        store.automatic_jobs_after(allocation.media, None).unwrap(),
+        jobs
+    );
+    assert!(store.recovery_failures().is_empty());
 }

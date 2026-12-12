@@ -1,7 +1,10 @@
 use std::{
     fs::File,
     io,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -12,11 +15,11 @@ use crate::{
 };
 
 use super::{
-    Admission, Control, Coordinator, ReplyPort, Request, RequestTicket, Signals,
+    Admission, Control, Coordinator, QueuedNotice, ReplyPort, Request, RequestTicket, Signals,
     workers::{PublicationOperation, StorageOperation},
 };
 
-const EVENT_NOTICES: usize = 32;
+pub(super) const EVENT_NOTICES: usize = 32;
 const DELIVERY_ATTEMPTS: usize = 16;
 const HANDLE_LIFETIME: Duration = Duration::from_secs(60);
 
@@ -187,18 +190,34 @@ impl Control {
         &self,
         verified_destination: Option<RouteId>,
     ) -> Option<EventNotification> {
-        let route = verified_destination?;
+        self.dequeue_event_notice(verified_destination?)
+            .map(|(entry, _)| entry.value)
+    }
+
+    pub(crate) fn take_event_notice(&self, route: RouteId) -> Option<super::NoticeHandoff> {
+        let (entry, queue) = self.dequeue_event_notice(route)?;
+        Some(super::NoticeHandoff {
+            notice: super::AutomaticNotice::Event(entry.value),
+            queue,
+            order: entry.order,
+        })
+    }
+
+    fn dequeue_event_notice(
+        &self,
+        route: RouteId,
+    ) -> Option<(QueuedNotice<EventNotification>, Arc<()>)> {
         if self.signals.shutdown.load(Ordering::Acquire) {
             return None;
         }
-        self.signals
-            .notices
-            .lock()
-            .unwrap()
+        let mut notices = self.signals.notices.lock().unwrap();
+        let destination = notices
             .iter_mut()
-            .find(|destination| destination.route == route)?
-            .events
-            .pop_front()
+            .find(|destination| destination.route == route)?;
+        Some((
+            destination.events.pop_front()?,
+            destination.identity.clone(),
+        ))
     }
 }
 
@@ -227,10 +246,7 @@ pub(super) struct EventUpdate {
 impl Signals {
     pub(super) fn notify_event(&self, event: EventUpdate) {
         for destination in &mut *self.notices.lock().unwrap() {
-            if destination.events.len() == EVENT_NOTICES {
-                destination.events.pop_front();
-            }
-            destination.events.push_back(EventNotification {
+            let entry = destination.stamp(EventNotification {
                 destination: destination.route,
                 ready: event.ready.kind,
                 event: self.event_handles.summary(
@@ -239,6 +255,7 @@ impl Signals {
                     event.availability,
                 ),
             });
+            destination.queue_event(entry);
         }
     }
 }
@@ -385,7 +402,7 @@ impl Coordinator<'_> {
         let route = route.ok_or(Denial::MissingRoute)?;
         if route.0 == 0 {
             Err(Denial::InvalidRoute)
-        } else if self.settings.delivery_routes().contains(&route) {
+        } else if self.signals.allows_automatic_delivery(route) {
             Ok(route)
         } else {
             Err(Denial::Unauthorized)

@@ -268,6 +268,7 @@ pub struct Orchestrator<'a> {
     stop_after_start: bool,
     restart_after_finalize: bool,
     shutting_down: bool,
+    surveillance_admitted: bool,
     lost_session: Option<SessionId>,
     retries: usize,
     operation: u64,
@@ -279,6 +280,14 @@ impl<'a> Orchestrator<'a> {
     pub fn new(
         restored: DesiredState,
         allowed_origins: &'a [(ActorId, RouteId)],
+    ) -> (Self, Option<MediaEffect>) {
+        Self::with_admission(restored, allowed_origins, true)
+    }
+
+    pub(crate) fn with_admission(
+        restored: DesiredState,
+        allowed_origins: &'a [(ActorId, RouteId)],
+        surveillance_admitted: bool,
     ) -> (Self, Option<MediaEffect>) {
         let mut core = Self {
             allowed_origins,
@@ -293,6 +302,7 @@ impl<'a> Orchestrator<'a> {
             stop_after_start: false,
             restart_after_finalize: false,
             shutting_down: false,
+            surveillance_admitted,
             lost_session: None,
             retries: 0,
             operation: 0,
@@ -455,15 +465,18 @@ impl<'a> Orchestrator<'a> {
 
     /// Reevaluate rejected admission in the same armed, ready and active session.
     pub fn recording_capacity_available(&mut self, session: SessionId) -> Option<MediaEffect> {
-        if self.wants_media()
-            && matches!(self.media, MediaState::Ready(current) if current == session)
-            && self.detector_active
-            && self.deferred_admission
-        {
+        if self.recording_admission_deferred(session) {
             self.start_recording()
         } else {
             None
         }
+    }
+
+    pub(crate) fn recording_admission_deferred(&self, session: SessionId) -> bool {
+        self.wants_media()
+            && matches!(self.media, MediaState::Ready(current) if current == session)
+            && self.detector_active
+            && self.deferred_admission
     }
 
     /// Apply a report only to its matching session or in-flight operation.
@@ -634,8 +647,17 @@ impl<'a> Orchestrator<'a> {
         MediaEffect::Acquire(session)
     }
 
+    pub(crate) fn surveillance_admitted(&self) -> bool {
+        self.surveillance_admitted
+    }
+
+    pub(crate) fn admit_surveillance(&mut self) -> Option<MediaEffect> {
+        self.surveillance_admitted = true;
+        self.resume_if_armed()
+    }
+
     fn wants_media(&self) -> bool {
-        !self.shutting_down && self.desired == DesiredState::Armed
+        self.surveillance_admitted && !self.shutting_down && self.desired == DesiredState::Armed
     }
 
     fn resume_if_armed(&mut self) -> Option<MediaEffect> {

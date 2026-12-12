@@ -1,4 +1,4 @@
-//! Hosted Telegram Bot API transport and control input adapter.
+//! Hosted Telegram Bot API protocol, transport and control input adapter.
 //!
 //! Core policy owns authorization, delivery policy, and receipt reconciliation.
 
@@ -8,11 +8,23 @@ pub mod service;
 use std::{
     fmt,
     fs::File,
+    future::poll_fn,
     io::{self, Read, Seek, Take},
     marker::PhantomData,
-    time::Duration,
+    net::{IpAddr, SocketAddr},
+    pin::{Pin, pin},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+    thread,
+    time::{Duration, Instant},
 };
 
+use bytes::Bytes;
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use reqwest::blocking::{
     Client,
     multipart::{Form, Part},
@@ -22,15 +34,31 @@ use serde::{
     de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use serde_json::{Value, json};
+use tokio::{runtime::Runtime, sync::mpsc};
 
-use crate::config::{BotToken, Settings};
+use crate::{
+    config::{BotToken, Settings},
+    delivery::{Dispatch, Operation, PayloadIo, PreparedReader},
+    orchestrator::RouteId,
+    storage::{DeliveryRoutePolicy, MediaStorage},
+};
+
+mod automatic;
+mod verification;
+pub use automatic::HostedDelivery;
+use verification::PrivateChatVerification;
+pub use verification::{DeliveryVerifier, PrivateChatProof, VerificationStatus};
 
 const ORIGIN: &str = "https://api.telegram.org";
 const MAX_POLL_SECONDS: u32 = 50;
 const POLL_HEADROOM_SECONDS: u32 = 5;
 const MAX_UPDATES: usize = 100;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+const GET_CHAT_TIMEOUT: Duration = Duration::from_secs(5);
 const PHOTO_MAX_BYTES: u64 = 10_000_000;
+const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
+const VIDEO_FILENAME: &str = "video.mp4";
+const VIDEO_MIME: &str = "video/mp4";
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -214,6 +242,8 @@ pub struct Receipt {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    /// Cancellation or expiry stopped the send before HTTP dispatch.
+    NotStarted,
     RateLimited {
         retry_after: Duration,
     },
@@ -230,11 +260,13 @@ pub enum Failure {
     InvalidOffset,
     InvalidPollWait,
     InvalidPollLimit,
+    InvalidLookupRoute,
     InvalidMedia,
     MediaSize,
     Connect,
     Exchange,
     Rejected,
+    BotBlocked,
     /// Telegram accepted the send and has yet to assign a message ID.
     PendingMessage,
     InvalidResponse,
@@ -244,6 +276,7 @@ pub enum Failure {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotStarted => write!(formatter, "Telegram send stopped before dispatch"),
             Self::RateLimited { retry_after } => {
                 write!(
                     formatter,
@@ -264,15 +297,30 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[cfg(test)]
+pub(crate) enum ManualDeliveryEvent {
+    Attempt(std::sync::Weak<crate::service::ManualRead>),
+    ProducerFinishing,
+    JobFinished,
+}
+
 pub struct BotClient {
     http: Box<dyn Http>,
+    send_http: SendHttp,
+    delivery_policy: DeliveryRoutePolicy,
+    verification: PrivateChatVerification,
     video_max_bytes: u64,
     send_timeout: Duration,
+    #[cfg(test)]
+    pub(crate) manual_delivery_probe: Option<Box<dyn Fn(ManualDeliveryEvent) + Send + Sync>>,
 }
 
 impl BotClient {
-    /// Construct a reusable client using validated startup configuration.
-    pub fn new(token: &BotToken, settings: &Settings) -> Result<Self, Error> {
+    /// Construct a reusable client after storage workspace recovery succeeds.
+    pub fn new(token: &BotToken, settings: &Settings, store: &MediaStorage) -> Result<Self, Error> {
+        if !store.transfer_spool().is_ready() {
+            return Err(Error::Terminal(Failure::RequestSetup));
+        }
         let client = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -281,17 +329,56 @@ impl BotClient {
             .no_proxy()
             // Avoid the HTTP backend's stale pooled-connection retry path.
             .pool_max_idle_per_host(0)
+            .dns_resolver(Arc::new(HostedResolver::default()))
             .build()
             .map_err(|_| Error::Terminal(Failure::RequestSetup))?;
+        let base = format!("{ORIGIN}/bot{}", token.expose());
+        let send_http = SendHttp::new(base.clone(), HostedResolver::default())?;
+        Ok(Self::with_http(
+            Box::new(HostedHttp { client, base }),
+            send_http,
+            settings,
+            store.delivery_route_policy(),
+        ))
+    }
+
+    fn with_http(
+        http: Box<dyn Http>,
+        send_http: SendHttp,
+        settings: &Settings,
+        delivery_policy: DeliveryRoutePolicy,
+    ) -> Self {
         let delivery = settings.delivery();
-        Ok(Self {
-            http: Box::new(HostedHttp {
-                client,
-                base: format!("{ORIGIN}/bot{}", token.expose()),
-            }),
+        Self {
+            http,
+            send_http,
+            delivery_policy,
+            verification: PrivateChatVerification::default(),
             video_max_bytes: delivery.video_max_bytes,
             send_timeout: Duration::from_secs(delivery.attempt_timeout_seconds.into()),
-        })
+            #[cfg(test)]
+            manual_delivery_probe: None,
+        }
+    }
+
+    /// Verify one configured delivery route with a single hosted lookup.
+    pub fn get_chat(&self, route: RouteId) -> Result<PrivateChatProof, Error> {
+        let chat_id = delivery_chat(route)
+            .filter(|_| self.delivery_policy.allows(route))
+            .ok_or(Error::Terminal(Failure::InvalidLookupRoute))?;
+        let chat: Object<ChatFullInfo> = self.call(
+            Method::GetChat,
+            RequestBody::Json(json!({ "chat_id": chat_id })),
+            GET_CHAT_TIMEOUT,
+        )?;
+        let chat = chat.into_inner();
+        if chat.id != chat_id || chat.kind != "private" {
+            return Err(Error::Terminal(Failure::Rejected));
+        }
+        if !self.delivery_policy.allows(route) {
+            return Err(Error::Terminal(Failure::InvalidLookupRoute));
+        }
+        Ok(self.verification.proof(route))
     }
 
     /// Poll at the next unacknowledged offset with a wait of 0–50 seconds and
@@ -346,10 +433,7 @@ impl BotClient {
         text: &str,
         buttons: &[&[InlineButton<'_>]],
     ) -> Result<Receipt, Error> {
-        let mut body = json!({ "chat_id": chat_id, "text": text });
-        if !buttons.is_empty() {
-            body["reply_markup"] = json!({ "inline_keyboard": buttons });
-        }
+        let body = message_body(chat_id, text, buttons);
         self.send_to(Method::SendMessage, chat_id, RequestBody::Json(body))
     }
 
@@ -374,19 +458,10 @@ impl BotClient {
         file: File,
         options: VideoOptions<'_>,
     ) -> Result<Receipt, Error> {
-        let part = media_part(file, self.video_max_bytes, "video.mp4", "video/mp4")?;
-        let mut form = media_form(chat_id, options.caption);
-        for (field, value) in [
-            ("duration", options.duration_seconds),
-            ("width", options.width),
-            ("height", options.height),
-        ] {
-            if let Some(value) = value {
-                form = form.text(field, value.to_string());
-            }
-        }
-        if let Some(streaming) = options.supports_streaming {
-            form = form.text("supports_streaming", streaming.to_string());
+        let part = media_part(file, self.video_max_bytes, VIDEO_FILENAME, VIDEO_MIME)?;
+        let mut form = Form::new();
+        for (name, value) in video_fields(chat_id, options) {
+            form = form.text(name, value);
         }
         self.send_to(
             Method::SendVideo,
@@ -395,24 +470,159 @@ impl BotClient {
         )
     }
 
+    /// Send text within the caller's existing attempt deadline.
+    pub fn send_message_cancellable(
+        &self,
+        chat_id: ChatId,
+        text: &str,
+        buttons: &[&[InlineButton<'_>]],
+        operation: &Operation,
+    ) -> Result<Receipt, Error> {
+        check_before_send(operation)?;
+        let method = Method::SendMessage;
+        let runtime = send_runtime()?;
+        let body = message_body(chat_id, text, buttons);
+        let outcome =
+            runtime.block_on(
+                self.send_http
+                    .send(method, chat_id, operation, |request| request.json(&body)),
+            );
+        drop(runtime);
+        outcome.and_then(|receipt| {
+            operation
+                .check()
+                .map_err(|_| method.unconfirmed(Failure::Exchange))?;
+            Ok(receipt)
+        })
+    }
+
+    /// Stream one verified dispatch under its scheduler operation. The caller
+    /// retains ownership of the dispatch and its source lease.
+    pub fn send_video_cancellable<P: PayloadIo + Send>(
+        &self,
+        dispatch: &mut Dispatch<PreparedReader<P>>,
+        options: VideoOptions<'_>,
+        operation: &Operation,
+    ) -> Result<Receipt, Error> {
+        let chat_id = ChatId(
+            i64::try_from(dispatch.route().0)
+                .map_err(|_| Error::Terminal(Failure::RequestSetup))?,
+        );
+        self.send_video_stream(
+            chat_id,
+            dispatch.byte_len(),
+            options,
+            operation,
+            |read_operation| {
+                dispatch.bind_send_reader(read_operation);
+                dispatch
+            },
+        )
+    }
+
+    fn send_video_stream<R: Read + Send>(
+        &self,
+        chat_id: ChatId,
+        bytes: u64,
+        options: VideoOptions<'_>,
+        operation: &Operation,
+        bind_reader: impl FnOnce(Arc<Operation>) -> R,
+    ) -> Result<Receipt, Error> {
+        self.send_media_stream(
+            chat_id,
+            bytes,
+            StreamMedia::Video(options),
+            operation,
+            bind_reader,
+        )
+    }
+
+    fn send_media_stream<R: Read + Send>(
+        &self,
+        chat_id: ChatId,
+        bytes: u64,
+        media: StreamMedia<'_>,
+        operation: &Operation,
+        bind_reader: impl FnOnce(Arc<Operation>) -> R,
+    ) -> Result<Receipt, Error> {
+        check_before_send(operation)?;
+        let (method, field, filename, mime, max_bytes, fields) = match media {
+            StreamMedia::Photo => (
+                Method::SendPhoto,
+                "photo",
+                "photo.jpg",
+                "image/jpeg",
+                PHOTO_MAX_BYTES,
+                vec![("chat_id", chat_id.0.to_string())],
+            ),
+            StreamMedia::Video(options) => (
+                Method::SendVideo,
+                "video",
+                VIDEO_FILENAME,
+                VIDEO_MIME,
+                self.video_max_bytes,
+                video_fields(chat_id, options),
+            ),
+        };
+        if bytes == 0 || bytes > max_bytes {
+            return Err(Error::Terminal(Failure::MediaSize));
+        }
+        let (sender, receiver) = mpsc::channel(1);
+        let drained = Arc::new(AtomicBool::new(false));
+        let body = UploadBody {
+            receiver,
+            remaining: bytes,
+            drained: drained.clone(),
+        };
+        let part = reqwest::multipart::Part::stream_with_length(reqwest::Body::wrap(body), bytes)
+            .file_name(filename)
+            .mime_str(mime)
+            .map_err(|_| Error::Terminal(Failure::RequestSetup))?;
+        let mut form = reqwest::multipart::Form::new();
+        for (name, value) in fields {
+            form = form.text(name, value);
+        }
+        let form = form.part(field, part);
+        let runtime = send_runtime()?;
+        let read_operation = operation.send_reader_operation();
+        let reader = bind_reader(read_operation.clone());
+        thread::scope(|scope| {
+            check_before_send(operation)?;
+            thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    produce_upload(reader, bytes, sender, &read_operation);
+                    #[cfg(test)]
+                    if let Some(probe) = &self.manual_delivery_probe {
+                        probe(ManualDeliveryEvent::ProducerFinishing);
+                    }
+                })
+                .map_err(|_| Error::Terminal(Failure::RequestSetup))?;
+            let outcome =
+                runtime.block_on(self.send_http.send(method, chat_id, operation, |request| {
+                    request.multipart(form)
+                }));
+            read_operation.cancel();
+            // Drop the HTTP connection tasks as well as the request future.
+            // This closes the body receiver before the scope joins the producer.
+            drop(runtime);
+            outcome
+        })
+        .and_then(|receipt| {
+            if operation.is_cancelled() || !drained.load(Ordering::Acquire) {
+                Err(method.unconfirmed(Failure::Exchange))
+            } else {
+                Ok(receipt)
+            }
+        })
+    }
+
     fn send_to(
         &self,
         method: Method,
         chat_id: ChatId,
         body: RequestBody,
     ) -> Result<Receipt, Error> {
-        let result: Object<SentMessage> = self.call(method, body, self.send_timeout)?;
-        let result = result.into_inner();
-        if result.chat.into_inner().id != chat_id || result.message_id < 0 {
-            return Err(Error::Ambiguous(Failure::InvalidResponse));
-        }
-        if result.message_id == 0 {
-            return Err(Error::Ambiguous(Failure::PendingMessage));
-        }
-        Ok(Receipt {
-            chat_id,
-            message_id: result.message_id,
-        })
+        receipt(chat_id, self.call(method, body, self.send_timeout)?)
     }
 
     fn call<T: DeserializeOwned>(
@@ -424,11 +634,7 @@ impl BotClient {
         let response = self
             .http
             .post(method, body, timeout)
-            .map_err(|failure| match failure {
-                Failure::RequestSetup => Error::Terminal(failure),
-                Failure::Connect => Error::Retryable(failure),
-                _ => method.unconfirmed(failure),
-            })?;
+            .map_err(|failure| method.exchange_error(failure))?;
         let mut bytes = Vec::new();
         response
             .body
@@ -442,8 +648,14 @@ impl BotClient {
     }
 }
 
+enum StreamMedia<'a> {
+    Photo,
+    Video(VideoOptions<'a>),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Method {
+    GetChat,
     GetUpdates,
     AnswerCallbackQuery,
     SendMessage,
@@ -454,6 +666,7 @@ enum Method {
 impl Method {
     fn name(self) -> &'static str {
         match self {
+            Self::GetChat => "getChat",
             Self::GetUpdates => "getUpdates",
             Self::AnswerCallbackQuery => "answerCallbackQuery",
             Self::SendMessage => "sendMessage",
@@ -463,10 +676,20 @@ impl Method {
     }
 
     fn unconfirmed(self, failure: Failure) -> Error {
-        if self == Self::GetUpdates {
-            Error::Retryable(failure)
-        } else {
-            Error::Ambiguous(failure)
+        match (self, failure) {
+            (Self::GetUpdates, _) | (Self::GetChat, Failure::Exchange | Failure::Rejected) => {
+                Error::Retryable(failure)
+            }
+            (Self::GetChat, _) => Error::Terminal(failure),
+            _ => Error::Ambiguous(failure),
+        }
+    }
+
+    fn exchange_error(self, failure: Failure) -> Error {
+        match failure {
+            Failure::RequestSetup => Error::Terminal(failure),
+            Failure::Connect => Error::Retryable(failure),
+            _ => self.unconfirmed(failure),
         }
     }
 }
@@ -526,12 +749,303 @@ impl Http for HostedHttp {
     }
 }
 
+struct SendHttp {
+    client: reqwest::Client,
+    base: String,
+    #[cfg(test)]
+    exchange: Option<Box<TestExchange>>,
+}
+
+#[cfg(test)]
+type TestExchange = dyn Fn(
+        reqwest::Request,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<reqwest::Response, Failure>>>>
+    + Send
+    + Sync;
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestLookup {
+    command: fn() -> Command,
+    spawned: std::sync::mpsc::Sender<u32>,
+}
+
+impl SendHttp {
+    fn new(base: String, resolver: HostedResolver) -> Result<Self, Error> {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .referer(false)
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .dns_resolver(resolver)
+            .build()
+            .map_err(|_| Error::Terminal(Failure::RequestSetup))?;
+        Ok(Self {
+            client,
+            base,
+            #[cfg(test)]
+            exchange: None,
+        })
+    }
+
+    async fn execute(&self, request: reqwest::Request) -> Result<reqwest::Response, Failure> {
+        #[cfg(test)]
+        if let Some(exchange) = &self.exchange {
+            return exchange(request).await;
+        }
+        self.client.execute(request).await.map_err(|error| {
+            if error.is_connect() {
+                Failure::Connect
+            } else {
+                Failure::Exchange
+            }
+        })
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        chat_id: ChatId,
+        operation: &Operation,
+        configure: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<Receipt, Error> {
+        // Pooling is disabled, so the connector resolves on this exchange's
+        // task before it can send anything to the fixed hostname.
+        let resolved = Arc::new(AtomicBool::new(false));
+        let request = configure(self.client.post(format!("{}/{}", self.base, method.name())))
+            .timeout(
+                operation
+                    .deadline()
+                    .saturating_duration_since(Instant::now()),
+            )
+            .build()
+            .map_err(|_| Error::Terminal(Failure::RequestSetup))?;
+        check_before_send(operation)?;
+        let mut cancelled = pin!(operation.cancelled());
+        let mut exchange = pin!(async {
+            #[cfg(test)]
+            if self.exchange.is_some() {
+                resolved.store(true, Ordering::Release);
+            }
+            let mut response = HOST_RESOLVED
+                .scope(resolved.clone(), self.execute(request))
+                .await
+                .map_err(|failure| method.exchange_error(failure))?;
+            let status = response.status().as_u16();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| method.unconfirmed(Failure::Exchange))?
+            {
+                if chunk.len() > MAX_RESPONSE_BYTES as usize - bytes.len() {
+                    return Err(method.unconfirmed(Failure::ResponseTooLarge));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            receipt(chat_id, decode_response(method, status, &bytes)?)
+        });
+        let interrupted = || {
+            if resolved.load(Ordering::Acquire) {
+                method.unconfirmed(Failure::Exchange)
+            } else {
+                Error::NotStarted
+            }
+        };
+        poll_fn(|cx| {
+            if cancelled.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(interrupted()));
+            }
+            match exchange.as_mut().poll(cx) {
+                Poll::Ready(_) if operation.is_cancelled() => Poll::Ready(Err(interrupted())),
+                result => result,
+            }
+        })
+        .await
+    }
+}
+
+tokio::task_local! {
+    static HOST_RESOLVED: Arc<AtomicBool>;
+}
+
+#[derive(Default)]
+struct HostedResolver {
+    #[cfg(test)]
+    lookup: Option<TestLookup>,
+}
+
+impl reqwest::dns::Resolve for HostedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let mut command = Command::new("getent");
+        command.args(["ahosts", name.as_str()]);
+        let resolved = HOST_RESOLVED.try_with(Arc::clone).ok();
+        #[cfg(test)]
+        let lookup = self.lookup.clone();
+        Box::pin(async move {
+            #[cfg(test)]
+            if let Some(lookup) = &lookup {
+                command = (lookup.command)();
+            }
+            // System NSS can block inside getaddrinfo. Run it in an owned
+            // process so dropping the exchange can stop and reap the lookup.
+            let mut child = LookupChild(
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            );
+            #[cfg(test)]
+            if let Some(lookup) = &lookup {
+                lookup.spawned.send(child.0.id()).unwrap();
+            }
+            let stdout = child.0.stdout.take().unwrap();
+            let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(stdout.into())?;
+            let mut output = Vec::new();
+            let mut buffer = [0; 1024];
+            loop {
+                let count = pipe
+                    .readable()
+                    .await
+                    .and_then(|()| pipe.try_read(&mut buffer));
+                match count {
+                    Ok(0) => break,
+                    Ok(count) if output.len() + count <= 16 * 1024 => {
+                        output.extend_from_slice(&buffer[..count]);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Ok(_) => return Err(io::Error::from(io::ErrorKind::InvalidData).into()),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let status = loop {
+                if let Some(status) = child.0.try_wait()? {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let mut addresses = Vec::new();
+            if status.success() {
+                for line in std::str::from_utf8(&output)?.lines() {
+                    if let Some(ip) = line
+                        .split_whitespace()
+                        .next()
+                        .and_then(|field| field.parse::<IpAddr>().ok())
+                    {
+                        let address = SocketAddr::new(ip, 0);
+                        if !addresses.contains(&address) {
+                            addresses.push(address);
+                        }
+                    }
+                }
+            }
+            if addresses.is_empty() {
+                return Err(io::Error::from(io::ErrorKind::NotFound).into());
+            }
+            if let Some(resolved) = resolved {
+                resolved.store(true, Ordering::Release);
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+struct LookupChild(Child);
+
+impl Drop for LookupChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn check_before_send(operation: &Operation) -> Result<(), Error> {
+    operation.check().map_err(|_| Error::NotStarted)
+}
+
+fn send_runtime() -> Result<Runtime, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::Terminal(Failure::RequestSetup))
+}
+
+struct UploadBody {
+    receiver: mpsc::Receiver<io::Result<Bytes>>,
+    remaining: u64,
+    drained: Arc<AtomicBool>,
+}
+
+impl HttpBody for UploadBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let item = std::task::ready!(self.receiver.poll_recv(cx));
+        let frame = match item {
+            Some(Ok(chunk)) => {
+                self.remaining -= chunk.len() as u64;
+                if self.remaining == 0 {
+                    self.drained.store(true, Ordering::Release);
+                }
+                Ok(Frame::data(chunk))
+            }
+            item => {
+                self.remaining = 0;
+                Err(item
+                    .and_then(Result::err)
+                    .unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into()))
+            }
+        };
+        Poll::Ready(Some(frame))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+}
+
+fn produce_upload(
+    mut reader: impl Read,
+    mut remaining: u64,
+    sender: mpsc::Sender<io::Result<Bytes>>,
+    operation: &Operation,
+) {
+    while remaining > 0 && !sender.is_closed() && !operation.is_cancelled() {
+        let mut chunk = vec![0; remaining.min(UPLOAD_CHUNK_BYTES as u64) as usize];
+        let result = match reader.read(&mut chunk) {
+            Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => {
+                chunk.truncate(count);
+                remaining -= count as u64;
+                Ok(Bytes::from(chunk))
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => Err(error),
+        };
+        let failed = result.is_err();
+        if sender.blocking_send(result).is_err() || failed {
+            break;
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Envelope<T> {
     ok: bool,
     result: Option<T>,
     error_code: Option<u16>,
     parameters: Option<Object<ResponseParameters>>,
+    description: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -614,12 +1128,28 @@ fn decode_response<T: DeserializeOwned>(
                     retry_after: Duration::from_secs(seconds.into()),
                 });
             }
+            403 if matches!(
+                method,
+                Method::GetChat | Method::SendMessage | Method::SendVideo
+            ) && envelope.parameters.is_none()
+                && envelope.description.as_deref()
+                    == Some("Forbidden: bot was blocked by the user") =>
+            {
+                return Err(Error::Terminal(Failure::BotBlocked));
+            }
             408 | 500..=599 => return Err(method.unconfirmed(Failure::Rejected)),
             400..=499 => return Err(Error::Terminal(Failure::Rejected)),
             _ => {}
         }
     }
     Err(invalid())
+}
+
+#[derive(Deserialize)]
+struct ChatFullInfo {
+    id: ChatId,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[derive(Deserialize)]
@@ -631,6 +1161,52 @@ struct SentMessage {
 #[derive(Deserialize)]
 struct SentChat {
     id: ChatId,
+}
+
+fn delivery_chat(route: RouteId) -> Option<ChatId> {
+    i64::try_from(route.0).ok().filter(|&id| id > 0).map(ChatId)
+}
+
+fn receipt(chat_id: ChatId, result: Object<SentMessage>) -> Result<Receipt, Error> {
+    let result = result.into_inner();
+    if result.chat.into_inner().id != chat_id || result.message_id < 0 {
+        return Err(Error::Ambiguous(Failure::InvalidResponse));
+    }
+    if result.message_id == 0 {
+        return Err(Error::Ambiguous(Failure::PendingMessage));
+    }
+    Ok(Receipt {
+        chat_id,
+        message_id: result.message_id,
+    })
+}
+
+fn message_body(chat_id: ChatId, text: &str, buttons: &[&[InlineButton<'_>]]) -> Value {
+    let mut body = json!({ "chat_id": chat_id, "text": text });
+    if !buttons.is_empty() {
+        body["reply_markup"] = json!({ "inline_keyboard": buttons });
+    }
+    body
+}
+
+fn video_fields(chat_id: ChatId, options: VideoOptions<'_>) -> Vec<(&'static str, String)> {
+    let mut fields = vec![("chat_id", chat_id.0.to_string())];
+    if let Some(caption) = options.caption {
+        fields.push(("caption", caption.to_owned()));
+    }
+    for (field, value) in [
+        ("duration", options.duration_seconds),
+        ("width", options.width),
+        ("height", options.height),
+    ] {
+        if let Some(value) = value {
+            fields.push((field, value.to_string()));
+        }
+    }
+    if let Some(streaming) = options.supports_streaming {
+        fields.push(("supports_streaming", streaming.to_string()));
+    }
+    fields
 }
 
 fn media_form(chat_id: ChatId, caption: Option<&str>) -> Form {
@@ -676,14 +1252,17 @@ impl Read for ExactFile {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    mod automatic_delivery;
+    mod verification;
+
     use std::{
         fs::{self, OpenOptions},
         io::{Cursor, Write},
         os::unix::fs::FileExt,
         path::PathBuf,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
     };
@@ -692,6 +1271,7 @@ mod tests {
     use super::*;
 
     const CHAT: ChatId = ChatId(2001);
+    const LOOKUP_ROUTE: RouteId = RouteId(2001);
     const ACK: &str = r#"{"ok":true,"result":{"message_id":46,"chat":{"id":2001}}}"#;
 
     struct FakeHttp<F> {
@@ -722,20 +1302,182 @@ mod tests {
             + 'static,
     {
         let input = include_str!("../config.example.toml")
-            .replace("control = []", "control = [{ actor = 1001, route = 2001 }]")
+            .replace("control = []", "control = [{ actor = 1001, route = 2002 }]")
             .replace("delivery_routes = []", "delivery_routes = [2001]");
         let settings = Settings::parse(&input).unwrap();
+        mock_with_settings(&settings, handle)
+    }
+
+    pub(super) fn mock_with_settings<F>(
+        settings: &Settings,
+        handle: F,
+    ) -> (BotClient, Arc<AtomicUsize>)
+    where
+        F: Fn(Method, RequestBody, Duration) -> Result<HttpResponse, Failure>
+            + Send
+            + Sync
+            + 'static,
+    {
         let calls = Arc::new(AtomicUsize::new(0));
-        let client = BotClient {
-            http: Box::new(FakeHttp {
+        let client = BotClient::with_http(
+            Box::new(FakeHttp {
                 calls: calls.clone(),
                 handle,
             }),
-            video_max_bytes: settings.delivery().video_max_bytes,
-            send_timeout: Duration::from_secs(settings.delivery().attempt_timeout_seconds.into()),
-        };
+            SendHttp::new(format!("{ORIGIN}/botsynthetic"), HostedResolver::default()).unwrap(),
+            settings,
+            DeliveryRoutePolicy::new(settings.delivery_routes()),
+        );
         (client, calls)
     }
+
+    pub(crate) fn lookup_client(settings: &Settings) -> BotClient {
+        mock_with_settings(settings, private_lookup).0
+    }
+
+    pub(crate) fn polling_client(
+        settings: &Settings,
+        batches: Vec<Vec<Value>>,
+        delivery_route: RouteId,
+    ) -> BotClient {
+        let batches = Mutex::new(batches.into_iter());
+        mock_with_settings(settings, move |method, body, timeout| match method {
+            Method::GetChat => {
+                let RequestBody::Json(ref request) = body else {
+                    panic!("expected numeric lookup request");
+                };
+                assert_eq!(request["chat_id"], delivery_route.0);
+                private_lookup(method, body, timeout)
+            }
+            Method::GetUpdates => {
+                let updates = batches.lock().unwrap().next().expect("expected poll batch");
+                Ok(HttpResponse {
+                    status: 200,
+                    body: Box::new(Cursor::new(
+                        json!({"ok": true, "result": updates})
+                            .to_string()
+                            .into_bytes(),
+                    )),
+                })
+            }
+            _ => panic!("unexpected blocking dispatch"),
+        })
+        .0
+    }
+
+    pub(crate) fn start_test_verifier(client: &Arc<BotClient>) -> DeliveryVerifier {
+        DeliveryVerifier::start_inner(Arc::clone(client), None).unwrap()
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct TestClock {
+        base: Instant,
+        elapsed: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl TestClock {
+        pub(crate) fn install(client: &mut BotClient) -> Self {
+            let clock = Self {
+                base: Instant::now(),
+                elapsed: Arc::default(),
+            };
+            let now = clock.clone();
+            client.verification = PrivateChatVerification::with_clock(move || now.now());
+            clock
+        }
+
+        fn now(&self) -> Instant {
+            self.base + Duration::from_millis(self.elapsed.load(Ordering::Acquire))
+        }
+
+        pub(crate) fn advance_to(&self, client: &BotClient, elapsed: Duration) {
+            self.elapsed
+                .store(elapsed.as_millis().try_into().unwrap(), Ordering::Release);
+            client.verification.wake_clock();
+        }
+    }
+
+    pub(crate) fn wait_for_lookup_completion(client: &BotClient) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.verification.lookup_pending() {
+            assert!(
+                Instant::now() < deadline,
+                "lookup completion was not applied"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub(crate) fn wait_for_proof(verifier: &DeliveryVerifier, route: RouteId) {
+        wait_for_status(verifier, route, |status| status.expires_at.is_some());
+    }
+
+    fn wait_for_status(
+        verifier: &DeliveryVerifier,
+        route: RouteId,
+        condition: impl Fn(VerificationStatus) -> bool,
+    ) -> VerificationStatus {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = verifier.status(route).filter(|&status| condition(status)) {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected verification status was not reached"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub(crate) struct LookupRequest {
+        pub(crate) route: RouteId,
+        reply: std::sync::mpsc::Sender<Result<(u16, Vec<u8>), Failure>>,
+    }
+
+    impl LookupRequest {
+        pub(crate) fn accept(self) {
+            let body = json!({"ok": true, "result": {"id": self.route.0, "type": "private"}});
+            self.respond(200, body.to_string().into_bytes());
+        }
+
+        fn respond(self, status: u16, body: impl Into<Vec<u8>>) {
+            self.reply.send(Ok((status, body.into()))).unwrap();
+        }
+    }
+
+    pub(crate) fn scripted_lookup(
+        settings: &Settings,
+    ) -> (BotClient, std::sync::mpsc::Receiver<LookupRequest>) {
+        let (requests, receive) = std::sync::mpsc::channel::<LookupRequest>();
+        let (client, _) = mock_with_settings(settings, move |method, body, timeout| {
+            assert!(method == Method::GetChat);
+            assert_eq!(timeout, GET_CHAT_TIMEOUT);
+            let RequestBody::Json(body) = body else {
+                panic!("expected numeric lookup request");
+            };
+            let route = RouteId(body["chat_id"].as_u64().unwrap());
+            let (reply, result) = std::sync::mpsc::channel();
+            requests
+                .send(LookupRequest { route, reply })
+                .map_err(|_| Failure::Exchange)?;
+            let (status, body) = result
+                .recv_timeout(timeout)
+                .unwrap_or(Err(Failure::Exchange))?;
+            Ok(HttpResponse {
+                status,
+                body: Box::new(Cursor::new(body)),
+            })
+        });
+        (client, receive)
+    }
+
+    pub(crate) fn use_storage_policy(client: &mut BotClient, store: &MediaStorage) {
+        client.delivery_policy = store.delivery_route_policy();
+    }
+
+    pub(crate) const BLOCKED_RESPONSE: &str =
+        r#"{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}"#;
 
     fn response(status: u16, body: &'static str) -> HttpResponse {
         HttpResponse {
@@ -744,9 +1486,214 @@ mod tests {
         }
     }
 
+    pub(super) fn private_lookup(
+        method: Method,
+        body: RequestBody,
+        timeout: Duration,
+    ) -> Result<HttpResponse, Failure> {
+        assert!(method == Method::GetChat);
+        assert_eq!(timeout, GET_CHAT_TIMEOUT);
+        let RequestBody::Json(body) = body else {
+            panic!("expected JSON");
+        };
+        let id = body["chat_id"].as_i64().unwrap();
+        let body = json!({"ok": true, "result": {"id": id, "type": "private"}});
+        Ok(HttpResponse {
+            status: 200,
+            body: Box::new(Cursor::new(body.to_string().into_bytes())),
+        })
+    }
+
+    fn assert_lookup_error(client: &BotClient, route: RouteId, expected: Error) {
+        let error = client.get_chat(route).err().expect("lookup issued proof");
+        assert_eq!(error, expected);
+        assert!(std::error::Error::source(&error).is_none());
+        let diagnostic = format!("{error} {error:?}");
+        for private in [
+            "api.telegram.org",
+            "mock-key",
+            "private-content",
+            "2001",
+            "2002",
+            "9876543",
+        ] {
+            assert!(!diagnostic.contains(private));
+        }
+    }
+
+    #[test]
+    fn get_chat_verifies_the_exact_allowlisted_private_route() {
+        let (client, calls) = mock(|method, body, timeout| {
+            assert_eq!(method.name(), "getChat");
+            let RequestBody::Json(body) = body else {
+                panic!("expected JSON");
+            };
+            assert_eq!(body, json!({"chat_id": 2001}));
+            assert_eq!(timeout, Duration::from_secs(5));
+            Ok(response(
+                200,
+                r#"{"ok":true,"result":{"id":2001,"type":"private","first_name":"private-content"}}"#,
+            ))
+        });
+        assert!(client.get_chat(LOOKUP_ROUTE).unwrap().route() == LOOKUP_ROUTE);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn get_chat_denies_invalid_and_unlisted_routes_before_http() {
+        let (client, calls) = mock(|_, _, _| panic!("denied route reached HTTP"));
+        for route in [RouteId(0), RouteId(i64::MAX as u64 + 1), RouteId(2002)] {
+            assert_lookup_error(&client, route, Error::Terminal(Failure::InvalidLookupRoute));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn get_chat_distinguishes_identity_rejection_from_invalid_results() {
+        for (result, failure) in [
+            (r#"{"id":2001,"type":"group"}"#, Failure::Rejected),
+            (r#"{"id":2001,"type":"private-content"}"#, Failure::Rejected),
+            (r#"{"id":9876543,"type":"private"}"#, Failure::Rejected),
+            (r#"{"id":0,"type":"private"}"#, Failure::Rejected),
+            (r#"{"id":-2001,"type":"private"}"#, Failure::Rejected),
+            (r#"{"type":"private"}"#, Failure::InvalidResponse),
+            (
+                r#"{"id":"2001","type":"private"}"#,
+                Failure::InvalidResponse,
+            ),
+            (
+                r#"{"id":9223372036854775808,"type":"private"}"#,
+                Failure::InvalidResponse,
+            ),
+            (r#"{"id":2001}"#, Failure::InvalidResponse),
+            (
+                r#"{"id":2001,"type":{"private":null}}"#,
+                Failure::InvalidResponse,
+            ),
+            (r#"[2001,"private"]"#, Failure::InvalidResponse),
+        ] {
+            let (client, calls) = mock(move |_, _, _| {
+                let body = format!(r#"{{"ok":true,"result":{result}}}"#);
+                Ok(HttpResponse {
+                    status: 200,
+                    body: Box::new(Cursor::new(body.into_bytes())),
+                })
+            });
+            assert_lookup_error(&client, LOOKUP_ROUTE, Error::Terminal(failure));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn get_chat_classifies_bot_api_errors_without_disclosing_the_body() {
+        for (status, body, expected) in [
+            (
+                403,
+                r#"{"ok":false,"error_code":403,"description":"Forbidden: private-content"}"#,
+                Error::Terminal(Failure::Rejected),
+            ),
+            (
+                400,
+                r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#,
+                Error::Terminal(Failure::Rejected),
+            ),
+            (
+                408,
+                r#"{"ok":false,"error_code":408}"#,
+                Error::Retryable(Failure::Rejected),
+            ),
+            (
+                503,
+                r#"{"ok":false,"error_code":503}"#,
+                Error::Retryable(Failure::Rejected),
+            ),
+            (
+                429,
+                r#"{"ok":false,"error_code":429,"parameters":{"retry_after":33}}"#,
+                Error::RateLimited {
+                    retry_after: Duration::from_secs(33),
+                },
+            ),
+            (
+                429,
+                r#"{"ok":false,"error_code":429,"parameters":{"retry_after":0}}"#,
+                Error::Terminal(Failure::InvalidResponse),
+            ),
+            (
+                500,
+                r#"{"ok":false,"error_code":503}"#,
+                Error::Terminal(Failure::InvalidResponse),
+            ),
+            (
+                302,
+                r#"{"ok":true,"result":{"id":2001,"type":"private"}}"#,
+                Error::Terminal(Failure::InvalidResponse),
+            ),
+            (
+                502,
+                "invalid JSON https://api.telegram.org/botmock-key private-content",
+                Error::Terminal(Failure::InvalidResponse),
+            ),
+        ] {
+            let (client, calls) = mock(move |_, _, _| Ok(response(status, body)));
+            assert_lookup_error(&client, LOOKUP_ROUTE, expected);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn get_chat_retries_are_caller_owned_after_transport_failure() {
+        for failure in [Failure::Connect, Failure::Exchange] {
+            let (client, calls) = mock(move |_, _, _| Err(failure));
+            assert_lookup_error(&client, LOOKUP_ROUTE, Error::Retryable(failure));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+
+        struct TimedOutBody;
+        impl Read for TimedOutBody {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "mock-key"))
+            }
+        }
+
+        let (client, calls) = mock(|_, _, _| {
+            Ok(HttpResponse {
+                status: 200,
+                body: Box::new(TimedOutBody),
+            })
+        });
+        assert_lookup_error(&client, LOOKUP_ROUTE, Error::Retryable(Failure::Exchange));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn get_chat_bounds_the_response_read() {
+        let read_count = Arc::new(AtomicUsize::new(0));
+        let observed = read_count.clone();
+        let (client, calls) = mock(move |_, _, _| {
+            Ok(HttpResponse {
+                status: 200,
+                body: Box::new(CountingRead {
+                    body: io::repeat(b'x'),
+                    count: observed.clone(),
+                }),
+            })
+        });
+        assert_lookup_error(
+            &client,
+            LOOKUP_ROUTE,
+            Error::Terminal(Failure::ResponseTooLarge),
+        );
+        assert_eq!(
+            read_count.load(Ordering::Relaxed) as u64,
+            MAX_RESPONSE_BYTES + 1
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn control_poll_rejects_the_whole_batch_when_one_wire_update_is_malformed() {
-        let (mut client, calls) = mock(|method, body, timeout| {
+        let (client, calls) = mock(|method, body, timeout| {
             assert!(method == Method::GetUpdates);
             assert_eq!(timeout, Duration::from_secs(10));
             let RequestBody::Json(body) = body else {
@@ -763,6 +1710,7 @@ mod tests {
                 ]}"#,
             ))
         });
+        let mut client = Arc::new(client);
         let mut session = PollSession::new(40, None).unwrap();
         let (tx, _) = std::sync::mpsc::sync_channel(1);
         for _ in 0..2 {
@@ -785,7 +1733,7 @@ mod tests {
     fn control_poll_honors_full_retry_after_from_http_return() {
         let elapsed = Arc::new(AtomicUsize::new(0));
         let request_time = elapsed.clone();
-        let (mut client, calls) = mock(move |method, body, _| {
+        let (client, calls) = mock(move |method, body, _| {
             assert!(method == Method::GetUpdates);
             let RequestBody::Json(body) = body else {
                 panic!("expected JSON");
@@ -803,6 +1751,7 @@ mod tests {
                 _ => panic!("polled before the rate limit elapsed"),
             }
         });
+        let mut client = Arc::new(client);
         let mut session = PollSession::new(40, None).unwrap();
         let (tx, _) = std::sync::mpsc::sync_channel(1);
         let start = std::time::Instant::now();
@@ -1406,5 +2355,465 @@ mod tests {
             self.count.fetch_add(count, Ordering::Relaxed);
             Ok(count)
         }
+    }
+
+    pub(crate) fn mock_send<F, Fut>(exchange: F) -> (BotClient, Arc<AtomicUsize>)
+    where
+        F: Fn(reqwest::Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<reqwest::Response, Failure>> + 'static,
+    {
+        let (client, _) = mock(|_, _, _| panic!("unexpected blocking dispatch"));
+        with_mock_send(client, exchange)
+    }
+
+    pub(crate) fn with_mock_send<F, Fut>(
+        mut client: BotClient,
+        exchange: F,
+    ) -> (BotClient, Arc<AtomicUsize>)
+    where
+        F: Fn(reqwest::Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<reqwest::Response, Failure>> + 'static,
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        client.send_http.exchange = Some(Box::new(move |request| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Box::pin(exchange(request))
+        }));
+        (client, calls)
+    }
+
+    fn send_operation() -> Operation {
+        Operation::new(Instant::now() + Duration::from_secs(5), None)
+    }
+
+    pub(crate) fn async_response(status: u16, body: impl Into<reqwest::Body>) -> reqwest::Response {
+        http::Response::builder()
+            .status(status)
+            .body(body)
+            .unwrap()
+            .into()
+    }
+
+    pub(crate) async fn request_bytes(mut request: reqwest::Request) -> Result<Vec<u8>, Failure> {
+        let body = request.body_mut().as_mut().unwrap();
+        let mut bytes = Vec::new();
+        while let Some(frame) = poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await {
+            let frame = frame.map_err(|_| Failure::Exchange)?;
+            bytes.extend_from_slice(&frame.into_data().unwrap());
+        }
+        Ok(bytes)
+    }
+
+    #[test]
+    fn cancellable_video_streams_exact_multipart_length_and_fields() {
+        let mut input = vec![b'v'; UPLOAD_CHUNK_BYTES * 3 + 17];
+        let size = input.len();
+        input.extend_from_slice(b"past declared length");
+        let (client, calls) = mock_send(move |request| async move {
+            assert_eq!(request.method(), reqwest::Method::POST);
+            assert_eq!(
+                request.url().as_str(),
+                "https://api.telegram.org/botsynthetic/sendVideo"
+            );
+            let declared: usize = request.headers()["content-length"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let content_type = request.headers()["content-type"].to_str().unwrap();
+            let boundary = content_type
+                .strip_prefix("multipart/form-data; boundary=")
+                .unwrap()
+                .to_owned();
+            let file_start = b"\r\n\r\n";
+            let bytes = request_bytes(request).await?;
+            assert_eq!(declared, bytes.len());
+            let wire = String::from_utf8_lossy(&bytes);
+            let tail = format!("\r\n--{boundary}--\r\n");
+            let header = wire.find("name=\"video\"").unwrap();
+            let start = header
+                + bytes[header..]
+                    .windows(file_start.len())
+                    .position(|w| w == file_start)
+                    .unwrap()
+                + file_start.len();
+            assert_eq!(bytes.len() - tail.len() - start, size);
+            assert!(bytes[start..start + size].iter().all(|&b| b == b'v'));
+            assert!(wire.ends_with(&tail));
+            for field in [
+                "name=\"chat_id\"\r\n\r\n2001",
+                "name=\"caption\"\r\n\r\nsynthetic",
+                "name=\"duration\"\r\n\r\n5",
+                "name=\"width\"\r\n\r\n16",
+                "name=\"height\"\r\n\r\n12",
+                "name=\"supports_streaming\"\r\n\r\ntrue",
+                "filename=\"video.mp4\"",
+                "Content-Type: video/mp4",
+            ] {
+                assert!(wire.contains(field), "missing {field}");
+            }
+            Ok(async_response(200, ACK))
+        });
+        let receipt = client
+            .send_video_stream(
+                CHAT,
+                size as u64,
+                VideoOptions {
+                    caption: Some("synthetic"),
+                    duration_seconds: Some(5),
+                    width: Some(16),
+                    height: Some(12),
+                    supports_streaming: Some(true),
+                },
+                &send_operation(),
+                |_| Cursor::new(input),
+            )
+            .unwrap();
+        assert!(receipt.chat_id == CHAT && receipt.message_id == 46);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancellable_video_rejects_short_input_and_early_success() {
+        let (client, calls) = mock_send(|request| async {
+            assert_eq!(request_bytes(request).await, Err(Failure::Exchange));
+            Err(Failure::Exchange)
+        });
+        assert_eq!(
+            client
+                .send_video_stream(CHAT, 10, VideoOptions::default(), &send_operation(), |_| {
+                    Cursor::new(b"short")
+                })
+                .err(),
+            Some(Error::Ambiguous(Failure::Exchange))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let (client, calls) = mock_send(|_| async { Ok(async_response(200, ACK)) });
+        assert_eq!(
+            client
+                .send_video_stream(CHAT, 10, VideoOptions::default(), &send_operation(), |_| {
+                    Cursor::new(b"0123456789")
+                })
+                .err(),
+            Some(Error::Ambiguous(Failure::Exchange))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancellable_sends_stop_before_dispatch() {
+        let (client, calls) = mock_send(|_| async { panic!("unexpected dispatch") });
+        let cancelled = send_operation();
+        cancelled.cancel();
+        for operation in [cancelled, Operation::new(Instant::now(), None)] {
+            assert_eq!(
+                client
+                    .send_video_stream::<Cursor<&[u8]>>(
+                        CHAT,
+                        10,
+                        VideoOptions::default(),
+                        &operation,
+                        |_| panic!("unexpected reader")
+                    )
+                    .err(),
+                Some(Error::NotStarted)
+            );
+            assert_eq!(
+                client
+                    .send_message_cancellable(CHAT, "synthetic", &[], &operation)
+                    .err(),
+                Some(Error::NotStarted)
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    struct ReadWith<F>(F);
+
+    impl<F: FnMut(&mut [u8]) -> io::Result<usize>> Read for ReadWith<F> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            (self.0)(buf)
+        }
+    }
+
+    #[test]
+    fn cancellable_video_stops_stalled_exchange_and_joins_reader() {
+        for block_read in [false, true] {
+            let stop = send_operation();
+            let (request_started, dispatched) = std::sync::mpsc::channel();
+            let (read_started, reading) = std::sync::mpsc::channel();
+            let (late_receipt, response) = tokio::sync::oneshot::channel();
+            let response = std::sync::Mutex::new(Some(response));
+            let (client, calls) = mock_send(move |request| {
+                let response = response.lock().unwrap().take().unwrap();
+                // Simulate the connection task keeping an unpolled request body.
+                tokio::spawn(async move {
+                    std::future::pending::<()>().await;
+                    drop(request);
+                });
+                request_started.send(()).unwrap();
+                async { Ok(async_response(200, response.await.unwrap())) }
+            });
+            let reads = AtomicUsize::new(0);
+            let reader_stopped = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let operation = &stop;
+                let cancel = scope.spawn(move || {
+                    dispatched.recv_timeout(Duration::from_secs(2)).unwrap();
+                    reading.recv_timeout(Duration::from_secs(2)).unwrap();
+                    operation.cancel();
+                });
+                let result = client.send_video_stream(
+                    CHAT,
+                    (UPLOAD_CHUNK_BYTES * 8) as u64,
+                    VideoOptions::default(),
+                    &stop,
+                    |read_operation| {
+                        let reads = &reads;
+                        let reader_stopped = &reader_stopped;
+                        ReadWith(move |buf: &mut [u8]| {
+                            let read = reads.fetch_add(1, Ordering::Relaxed) + 1;
+                            if read == 2 {
+                                read_started.send(()).unwrap();
+                                if block_read {
+                                    read_operation.wait_cancelled();
+                                    reader_stopped.store(true, Ordering::Relaxed);
+                                    return read_operation.check().map(|()| 0);
+                                }
+                            }
+                            buf.fill(1);
+                            Ok(buf.len())
+                        })
+                    },
+                );
+                cancel.join().unwrap();
+                assert_eq!(result.err(), Some(Error::Ambiguous(Failure::Exchange)));
+            });
+            assert!(late_receipt.send(ACK).is_err());
+            assert_eq!(reads.load(Ordering::Relaxed), 2);
+            assert_eq!(reader_stopped.load(Ordering::Relaxed), block_read);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert!(Instant::now() < stop.deadline());
+        }
+    }
+
+    #[test]
+    fn cancellable_text_reuses_request_and_response_classification_once() {
+        let limits = r#"{"ok":false,"error_code":429,"parameters":{"retry_after":7}}"#;
+        let rejection = r#"{"ok":false,"error_code":403}"#;
+        let no_receipt = r#"{"ok":true,"result":{"message_id":0,"chat":{"id":2001}}}"#;
+        let wrong_chat = r#"{"ok":true,"result":{"message_id":46,"chat":{"id":2002}}}"#;
+        for (status, body, expected) in [
+            (200, ACK, None),
+            (
+                429,
+                limits,
+                Some(Error::RateLimited {
+                    retry_after: Duration::from_secs(7),
+                }),
+            ),
+            (403, rejection, Some(Error::Terminal(Failure::Rejected))),
+            (
+                200,
+                no_receipt,
+                Some(Error::Ambiguous(Failure::PendingMessage)),
+            ),
+            (
+                200,
+                wrong_chat,
+                Some(Error::Ambiguous(Failure::InvalidResponse)),
+            ),
+            (200, "", Some(Error::Ambiguous(Failure::InvalidResponse))),
+        ] {
+            let (client, calls) = mock_send(move |request| async move {
+                assert_eq!(
+                    request.url().as_str(),
+                    "https://api.telegram.org/botsynthetic/sendMessage"
+                );
+                assert_eq!(request.headers()["content-type"], "application/json");
+                assert_eq!(
+                    serde_json::from_slice::<Value>(request.body().unwrap().as_bytes().unwrap())
+                        .unwrap(),
+                    json!({"chat_id": 2001, "text": "synthetic", "reply_markup": {"inline_keyboard": [[{"text": "Test", "callback_data": "test"}]]}})
+                );
+                Ok(async_response(status, body))
+            });
+            let buttons = &[&[InlineButton {
+                text: "Test",
+                callback_data: "test",
+            }][..]];
+            let result =
+                client.send_message_cancellable(CHAT, "synthetic", buttons, &send_operation());
+            match expected {
+                Some(error) => assert_eq!(result.err(), Some(error)),
+                None => assert_eq!(result.unwrap().message_id, 46),
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn cancellable_video_preserves_rate_limit_before_body_is_drained() {
+        let (client, calls) = mock_send(|_| async {
+            Ok(async_response(
+                429,
+                r#"{"ok":false,"error_code":429,"parameters":{"retry_after":7}}"#,
+            ))
+        });
+        let operation = send_operation();
+        assert_eq!(
+            client
+                .send_video_stream(
+                    CHAT,
+                    (UPLOAD_CHUNK_BYTES * 3) as u64,
+                    VideoOptions::default(),
+                    &operation,
+                    |_| io::repeat(0),
+                )
+                .err(),
+            Some(Error::RateLimited {
+                retry_after: Duration::from_secs(7)
+            })
+        );
+        assert!(!operation.is_cancelled());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancellable_video_dispatches_once_when_response_is_lost() {
+        let (client, calls) = mock_send(|request| async {
+            assert!(request_bytes(request).await?.ends_with(b"--\r\n"));
+            Err(Failure::Exchange)
+        });
+        assert_eq!(
+            client
+                .send_video_stream(CHAT, 10, VideoOptions::default(), &send_operation(), |_| {
+                    Cursor::new(b"0123456789")
+                },)
+                .err(),
+            Some(Error::Ambiguous(Failure::Exchange))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancellable_text_deadline_stops_pending_response_body() {
+        let (sender, receiver) = mpsc::channel(1);
+        let receiver = std::sync::Mutex::new(Some(receiver));
+        let (client, calls) = mock_send(move |request| {
+            assert!(*request.timeout().unwrap() <= Duration::from_millis(300));
+            let body = UploadBody {
+                receiver: receiver.lock().unwrap().take().unwrap(),
+                remaining: ACK.len() as u64,
+                drained: Arc::default(),
+            };
+            async { Ok(async_response(200, reqwest::Body::wrap(body))) }
+        });
+        let operation = Operation::new(Instant::now() + Duration::from_millis(300), None);
+        assert_eq!(
+            client
+                .send_message_cancellable(CHAT, "synthetic", &[], &operation)
+                .err(),
+            Some(Error::Ambiguous(Failure::Exchange))
+        );
+        assert!(Instant::now() >= operation.deadline());
+        assert!(sender.is_closed());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cancellable_video_reaps_stalled_dns_and_joins_reader_before_dispatch() {
+        let (mut client, _) = mock(|_, _, _| panic!("unexpected blocking dispatch"));
+        let (spawned, child) = std::sync::mpsc::channel();
+        client.send_http = SendHttp::new(
+            client.send_http.base.clone(),
+            HostedResolver {
+                lookup: Some(TestLookup {
+                    command: || {
+                        let mut command = Command::new("/bin/sleep");
+                        command.arg("30");
+                        command
+                    },
+                    spawned,
+                }),
+            },
+        )
+        .unwrap();
+        let operation = send_operation();
+        let (reading, active_read) = std::sync::mpsc::channel();
+        let reader_stopped = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let attempt = &operation;
+            let cancel = scope.spawn(move || {
+                let pid = child.recv_timeout(Duration::from_secs(2)).unwrap();
+                active_read.recv_timeout(Duration::from_secs(2)).unwrap();
+                attempt.cancel();
+                pid
+            });
+            let result = client.send_video_stream(
+                CHAT,
+                10,
+                VideoOptions::default(),
+                &operation,
+                |read_operation| {
+                    let reader_stopped = &reader_stopped;
+                    ReadWith(move |_: &mut [u8]| {
+                        reading.send(()).unwrap();
+                        read_operation.wait_cancelled();
+                        reader_stopped.store(true, Ordering::Relaxed);
+                        read_operation.check().map(|()| 0)
+                    })
+                },
+            );
+            let pid = cancel.join().unwrap();
+            assert_eq!(result.err(), Some(Error::NotStarted));
+            assert!(reader_stopped.load(Ordering::Relaxed));
+            assert!(Instant::now() < operation.deadline());
+            // SAFETY: WNOHANG queries our test child without blocking.
+            let waited =
+                unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+            assert_eq!(waited, -1);
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        });
+    }
+
+    #[test]
+    fn cancellable_response_is_bounded_and_late_receipt_is_discarded() {
+        let (client, calls) = mock_send(|_| async {
+            Ok(async_response(
+                200,
+                vec![b'x'; MAX_RESPONSE_BYTES as usize + 1],
+            ))
+        });
+        assert_eq!(
+            client
+                .send_message_cancellable(CHAT, "synthetic", &[], &send_operation())
+                .err(),
+            Some(Error::Ambiguous(Failure::ResponseTooLarge))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let now = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let clock = now.clone();
+        let operation = Operation::new(
+            Instant::now() + Duration::from_secs(5),
+            Some((100, Arc::new(move || Ok(clock.load(Ordering::Relaxed))))),
+        );
+        let (client, calls) = mock_send(move |_| {
+            now.store(100, Ordering::Relaxed);
+            async { Ok(async_response(200, ACK)) }
+        });
+        assert_eq!(
+            client
+                .send_message_cancellable(CHAT, "synthetic", &[], &operation)
+                .err(),
+            Some(Error::Ambiguous(Failure::Exchange))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

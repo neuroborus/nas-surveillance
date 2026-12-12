@@ -1,6 +1,6 @@
 use super::{
     MediaError, MediaId, MediaStorage, StorageError,
-    tests::{Fixture, OTHER, ROUTE, job_for, publish_original},
+    tests::{Fixture, OTHER, ROUTE, job_for, publish_original, validated_settings},
     wall_time_ms,
 };
 use crate::{
@@ -8,6 +8,7 @@ use crate::{
     delivery::{
         DeliveryFailure, Dispatch, PayloadError, Preparation, Receipt, SendOutcome, SourceSpan,
     },
+    storage::{StartupProgress, StoragePreflight},
 };
 use std::io::{Cursor, Read, Seek, Write};
 
@@ -459,6 +460,64 @@ fn checkpoint_reconciles_a_reduced_attempt_budget_on_restart() {
         store.begin_delivery(other_original, now).err(),
         Some(MediaError::Unavailable)
     );
+}
+
+#[test]
+fn startup_settles_interrupted_attempts_and_reduced_budgets_before_dispatch() {
+    let now = wall_time_ms().unwrap();
+    let fixture = Fixture::new();
+    let routes = "delivery_routes = [2001, 2002]";
+    let validated = validated_settings(&fixture, routes);
+    let mut store = MediaStorage::open(&validated).unwrap();
+    let (preview, original) = preview(&mut store, now);
+    let failed = job_for(&store, preview, ROUTE);
+    let interrupted = job_for(&store, preview, OTHER);
+    let prep = store.begin_delivery(failed, now).unwrap();
+    store.fail_delivery_preparation(&prep, now).unwrap();
+    drop(prep);
+    drop(store.begin_delivery(interrupted, now).unwrap());
+    drop(store);
+
+    let reduced = Settings::parse(
+        &fixture
+            .settings_text(routes)
+            .replace("max_attempts = 12", "max_attempts = 1")
+            .replace(
+                "/run/surveillance/scratch",
+                validated.storage().scratch_path.to_str().unwrap(),
+            ),
+    )
+    .unwrap();
+    let mut startup = MediaStorage::prepare(&reduced, StoragePreflight::check(&reduced).unwrap())
+        .unwrap()
+        .startup_replay();
+    while startup.progress() == StartupProgress::Pending {
+        startup
+            .advance(
+                || false,
+                |_, _| panic!("dispatch prerequisites must settle first"),
+            )
+            .unwrap();
+    }
+    assert_eq!(startup.progress(), StartupProgress::DeliveryReady);
+    let storage = startup.delivery_storage().unwrap();
+    let store = storage.lock().unwrap();
+    for job in [failed, interrupted] {
+        let status = store.delivery_status(job).unwrap();
+        assert_eq!(status.failure, Some(DeliveryFailure::Exhausted));
+        assert_eq!(status.retry_at_ms, None);
+        let attempts: (u32, u32) = store
+            .storage
+            .db
+            .query_row(
+                "SELECT count(*), count(outcome) FROM delivery_attempts WHERE job = ?",
+                [job.0],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(attempts, (1, 1));
+    }
+    assert_eq!(store.automatic_jobs_after(original, None).unwrap().len(), 2);
 }
 
 #[test]

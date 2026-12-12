@@ -14,6 +14,7 @@ use crate::{
 
 mod mp4;
 mod publication;
+pub(crate) use publication::resolve_archive;
 pub use publication::{
     ArchivePublication, ArchivePublicationError, OriginalPublisher, Publication, PublicationError,
     PublicationLoss, PublicationReport, PublicationTicket, publish_archive,
@@ -70,15 +71,40 @@ pub struct MonitorUpdate {
 /// capture scratch. Poll regularly and consume selected leases before eviction.
 pub struct RecordingMonitor {
     session: SessionId,
-    capture: CaptureSession,
-    visual: VisualMonitor,
+    capture: MonitorCapture,
     history: History,
     closed_at: Option<Duration>,
+}
+
+// A service-owned source supplies leases without transferring ownership of
+// capture or revocation to the recorder.
+struct MonitorCapture(Option<(CaptureSession, VisualMonitor)>);
+
+impl MonitorCapture {
+    fn leases_revoked(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|(capture, _)| capture.leases_revoked())
+    }
 }
 
 impl RecordingMonitor {
     /// Use the same validated settings that opened the capture session.
     pub fn new(session: SessionId, capture: CaptureSession, settings: &Settings) -> Self {
+        let mut monitor = Self::for_ingress(session, settings, capture.video_publication_wait());
+        monitor.capture = MonitorCapture(Some((
+            capture,
+            VisualMonitor::new(settings.detector_config()),
+        )));
+        monitor
+    }
+
+    /// Attach the shared history to a service that owns capture and detection.
+    pub(crate) fn for_ingress(
+        session: SessionId,
+        settings: &Settings,
+        video_wait: Duration,
+    ) -> Self {
         let config = settings.recording();
         let gop = Duration::from_secs(config.segment_seconds.into());
         let pre_roll = Duration::from_secs(config.pre_roll_seconds.into());
@@ -87,29 +113,35 @@ impl RecordingMonitor {
         } else {
             config.pre_roll_bytes
         };
-        let history = History::new(
-            gop,
-            pre_roll,
-            capture.video_publication_wait(),
-            settings.audio().enabled,
-            limit,
-        );
+        let history = History::new(gop, pre_roll, video_wait, settings.audio().enabled, limit);
         Self {
             session,
-            capture,
-            visual: VisualMonitor::new(settings.detector_config()),
+            capture: MonitorCapture(None),
             history,
             closed_at: None,
         }
+    }
+
+    pub(crate) fn retain_ingress(&mut self, lease: MediaLease, now: Duration) {
+        self.history.retain(lease, ns(now), &mut Vec::new());
+    }
+
+    pub(crate) fn settle_ingress(&mut self, now: Duration, interrupted: bool) {
+        let now = ns(now);
+        if !interrupted {
+            self.history.expire(now, &mut Vec::new());
+        }
+        self.history.advance(now, interrupted);
     }
 
     /// Read the latest grayscale sample, coalesced events and the units queued
     /// when this poll began draining. The detector alone decides when activity
     /// stabilizes. Media waiting for the other track does not delay detection.
     pub fn poll(&mut self) -> MonitorUpdate {
+        let (capture, visual) = self.capture.0.as_mut().expect("standalone monitor");
         let mut losses = Vec::new();
-        let events = self.capture.take_events();
-        let revoked = self.capture.leases_revoked();
+        let events = capture.take_events();
+        let revoked = capture.leases_revoked();
         if self.closed_at.is_none() {
             self.closed_at = events
                 .iter()
@@ -118,14 +150,12 @@ impl RecordingMonitor {
                 })
                 .map(|event| event.at);
             if revoked {
-                self.closed_at.get_or_insert_with(|| self.capture.elapsed());
+                self.closed_at.get_or_insert_with(|| capture.elapsed());
             }
         }
-        let now = ns(self.closed_at.unwrap_or_else(|| self.capture.elapsed()));
+        let now = ns(self.closed_at.unwrap_or_else(|| capture.elapsed()));
         let observation = if self.closed_at.is_none() {
-            self.capture
-                .take_gray()
-                .map(|sample| self.visual.observe(sample))
+            capture.take_gray().map(|sample| visual.observe(sample))
         } else {
             None
         };
@@ -133,8 +163,8 @@ impl RecordingMonitor {
             self.history.revoke(&mut losses);
         } else {
             self.history.expire(now, &mut losses);
-            for _ in 0..self.capture.pending_units() {
-                let Some(lease) = self.capture.take_unit() else {
+            for _ in 0..capture.pending_units() {
+                let Some(lease) = capture.take_unit() else {
                     break;
                 };
                 self.history.retain(lease, now, &mut losses);
@@ -144,7 +174,7 @@ impl RecordingMonitor {
         MonitorUpdate {
             session: self.session,
             observation,
-            active: self.closed_at.is_none() && self.visual.active,
+            active: self.closed_at.is_none() && visual.active,
             events,
             losses,
             settled_through_ns: self.history.settled_through_ns,
@@ -211,8 +241,9 @@ impl RecordingMonitor {
     /// Stop acquisition and revoke the retained capture leases. Poll once
     /// more to collect revocation reports.
     pub fn stop_capture(&mut self) -> Result<(), CaptureError> {
-        self.closed_at.get_or_insert_with(|| self.capture.elapsed());
-        self.capture.stop()
+        let (capture, _) = self.capture.0.as_mut().expect("standalone monitor");
+        self.closed_at.get_or_insert_with(|| capture.elapsed());
+        capture.stop()
     }
 }
 

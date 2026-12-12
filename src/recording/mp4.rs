@@ -3,7 +3,6 @@
 //! becomes a fabricated packet or extends the preceding packet's duration.
 
 use std::{
-    fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     ops::Range,
     time::Instant,
@@ -303,8 +302,11 @@ pub(super) struct TrackSamples {
 
 /// Read the exact sample durations from the muxer's fragment tables. Skip
 /// compressed payloads and keep only the bounds and count for each track.
-pub(super) fn sample_tables(mut file: File, deadline: Instant) -> io::Result<[TrackSamples; 2]> {
-    let len = file.metadata()?.len();
+pub(super) fn sample_tables(
+    mut file: impl Read + Seek,
+    bytes: u64,
+    deadline: Instant,
+) -> io::Result<[TrackSamples; 2]> {
     file.rewind()?;
     let mut position = 0;
     for kind in [b"ftyp", b"moov"] {
@@ -314,7 +316,7 @@ pub(super) fn sample_tables(mut file: File, deadline: Instant) -> io::Result<[Tr
 
     let mut tracks = [TrackSamples::default(), TrackSamples::default()];
     let mut buffer = [0; MAX_MOOF_BYTES];
-    while position < len {
+    while position < bytes {
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -331,13 +333,13 @@ pub(super) fn sample_tables(mut file: File, deadline: Instant) -> io::Result<[Tr
         position += u64::from(moof_size) + u64::from(mdat_size);
         file.seek(SeekFrom::Start(position))?;
     }
-    if position != len || tracks[0].count == 0 {
+    if position != bytes || tracks[0].count == 0 {
         return Err(INVALID_BOX.into());
     }
     Ok(tracks)
 }
 
-fn read_box_header(file: &mut File, kind: &[u8; 4]) -> io::Result<u32> {
+fn read_box_header(file: &mut impl Read, kind: &[u8; 4]) -> io::Result<u32> {
     let mut header = [0; 8];
     file.read_exact(&mut header)?;
     let size = u32::from_be_bytes(header[..4].try_into().unwrap());

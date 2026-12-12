@@ -2,7 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    sync::mpsc::SyncSender,
+    sync::{Arc, mpsc::SyncSender},
     time::{Duration, Instant},
 };
 
@@ -154,6 +154,12 @@ pub trait PollSource {
 }
 
 impl PollSource for BotClient {
+    fn poll(&mut self, offset: i64, wait_seconds: u32, limit: usize) -> Result<Vec<Update>, Error> {
+        self.get_updates(offset, wait_seconds, limit)
+    }
+}
+
+impl PollSource for Arc<BotClient> {
     fn poll(&mut self, offset: i64, wait_seconds: u32, limit: usize) -> Result<Vec<Update>, Error> {
         self.get_updates(offset, wait_seconds, limit)
     }
@@ -321,7 +327,7 @@ impl PollSession {
             | Error::Terminal(_)
             | Error::Ambiguous(_) => return self.finish(Step::Fault(error)),
             Error::RateLimited { retry_after } => retry_after,
-            Error::Retryable(_) => {
+            Error::Retryable(_) | Error::NotStarted => {
                 let delay = self.backoff;
                 self.backoff = (2 * delay).min(MAX_BACKOFF);
                 delay
@@ -731,10 +737,16 @@ mod tests {
 
     #[test]
     fn retry_backoff_caps_and_resets_after_success() {
-        let retry = || Err(Error::Retryable(Failure::Exchange));
+        let retry = || Err(Error::NotStarted);
         let mut source = FakeSource {
             outcomes: (0..7)
-                .map(|_| retry())
+                .map(|index| {
+                    if index % 2 == 0 {
+                        retry()
+                    } else {
+                        Err(Error::Retryable(Failure::Exchange))
+                    }
+                })
                 .chain([Ok(vec![]), retry()])
                 .collect(),
             ..FakeSource::default()

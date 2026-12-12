@@ -44,14 +44,27 @@ impl Sweep {
         db: &Connection,
         last_id: &str,
         sql: &str,
-        mut read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+        read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<(i64, T)>, MediaError> {
         // Capture the upper ID once per sweep. New arrivals belong to the
         // next sweep, even when their closure times precede existing entries.
-        if self.after == 0 {
-            self.through = db.query_row(last_id, [], |row| row.get(0))?;
-        }
-        let mut query = db.prepare(sql)?;
+        let through = if self.after == 0 {
+            db.query_row(last_id, [], |row| row.get(0))?
+        } else {
+            self.through
+        };
+        self.page_through(db, through, sql, read)
+    }
+
+    pub(super) fn page_through<T>(
+        &mut self,
+        db: &Connection,
+        through: i64,
+        sql: &str,
+        mut read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<(i64, T)>, MediaError> {
+        self.through = through;
+        let mut query = db.prepare_cached(sql)?;
         let page = query
             .query_map((self.after, self.through, BATCH), |row| {
                 Ok((row.get::<_, i64>(0)?, read(row)?))
@@ -107,13 +120,17 @@ impl MediaStorage {
             self.select_retirement(id, now_ms)?;
         }
         let media = self.get(id, "deleting")?;
-        if media.automatic_preview {
+        if media.automatic_preview
+            || (!start
+                && media.closed_ms.is_none()
+                && self.handoff_recovery_deferred(id, media.handoff))
+        {
             return Err(MediaError::Unavailable);
         }
         Ok(self.select_file_transition(media, RecoveryTransition::Retirement))
     }
 
-    fn select_retirement(&mut self, id: MediaId, now_ms: i64) -> Result<(), MediaError> {
+    pub(super) fn select_retirement(&mut self, id: MediaId, now_ms: i64) -> Result<(), MediaError> {
         let cutoff = self.delivery_age_cutoff(now_ms);
         let tx = self.storage.db.transaction()?;
         let selected = tx
@@ -218,19 +235,6 @@ impl MediaStorage {
         Ok(failures)
     }
 
-    pub(super) fn retirement_page(
-        &mut self,
-        category: RetirementPage,
-        now_ms: i64,
-    ) -> Result<bool, MediaError> {
-        let mut failures = Vec::new();
-        let more = self.maintain_page(category, now_ms, &mut failures)?;
-        for failure in failures {
-            self.record_recovery_failure(failure.media, failure.transition, failure.error);
-        }
-        Ok(more)
-    }
-
     fn maintain_page(
         &mut self,
         category: RetirementPage,
@@ -298,11 +302,17 @@ impl MediaStorage {
         let page = self.cleanup.deleting.page(
             &self.storage.db,
             LAST_MEDIA,
-            "SELECT id FROM media INDEXED BY media_ordinary_deletions_by_id
+            "SELECT id, handoff AND closed_ms IS NULL FROM media INDEXED BY media_ordinary_deletions_by_id
              WHERE phase = 'deleting' AND automatic_preview = 0 AND id > ? AND id <= ? ORDER BY id LIMIT ?",
-            |_| Ok(()),
+            |row| row.get::<_, bool>(1),
         )?;
-        Ok(page.into_iter().map(|(id, ())| MediaId(id)).collect())
+        Ok(page
+            .into_iter()
+            .filter_map(|(id, unfinished_handoff)| {
+                let id = MediaId(id);
+                (!self.handoff_recovery_deferred(id, unfinished_handoff)).then_some(id)
+            })
+            .collect())
     }
 
     fn settle_legacy_spool_jobs(&mut self, now_ms: i64) -> Result<(), MediaError> {

@@ -1,21 +1,33 @@
 use std::{
     fs::{self, File},
-    io::{Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+        mpsc::{self, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use nas_surveillance::{
     config::Settings,
+    delivery::{
+        DeliveryAdapter, DeliveryLoop, DeliveryNotice, Dispatch, NoticeOutcome, Operation,
+        PartRequest, PayloadError, PreparedPart, PreparedReader, SendOutcome, SourceKind,
+        SourceReader, SourceSpan,
+    },
+    storage::{MediaJobId, MediaStorage, TransferLane, TransferSpool},
     transfer::{
-        ArchiveResume, Audio, AuthorizedSource, Cancellation, Part, PartId, Payload, PayloadInfo,
-        PayloadKind, Progress, Request, SourceInterval, TransferError, Workspace, prepare,
+        ArchiveResume, Audio, AuthorizedSource, Cancellation, DeliveryPayload, Part, PartId,
+        Payload, PayloadInfo, PayloadKind, Progress, Request, SourceInterval, TransferError,
+        Workspace, prepare, prepare_delivery,
     },
 };
+use sha2::{Digest, Sha256};
 
 const JOB: u64 = 27;
 const MIN_CEILING: u64 = 256_000;
@@ -1199,4 +1211,187 @@ fn submillisecond_audio_dropouts_keep_the_exact_sample_timeline() {
         assert_audio_alignment(&expected, &actual);
         assert_eq!(hash(&path), original);
     }
+}
+
+struct ReservedArchive {
+    storage: Arc<Mutex<MediaStorage>>,
+    spool: TransferSpool,
+    job: MediaJobId,
+    spool_margin: u64,
+    pressure: bool,
+    described: Mutex<Vec<SourceSpan>>,
+    expected_hash: Mutex<Option<[u8; 32]>>,
+    result: Sender<Result<u64, PayloadError>>,
+}
+
+impl DeliveryAdapter for ReservedArchive {
+    type Payload = DeliveryPayload;
+
+    fn prepare(
+        &self,
+        source: SourceReader<'_>,
+        request: PartRequest,
+        ceiling: u64,
+        _: &Operation,
+    ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
+        assert_eq!(source.job(), self.job);
+        assert_eq!(source.kind(), SourceKind::Archive);
+        match request {
+            PartRequest::Describe { ordinal, previous } => {
+                let described = self.described.lock().unwrap();
+                assert_eq!(ordinal, described.len() as u64);
+                assert_eq!(previous, described.last().copied());
+            }
+            PartRequest::Regenerate { part, expected } => {
+                assert_eq!(part.job, self.job);
+                assert_eq!(part.ordinal, 0);
+                let described = self.described.lock().unwrap();
+                assert!(described.len() > 1);
+                assert_eq!(described[0], expected.source);
+                assert_eq!(described.last().unwrap().end, 3_200_000);
+                *self.expected_hash.lock().unwrap() = Some(expected.sha256);
+                // Leave exactly the full preparation budget available.
+                let mut store = self.storage.lock().unwrap();
+                let writer = store.begin_spool(None).unwrap();
+                drop(store.grow(writer, self.spool_margin, 0).unwrap());
+            }
+        }
+
+        let prepared = prepare_delivery(source, request, ceiling, &self.spool);
+        if self.pressure {
+            assert!(matches!(request, PartRequest::Describe { ordinal: 0, .. }));
+            assert_eq!(prepared.as_ref().err(), Some(&PayloadError::Admission));
+            self.result.send(Err(PayloadError::Admission)).unwrap();
+        } else {
+            let part = prepared.as_ref().unwrap();
+            assert!(part.payload.info().bytes < ceiling);
+            assert_eq!(part.payload.info().source_end, Duration::from_millis(3200));
+            if let PartRequest::Describe { previous, .. } = request {
+                assert_eq!(part.source.start, previous.map_or(0, |span| span.end));
+                assert_eq!(part.last, part.source.end == 3_200_000);
+                self.described.lock().unwrap().push(part.source);
+            }
+        }
+        prepared
+    }
+
+    fn send(
+        &self,
+        dispatch: &mut Dispatch<PreparedReader<Self::Payload>>,
+        _: &Operation,
+    ) -> SendOutcome {
+        assert_eq!(dispatch.part().job, self.job);
+        assert_eq!(dispatch.part().ordinal, 0);
+        let info = dispatch.prepared_payload().info();
+        assert_eq!(info.bytes, dispatch.byte_len());
+        let mut hash = Sha256::new();
+        let bytes = io::copy(dispatch, &mut hash).unwrap();
+        assert_eq!(bytes, info.bytes);
+        let actual: [u8; 32] = hash.finalize().into();
+        assert_eq!(Some(actual), *self.expected_hash.lock().unwrap());
+        self.result.send(Ok(bytes)).unwrap();
+        SendOutcome::Rejected
+    }
+
+    fn notify(&self, _: DeliveryNotice, _: &Operation) -> NoticeOutcome {
+        NoticeOutcome::Delivered
+    }
+}
+
+#[test]
+#[ignore = "requires local FFmpeg and FFprobe"]
+fn automatic_archive_regenerates_with_a_fixed_spool_budget() {
+    let fixture = Fixture::new();
+    let media = fixture.media("automatic.mp4", "3.2", "640x360", "libx264", true);
+    let initial_hash = hash(&media);
+    let len = fs::metadata(&media).unwrap().len();
+    assert!(len > MIN_CEILING);
+
+    let spool_cap = 7 * 1_048_576 + 2 * MIN_CEILING;
+    // At the minimum cap an archive reserves one preview slot, plus
+    // the capture allowance. Each transfer reserves ceiling minus one.
+    let spool_margin = 2;
+    let settings = Settings::parse(
+        &include_str!("../config.example.toml")
+            .replace("/data/", &format!("{}/", fixture.root.display()))
+            .replace("control = []", "control = [{actor = 1, route = 2}]")
+            .replace("delivery_routes = []", "delivery_routes = [2]")
+            .replace(
+                "min_archive_free_bytes = 10000000000",
+                "min_archive_free_bytes = 1",
+            )
+            .replace(
+                "spool_bytes = 536870912",
+                &format!("spool_bytes = {spool_cap}"),
+            )
+            .replace(
+                "video_max_bytes = 45000000",
+                &format!("video_max_bytes = {MIN_CEILING}"),
+            ),
+    )
+    .unwrap();
+    let now = 1_000;
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let event = store.start_incident(now).unwrap();
+    let id = store.begin_archive(event).unwrap();
+    let mut grant = store.grow(id, 1, len).unwrap();
+    io::copy(
+        &mut File::open(media).unwrap(),
+        grant.output.as_mut().unwrap(),
+    )
+    .unwrap();
+    drop(grant);
+    store.publish(id, now, &[]).unwrap();
+    store.fail_preview(event.incident).unwrap();
+    let job = store.automatic_jobs_after_at(id, None, now).unwrap()[0].0;
+    let original = fixture.root.join("recordings").join(event.archive_name());
+    assert_eq!(hash(&original), initial_hash);
+    let blocked = store.begin_spool(None).unwrap();
+    drop(store.grow(blocked, spool_margin + 1, 0).unwrap());
+
+    let workspaces = fixture.spool.join("transfer-workspaces");
+    let spool = store.transfer_spool();
+    let store = Arc::new(Mutex::new(store));
+    let run = |time, pressure| {
+        let (result, observed) = mpsc::channel();
+        let adapter = ReservedArchive {
+            storage: Arc::clone(&store),
+            spool: spool.clone(),
+            job,
+            spool_margin,
+            pressure,
+            described: Mutex::default(),
+            expected_hash: Mutex::default(),
+            result,
+        };
+        let delivery =
+            DeliveryLoop::with_clock(Arc::clone(&store), adapter, move || Ok(time)).unwrap();
+        let handle = delivery.handle();
+        let worker = thread::spawn(move || delivery.run());
+        let result = observed.recv_timeout(Duration::from_secs(30));
+        handle.stop();
+        worker.join().unwrap().unwrap();
+        result.unwrap()
+    };
+
+    assert_eq!(run(now, true), Err(PayloadError::Admission));
+    assert!(!workspaces.exists());
+    let retry = {
+        let mut store = store.lock().unwrap();
+        store.retire_at(blocked, now).unwrap();
+        store.delivery_status(job).unwrap().retry_at_ms.unwrap()
+    };
+    assert!((1..MIN_CEILING).contains(&run(retry, false).unwrap()));
+    assert_eq!(fs::read_dir(&workspaces).unwrap().count(), 0);
+    drop(
+        spool
+            .reserve(
+                TransferLane::Archive,
+                Instant::now() + Duration::from_secs(5),
+                Cancellation::default(),
+            )
+            .unwrap(),
+    );
+    assert_eq!(fs::read_dir(workspaces).unwrap().count(), 0);
+    assert_eq!(hash(&original), initial_hash);
 }

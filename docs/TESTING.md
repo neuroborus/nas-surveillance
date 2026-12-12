@@ -66,12 +66,14 @@ decoding, MPEG-TS and ADTS streams, the seekable `fd` protocol, and raw
 grayscale and PCM output. Missing required tools block the media gate.
 The regular workspace gate leaves media cases ignored and requires neither tool.
 
-The gate runs the ignored `camera::tests::v4l2_` and `service::tests::` unit
-regressions before the capture and recording suites. Generated absolute
-timestamps drive the production V4L2 gate without devices. The cases cover
-startup rejection of zero, missing and implausible timestamps, jitter and
-dropped-frame gaps, the three-period cap at 30 and 1 fps, and reset latching before both media
-branches. A capture fixture checks video and grayscale timing against AAC
+The gate runs ignored `camera::tests::v4l2_` and `service::tests::` regressions
+before capture and recording. The service group skips `hosted_manual_media_`.
+The dedicated serial manual group runs three cases once each. The automatic
+group runs the prepared-v9 case, four canonical cases and three mixed cases.
+Generated absolute timestamps drive the production V4L2 gate without
+devices. The cases cover startup rejection of zero, missing and implausible
+timestamps, jitter and dropped-frame gaps, the three-period cap at 30 and
+1 fps, and reset latching before both media branches. A capture fixture checks video and grayscale timing against AAC
 at startup and after reopen, then checks interruption and release after a
 stall, including revocation of held leases. A generated H.264 format switch
 exercises the installed FFmpeg frame-change policy and checks that the graph
@@ -91,7 +93,8 @@ generation-scoped path reporting. The video-only fixture covers an open-pipe
 decode rejection and verifies that a source fault or timestamp reset observed
 during the short diagnostic drain still wins.
 
-The transfer suite runs serially after capture and recording. It requires
+The transfer suite and the FFmpeg-backed fake hosted delivery cases run
+serially after capture and recording. Transfer preparation requires
 FFmpeg and FFprobe 6.1 or later with the `fd` protocol, libx264 and AAC, a
 Linux workspace filesystem that supports `O_TMPFILE`, and `sha256sum` for
 original-byte comparisons.
@@ -384,6 +387,71 @@ during open, before storage creates a staging file.
 An interrupted spool retirement fixture verifies that replay releases the
 reservation and preserves a foreign replacement.
 
+### Validated storage admission
+
+Storage-owned and integration fixtures use disposable workspace directories.
+They exercise private creation, populated v3 migration, v9 reopen and schema
+refusal, including preservation of committed intent, incident and part
+history, and delivery job identity. A subprocess exits with committed WAL
+data and live sidecars to exercise SQLite crash recovery on validated reopen.
+A second subprocess holds the directory lock while both media openers
+attempt admission, leaving an absent database absent and an existing older
+database byte-identical with no sidecars. Invalid preflight and admission
+preserve both states when a checked role is replaced with a symlink. Other
+fixtures cover read-only connection refusal before SQL setup, deferred route
+and recovery changes, and recording-credit restoration after prepared handoff.
+Escaped writers, leases and write-space connections independently retain
+ownership. File transitions retain it through cancellation or successful cleanup.
+
+On the standalone checked-store revision `bbb6c23`, focused offline
+development runs under the non-root workspace user with Rust 1.100.1 and
+SQLite 3.45.1 passed 92 storage unit tests and 33 storage, delivery and
+preflight integration tests. Focused review repairs passed the exact-fit
+recording-credit and escaped-owner fixtures on the same toolchain and SQLite
+version.
+
+On the v9 assembly based on `bde96c0`, focused offline development runs
+under the non-root workspace user with Rust 1.100.1 and SQLite 3.45.1 passed
+104 storage unit tests and all 34 integration tests in `storage`,
+`storage_delivery` and `storage_preflight`. These exercised older schema
+migration, per-route queue holds, invalid preflight, effective read-only
+refusal, competing ownership and preparation with route policy, attempts and
+accepted publications still pending.
+
+The Native FINALIZE run for the earlier checked-store source passed
+repository validation, formatting, Clippy,
+Rustdoc and 267 workspace tests. The synthetic media gate passed 37 fixtures
+with FFmpeg and FFprobe 6.1.1, covering three V4L2 timing, two source
+quiescence, eight capture, 12 recording and 12 transfer cases. The archive
+handoff fixture decoded sealed A/V and reopened interrupted video. The
+HEAD-relative whitespace check also passed.
+
+The supervising operator tested the exact canonical prepared-store source
+`73d4d5940accab0ad953a4590d94ad28ecfa5b9b` in offline Ubuntu 26.04 under a
+non-root identity with a read-only container root. Host evidence covers 12
+preflight, 16 storage integration and 29 recording-grant cases.
+
+Refusal fixtures compare database and sidecar entries and bytes after role
+or database substitution, unsafe ownership or file type, and unsafe or
+orphaned sidecars. The non-root fixtures verify effective access after
+permission changes to roles, the database and sidecars. A synchronized
+directory rename after read-only inspection and before the final handoff
+check leaves both directories without a database or sidecars.
+
+The supplied Linux HOST probe observed the same filename behavior on SQLite
+3.45.1 and minimal Ubuntu 26.04 SQLite 3.46.1. A literal no-symlink filename
+opened with `SQLITE_OPEN_NOFOLLOW`. The spelling
+`/proc/self/fd/<dir>/db` with that flag failed with `SQLITE_CANTOPEN` (14),
+extended `SQLITE_CANTOPEN_SYMLINK` (1550), and created no file. Removing the
+flag let SQLite canonicalize that spelling back to the literal directory.
+These are disposable filename observations. HOST characterization of a
+concurrent parent replacement across SQLite's own lookup is pending. Use
+two disposable directories with distinguishable database contents. Compare
+a replacement completed before the final handoff check with one completed
+after that check and before SQLite's lookup, and record which entries each
+connection and sidecar operation touches.
+[SQLite open flags](https://sqlite.org/c3ref/open.html)
+
 ### Archive and durable delivery
 
 The pending-claim retirement fixture verifies that the descriptor stays open
@@ -626,6 +694,10 @@ The hosted transport fixtures use synthetic requests and an in-process fake
 HTTP client. They cover polling offsets and response bounds, update context,
 JSON and multipart encoding, file size limits and premature EOF, typed
 receipts, rate limits, and ambiguous sends without automatic resend.
+The cancellable transport fixtures exercise exact multipart length,
+interrupted bodies, premature EOF, typed rate limits and mismatched or
+lost receipts. They stall body consumption, a reader, the response and
+the resolver to verify cancellation and joining at the relevant boundary.
 [Transport contract](ARCHITECTURE.md#hosted-telegram-transport)
 
 The control fixtures use synthetic updates, fake polling and typed ingress,
@@ -635,6 +707,8 @@ advancement, duplicate suppression, backpressure, retries, oversized batches,
 acknowledgement queue saturation and shutdown. Two cases run the session
 through fake HTTP and verify whole-batch rejection for a malformed wire update
 and the full rate-limit delay from poll return.
+A focused convergence regression on Rust 1.100.1 passed same-offset retries
+after pre-dispatch interruption, including the backoff cap and success reset.
 [Control input contract](ARCHITECTURE.md#telegram-control-input)
 
 ### Telegram service binding
@@ -657,7 +731,79 @@ The media cases check expiry at delivery start and retry of the same captured
 payload.
 [Adapter contract](ARCHITECTURE.md#telegram-control-input)
 
+### Hosted automatic delivery and lookup
+
+Portable fake HTTP covers private-route lookup, timed expiry and renewal,
+cancellation, durable receipts and rate-limited archive splits. Workspace
+fixtures verify rollback, canonical spool custody and accepted archive replay.
+The synthetic gate includes four canonical and three mixed ignored automatic
+cases. The mixed cases exercise preview progress during original and manual
+stalls, verification withdrawal and stable ambiguous-part retry.
+
+### Expiring hosted route verification
+
+Fixtures exercise refreshed private proofs, route removal during requests,
+expiry while a lookup is stalled and fail-closed eligibility. Receipt fixtures
+hold SQLite busy at on-time settlement and verify suppression on expiry or
+removal. Notice cases cover queued and started sends, coalescing, ambiguity,
+and durable retry when shutdown interrupts an unstarted notice under SQLite
+contention.
+
+### Hosted manual delivery
+
+The dedicated serial media group covers generated JPEGs and five-second MP4s,
+A/V timing and degraded audio, capture release before send, exact requester
+authorization, prepared retries, expiry and cancellation. The mixed fixture
+drives typed controls, the shared client and automatic delivery with portable
+fake HTTP. It observes automatic preview delivery and recorder status while
+a manual send is stalled.
+[Hosted binder contract](ARCHITECTURE.md#telegram-control-input)
+
+### Bounded startup replay
+
+Prepared startup uses the verified owner through route reconciliation,
+workspace and notice recovery, accepted publication, preview holds and
+interrupted writer classification. Fixtures exercise ready delivery at spool
+capacity, replay paging and stable IDs, along with fatal error propagation
+during cancellation and malformed versus temporarily inaccessible preview claims.
+
+#### Interrupted archive writers
+
+Existing fixtures cover cancellation around output verification, replacement,
+truncate, sync and retirement. A retained writer survives pressure and restart,
+then publishes the same playable original and delivery identity after headroom
+returns. The joint runtime fixture exercises the real archive coordinator and
+hosted loop during a stalled writer, including status, manual source release,
+armed and disarmed completion, and cancellation or fatal replay. A gated
+source operation verifies exclusive custody after replay exits.
+
+### Accepted release source receipts
+
+These results apply to the independently accepted source revisions. The
+assembled candidate requires its own Native FINALIZE evidence.
+
+- Ubuntu 26.04, FFmpeg 8, non-root, read-only and network-disabled. Archive
+  receipt `fe8e23c6-bb84-41ac-b1b1-e21870af819c` rev716 at
+  `7d1668f728a17d65c9c6eb515f7213141d111632` passed two automatic archive
+  fixtures, including sealed A/V and restarted video playback.
+- The same platform profile passed seven bounded startup tests at
+  `4a664ebf02847ea78d52fe81f2d50ccceebfd6a7` and eight startup,
+  34 recording grant and 13 media recording tests at
+  `69d496e42e707e02d1a723d7f8843ea83d61ab86`, writer recovery receipt
+  `d3456182-333d-4756-8529-eef7546b27b6` rev480.
+- Canonical hosted receipt `e14fa8e5-c560-4b88-a119-dd9871f59f2c` rev219
+  at `180026286943ea42b5ed723c4cc356e02d317b10` passed 17 notice,
+  11 automatic and two manual cases on the Ubuntu 26.04 profile.
+- Accepted mixed source `8c2a49375bfa94fe6a858af46d5a971215a36fdf` run
+  `w4YUs94Z` passed the 45-case synthetic gate on Linux 7.0.0, Rust 1.100.1,
+  SQLite 3.45.1, and FFmpeg and FFprobe 6.1.1-3ubuntu5.
+
 ## Hosted video preparation
+
+On the accepted hosted source, a focused transfer run passed 13 cases
+with FFmpeg 6.1.1 and Rust 1.100.1. This includes exact-budget
+regeneration of an unconfirmed archive part and the preserved timestamped
+sample-gap fixture.
 
 The accepted transfer component passed all 12 synthetic cases in a separate
 offline supervisor run. They cover in-place reuse, strict byte ceilings,
@@ -686,10 +832,9 @@ owned by Native Worker FINALIZE for the assembled candidate.
 
 ## Release package gates
 
-The bootstrap repair assigns exactly `CARGO_NET_OFFLINE=true just check`,
-`CARGO_NET_OFFLINE=true just check-media`, and `git diff --check HEAD` to
-Runner Native FINALIZE. Runner verifies package script syntax separately with
-`sh -n container/dependencies.sh`. Runner uses separate gates for the complete
+Native FINALIZE owns exactly `CARGO_NET_OFFLINE=true just check`,
+`CARGO_NET_OFFLINE=true just check-media`, and `git diff --check HEAD` for
+this assembly. Runner uses separate gates for the complete
 tracked and untracked inventory, specification byte identity against the parent,
 and `git diff --no-index --check /dev/null <file>` for each added file outside
 the index. The repository validator regression under [local gates](#local-gates)
@@ -839,12 +984,13 @@ The supervising operator's wrong-mount and unwritable-mount acceptance
 remains pending until Runner releases the checkout and the assembled entry
 point is available. Verify the actual host bind sources and their
 disjointness, including a descendant mounted directly at a separate role
-path. Verify rejection of unwritable mounts under the non-root deployment
-identity. The container preflight sees only its visible ancestor chains.
+path. Verify effective access and mount identity under the non-root
+deployment identity, including a read-only mount of the same inode and
+replacement of a role mount between preflight and admission. The container
+preflight sees only its visible ancestor chains.
 
-The production entry point, recorder and archive worker composition,
-polling startup, hosted reply and media delivery, and live storage and
-delivery adapter wiring remain pending. Full-service acceptance still includes
+The production entry point, polling composition and live delivery acceptance
+remain pending. Full-service acceptance still includes
 target calibration, capture and A/V behavior, playable recording and delivery,
 deployment, and resource use. The supervising operator owns target validation
 and readiness reporting through the existing Telegram relay, including

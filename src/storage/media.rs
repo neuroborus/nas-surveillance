@@ -1,10 +1,14 @@
 //! Owned media reservations, publication, upload leases and retention.
 
-use super::{EventPart, IncidentId, Storage, StorageError, database_name};
+use super::{
+    DeliveryRoutePolicy, EventPart, IncidentId, PreflightError, Storage, StorageError,
+    StoragePreflight, StorageRole, database_name, preflight::require_private_directory,
+};
 use crate::{
-    config::Settings,
-    delivery::DeliverySignal,
-    orchestrator::{ActorId, RouteId},
+    config::{HOSTED_VIDEO_LIMIT_BYTES, MAX_ARCHIVE_WORKERS, Settings},
+    delivery::{DeliveryNotice, DeliverySignal, SourceKind},
+    orchestrator::{ActorId, DesiredState, RouteId},
+    transfer::{Cancellation, Workspace},
 };
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::{
@@ -15,7 +19,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Take, Write},
     mem::MaybeUninit,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -37,13 +41,16 @@ pub(crate) use checkpoints::PendingSource;
 mod producer;
 pub use producer::MediaProducer;
 mod recording_grants;
-pub(crate) use recording_grants::{HandoffInputs, ValidatedOutput};
+pub(crate) use recording_grants::{Handoff, HandoffInputs, ValidatedOutput};
 pub use recording_grants::{
     JournalWriter, RecordingAllocation, RecordingCheckpoint, RecordingGrant, RecordingLimits,
     RecordingStart, RecordingState, TransferReservation, TransferWriter,
 };
 mod scheduler;
 pub(crate) use scheduler::{AdmissionPass, FileCandidate, Maintenance};
+mod startup;
+pub(crate) use startup::StartupAdmission;
+pub use startup::{StartupProgress, StartupReplay};
 
 const BATCH: i64 = 32;
 const MAX_RECOVERY_FAILURES: usize = 32;
@@ -54,6 +61,7 @@ pub enum MediaError {
     State(StorageError),
     File,
     Unavailable,
+    Cancelled,
     Pressure,
 }
 
@@ -63,6 +71,7 @@ impl fmt::Display for MediaError {
             Self::State(error) => error.fmt(f),
             Self::File => f.write_str("owned media filesystem operation failed"),
             Self::Unavailable => f.write_str("media operation is unavailable"),
+            Self::Cancelled => f.write_str("media operation was cancelled"),
             Self::Pressure => f.write_str("media storage capacity is exhausted"),
         }
     }
@@ -73,6 +82,12 @@ impl std::error::Error for MediaError {}
 impl From<StorageError> for MediaError {
     fn from(error: StorageError) -> Self {
         Self::State(error)
+    }
+}
+
+impl From<PreflightError> for MediaError {
+    fn from(error: PreflightError) -> Self {
+        Self::State(error.into())
     }
 }
 
@@ -97,6 +112,12 @@ pub struct MediaId(i64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MediaJobId(i64);
 
+impl MediaJobId {
+    pub(crate) fn number(self) -> i64 {
+        self.0
+    }
+}
+
 impl fmt::Display for MediaJobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -116,6 +137,7 @@ pub enum RecoveryTransition {
     Retirement,
     PreviewDeletion,
     PreviewVerification,
+    Recording,
 }
 
 /// The recorder's assessment after storage has replayed accepted publications.
@@ -145,8 +167,9 @@ pub struct MediaWriter {
     handoff_claim: Option<SourceClaim>,
     #[cfg(test)]
     max_write: usize,
+    preview_transfer_blocks: Option<u128>,
     _held: Arc<()>,
-    _owner: Arc<File>,
+    _owner: Arc<StoreOwner>,
 }
 
 impl MediaWriter {
@@ -178,9 +201,13 @@ impl MediaWriter {
     }
 
     pub fn sync_all(&self) -> io::Result<()> {
+        self.sync_all_checked(&|| false)
+    }
+
+    pub(crate) fn sync_all_checked(&self, cancelled: &impl Fn() -> bool) -> io::Result<()> {
         let mut space = self.space.lock().map_err(|_| io::ErrorKind::Other)?;
         if let Some(claim) = &self.handoff_claim {
-            return space.handoff_sync(self.key, &self.file, claim, || Ok(()));
+            return space.handoff_sync_checked(self.key, &self.file, claim, cancelled);
         }
         space.sync_writer(self.key, &self.file)
     }
@@ -200,11 +227,31 @@ impl Seek for MediaWriter {
 
 impl MediaWriter {
     fn write_bounded(&mut self, buf: &[u8], limit: u64) -> io::Result<usize> {
+        self.write_bounded_checked(buf, limit, &|| false)
+    }
+
+    pub(crate) fn write_checked(
+        &mut self,
+        buf: &[u8],
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<usize> {
+        self.write_bounded_checked(buf, self.limit, cancelled)
+    }
+
+    fn write_bounded_checked(
+        &mut self,
+        buf: &[u8],
+        limit: u64,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<usize> {
+        let check = || producer::check_cancelled(cancelled).map_err(io::Error::other);
+        check()?;
         if buf.is_empty() {
             return Ok(0);
         }
         let mut space = self.space.lock().map_err(|_| io::ErrorKind::Other)?;
         let mut file = &*self.file;
+        check()?;
         let position = file.stream_position()?;
         if buf.len() as u64 > limit.saturating_sub(position) {
             return Err(io::ErrorKind::FileTooLarge.into());
@@ -213,6 +260,7 @@ impl MediaWriter {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let metadata = self.file.metadata()?;
+        check()?;
         if self.exclusive && metadata.nlink() != 1 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -229,9 +277,10 @@ impl MediaWriter {
                     .get(&self.key)
                     .is_some_and(|tracked| tracked.dirty)
             {
-                space.handoff_sync(self.key, &self.file, claim, || Ok(()))?;
+                space.handoff_sync_checked(self.key, &self.file, claim, cancelled)?;
+                check()?;
             }
-            space.settle(Some(self.key.0))?;
+            space.settle_checked(Some(self.key.0), cancelled)?;
             let needed = if position == length || self.key.1 != WriterFile::Source || self.exclusive
             {
                 let end = position + buf.len() as u64;
@@ -242,7 +291,23 @@ impl MediaWriter {
             } else {
                 space.reserved - space.owned_placed()
             };
-            if !space.fits(&self.budget, needed).map_err(io::Error::other)? {
+            let capture = space.capture_headroom(unit).map_err(io::Error::other)?;
+            let fits = if let Some(transfer_blocks) = self.preview_transfer_blocks
+                && position == length
+                && space.transfer_slots & !1 != 0
+            {
+                let placed = space
+                    .files
+                    .get(&self.key)
+                    .ok_or(io::ErrorKind::Other)?
+                    .placed;
+                let needed = grant_blocks(self.limit, 0, 0, unit) - u128::from(placed);
+                space.fits_preview_capture(&self.budget, needed + capture, transfer_blocks)
+            } else {
+                space.fits(&self.budget, needed + capture)
+            }
+            .map_err(io::Error::other)?;
+            if !fits {
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
         } else if space
@@ -250,8 +315,9 @@ impl MediaWriter {
             .get(&self.key)
             .is_some_and(|tracked| tracked.failed)
         {
-            space.settle(Some(self.key.0))?;
+            space.settle_checked(Some(self.key.0), cancelled)?;
         }
+        check()?;
         invalidate_output(&mut self.invalidate_output, &space.failure_db, self.key.0)?;
         space
             .files
@@ -261,16 +327,7 @@ impl MediaWriter {
         #[cfg(test)]
         let buf = &buf[..buf.len().min(self.max_write)];
         if let Some(claim) = &self.handoff_claim {
-            return space.handoff_operation(self.key, || {
-                recording_grants::same_entry(claim, &self.file)?;
-                loop {
-                    match file.write(buf) {
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                        result => return result,
-                    }
-                }
-            });
+            return space.handoff_write(self.key, &self.file, claim, buf, cancelled);
         }
         file.write(buf)
     }
@@ -292,7 +349,7 @@ pub struct UploadLease {
     job: MediaJobId,
     deadline: Instant,
     held: Option<Arc<AtomicBool>>,
-    owner: Arc<File>,
+    owner: Arc<StoreOwner>,
     delivery_signal: Weak<DeliverySignal>,
 }
 
@@ -309,6 +366,10 @@ impl Drop for UploadLease {
 impl UploadLease {
     pub fn byte_len(&self) -> u64 {
         self.byte_len
+    }
+
+    pub(crate) fn file(&self) -> Option<&File> {
+        self.file.as_ref().map(Take::get_ref)
     }
 
     pub(crate) fn identity(&self) -> Weak<AtomicBool> {
@@ -485,24 +546,48 @@ struct WriteSpace {
     reserved: u128,
     transfer_blocks: HashMap<(u64, u64), u64>,
     files: HashMap<(MediaId, WriterFile), TrackedFile>,
+    transfer_slots: u16,
+    preview_capture: u64,
+    // Unspent headroom backed by a hosted archive admission. Publication of
+    // a preview does not replenish it. A new archive can fund another window.
+    protected_capture: u128,
+    capture_epoch: u64,
+    anonymous_transfer_bytes: u64,
+    transfer_placed: HashMap<u32, Arc<AtomicU64>>,
+    transfer_directories: HashMap<u32, (u128, u128)>,
+    pending_spool_growth: HashMap<MediaId, u64>,
     #[cfg(test)]
     available_override: Option<u64>,
     #[cfg(test)]
     publication_sync_blocker: Option<Connection>,
+    _owner: Arc<StoreOwner>,
+    #[cfg(test)]
+    fail_next_handoff_journal_sync: Option<i32>,
 }
 
 impl WriteSpace {
-    fn open(database: &Path) -> Result<Self, MediaError> {
-        Ok(Self {
-            failure_db: Storage::open_database(database)?,
+    fn new(failure_db: Connection, owner: &Arc<StoreOwner>, preview_capture: u64) -> Self {
+        Self {
+            failure_db,
             reserved: 0,
             transfer_blocks: HashMap::new(),
+            transfer_slots: 0,
+            preview_capture,
+            protected_capture: 0,
+            capture_epoch: 0,
+            anonymous_transfer_bytes: 0,
+            transfer_placed: HashMap::new(),
+            transfer_directories: HashMap::new(),
+            pending_spool_growth: HashMap::new(),
             files: HashMap::new(),
             #[cfg(test)]
             available_override: None,
             #[cfg(test)]
             publication_sync_blocker: None,
-        })
+            #[cfg(test)]
+            fail_next_handoff_journal_sync: None,
+            _owner: Arc::clone(owner),
+        }
     }
 
     fn track(
@@ -533,6 +618,16 @@ impl WriteSpace {
     }
 
     fn settle(&mut self, current: Option<MediaId>) -> io::Result<()> {
+        self.settle_checked(current, &|| false)
+    }
+
+    fn settle_checked(
+        &mut self,
+        current: Option<MediaId>,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let check = || producer::check_cancelled(cancelled).map_err(io::Error::other);
+        check()?;
         if let Some(id) = current {
             self.report_pending_failure(id)?;
         }
@@ -541,6 +636,7 @@ impl WriteSpace {
             if tracked.handoff {
                 continue;
             }
+            check()?;
             tracked.persist_failure(&self.failure_db, media)?;
             if !tracked.dirty || (tracked.failed && Some(media) != current) {
                 continue;
@@ -612,6 +708,15 @@ impl WriteSpace {
     }
 
     fn sync_staging(&mut self, id: MediaId, files: &[(WriterFile, &File)]) -> io::Result<()> {
+        self.sync_staging_checked(id, files, &|| false)
+    }
+
+    fn sync_staging_checked(
+        &mut self,
+        id: MediaId,
+        files: &[(WriterFile, &File)],
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
         // A later successful sync does not establish that the earlier failed
         // writeback reached disk. Keep the staging ineligible for publication.
         let keys = WriterFile::ALL.map(|kind| (id, kind));
@@ -623,11 +728,18 @@ impl WriteSpace {
                 }
             }
         }
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if !begin_writeback_check(&self.failure_db, id)? {
             return Err(writeback_unverified());
         }
         let mut observed = [0; WriterFile::ALL.len()];
         for (key, placed) in keys.into_iter().zip(&mut observed) {
+            if cancelled() {
+                finish_writeback_check(&self.failure_db, id)?;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             if let Some(tracked) = self.files.get_mut(&key) {
                 tracked.placed = 0;
                 let result = tracked.check_sync().and_then(|()| tracked.file.sync_all());
@@ -649,6 +761,10 @@ impl WriteSpace {
             }
         }
         for &(kind, file) in files {
+            if cancelled() {
+                finish_writeback_check(&self.failure_db, id)?;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             if self.files.contains_key(&(id, kind)) {
                 continue;
             }
@@ -676,6 +792,44 @@ impl WriteSpace {
         Ok(())
     }
 
+    fn spool_usage(&self, protect_capture: bool) -> Result<(u128, u64), MediaError> {
+        // Read durable use and every provisional writer in one snapshot.
+        // A writer may have committed while file setup ran outside this lock.
+        let snapshot = self.failure_db.unchecked_transaction()?;
+        let (used, mut captured): (u64, u64) = snapshot.query_row(
+            "SELECT bytes, CASE WHEN ? THEN (
+                SELECT coalesce(sum(source_bytes), 0) FROM media
+                WHERE automatic_preview = 1 AND phase = 'writing'
+             ) ELSE 0 END FROM media_usage WHERE spool = 1",
+            [protect_capture],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut used = u128::from(used) + u128::from(self.anonymous_transfer_bytes);
+        let mut pending = snapshot
+            .prepare_cached("SELECT source_bytes, automatic_preview FROM media WHERE id = ?")?;
+        for (&id, &target) in &self.pending_spool_growth {
+            let (saved, preview): (u64, bool) =
+                pending.query_row([id.0], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let growth = target.saturating_sub(saved);
+            used += u128::from(growth);
+            if protect_capture && preview {
+                captured = captured.saturating_add(growth);
+            }
+        }
+        drop(pending);
+        snapshot.commit()?;
+        Ok((used, captured))
+    }
+
+    fn capture_headroom(&self, unit: u64) -> Result<u128, MediaError> {
+        if self.transfer_slots & !1 == 0 {
+            return Ok(0);
+        }
+        let (_, captured) = self.spool_usage(true)?;
+        Ok(grant_blocks(self.preview_capture, 0, 0, unit)
+            - grant_blocks(captured.min(self.preview_capture), 0, 0, unit))
+    }
+
     fn transfer_placed(&self) -> u128 {
         self.transfer_blocks.values().copied().map(u128::from).sum()
     }
@@ -698,17 +852,388 @@ impl WriteSpace {
     }
 
     fn fits(&self, budget: &WriterBudget, needed: u128) -> Result<bool, MediaError> {
-        #[cfg(test)]
-        let available = if let Some(available) = self.available_override {
-            available
-        } else {
-            available_space(&budget.directory)?.0
-        };
-        #[cfg(not(test))]
-        let available = available_space(&budget.directory)?.0;
-
-        Ok(u128::from(available) >= u128::from(budget.floor) + needed)
+        // Owners publish observed allocations before we sample free space.
+        // They clear the credit under this mutex before closing a candidate.
+        let placed: u128 = self
+            .transfer_placed
+            .values()
+            .map(|placed| u128::from(placed.load(Ordering::Acquire)))
+            .sum();
+        Ok(u128::from(self.available(budget)?)
+            >= u128::from(budget.floor) + needed - placed - self.placed_transfer_directories())
     }
+
+    fn available(&self, budget: &WriterBudget) -> Result<u64, MediaError> {
+        #[cfg(test)]
+        if let Some(available) = self.available_override {
+            return Ok(available);
+        }
+        Ok(available_space(&budget.directory)?.0)
+    }
+
+    fn fits_preview_capture(
+        &self,
+        budget: &WriterBudget,
+        needed: u128,
+        transfer_blocks: u128,
+    ) -> Result<bool, MediaError> {
+        let idle_transfer = if self.transfer_slots & 1 == 0 {
+            transfer_blocks
+        } else {
+            0
+        };
+        Ok(
+            u128::from(self.available(budget)?)
+                >= u128::from(budget.floor) + needed + idle_transfer,
+        )
+    }
+
+    fn placed_transfer_directories(&self) -> u128 {
+        let slots: u128 = self
+            .transfer_directories
+            .values()
+            .map(|&(slot, _)| slot)
+            .sum();
+        let root = self
+            .transfer_directories
+            .values()
+            .map(|&(_, root)| root)
+            .max()
+            .unwrap_or(0);
+        slots + root
+    }
+}
+
+/// Automatic preparation uses independently admitted archive and preview slots.
+#[derive(Clone, Copy)]
+pub enum TransferLane {
+    Preview,
+    Archive,
+}
+
+// Bit zero is the preview slot. Its budget is charged whenever an archive
+// is admitted, including while the preview slot is idle.
+fn charged_transfer_slots(occupied: u16) -> u128 {
+    u128::from(occupied.count_ones() + u32::from(occupied != 0 && occupied & 1 == 0))
+}
+
+/// Shares MediaStorage's durable spool accounting and filesystem pool.
+#[derive(Clone)]
+pub struct TransferSpool {
+    space: Arc<Mutex<WriteSpace>>,
+    budget: WriterBudget,
+    transfer: TransferBudget,
+    owner: Arc<StoreOwner>,
+}
+
+#[derive(Clone, Copy)]
+struct TransferBudget {
+    cap: u64,
+    payload: u64,
+    preview_capture: u64,
+    archive_workers: u32,
+}
+
+#[derive(Default)]
+struct CaptureHeadroom {
+    remaining: u128,
+    consumed: u128,
+}
+
+impl TransferBudget {
+    fn blocks(self, unit: u64) -> u128 {
+        // One candidate at a time, plus its private directory and the
+        // workspace parent's directory allocation.
+        grant_blocks(self.payload, 0, 0, unit) + 2 * u128::from(unit)
+    }
+
+    /// Check the logical cap and account for incoming preview growth.
+    fn admit_spool(
+        self,
+        space: &WriteSpace,
+        slots: u16,
+        spool_growth: u64,
+        preview_growth: Option<u64>,
+        unit: u64,
+    ) -> Result<CaptureHeadroom, MediaError> {
+        // A preview transfer consumes the reserved slot. It can proceed
+        // after publication moves capture bytes into durable usage.
+        let protect_capture = slots & !1 != 0 && preview_growth.is_some();
+        let (used, captured) = space.spool_usage(protect_capture)?;
+        let captured = captured.min(self.preview_capture);
+        let captured_after = captured
+            .saturating_add(preview_growth.unwrap_or_default())
+            .min(self.preview_capture);
+        let capture = if protect_capture {
+            self.preview_capture - captured_after
+        } else {
+            0
+        };
+        let transfers = u128::from(self.payload) * charged_transfer_slots(slots);
+        let total = used + u128::from(spool_growth) + transfers + u128::from(capture);
+        if total > u128::from(self.cap) {
+            return Err(MediaError::Pressure);
+        }
+        if protect_capture {
+            let before = grant_blocks(captured, 0, 0, unit);
+            let after = grant_blocks(captured_after, 0, 0, unit);
+            Ok(CaptureHeadroom {
+                remaining: grant_blocks(self.preview_capture, 0, 0, unit) - after,
+                consumed: after - before,
+            })
+        } else {
+            Ok(CaptureHeadroom::default())
+        }
+    }
+}
+
+impl TransferSpool {
+    pub(crate) fn is_ready(&self) -> bool {
+        self.owner.workspaces_recovered.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn payload_budget(&self) -> u64 {
+        self.transfer.payload
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_filesystem_bytes(&self) -> u128 {
+        self.space.lock().unwrap().reserved
+    }
+
+    /// Reserve the full output budget before creating the private workspace.
+    pub fn reserve(
+        &self,
+        lane: TransferLane,
+        expires_at: Instant,
+        cancellation: Cancellation,
+    ) -> Result<Workspace, MediaError> {
+        self.reserve_with(lane, expires_at, cancellation, open_workspace_directory)
+    }
+
+    fn reserve_with(
+        &self,
+        lane: TransferLane,
+        expires_at: Instant,
+        cancellation: Cancellation,
+        open_slot: impl FnOnce(&Path) -> io::Result<File>,
+    ) -> Result<Workspace, MediaError> {
+        let mut charge = self.admit(lane)?;
+        let root_path = descriptor_path(&self.budget.directory).join("transfer-workspaces");
+        create_workspace_directory(&root_path)?;
+        let root = open_workspace_directory(&root_path)?;
+        let path = workspace_path(&root, charge.slot);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        charge.directory = Some((root, path.clone()));
+        let directory = open_slot(&path)?;
+        let placed = |file: &File| -> io::Result<u128> {
+            Ok(u128::from(
+                (file.metadata()?.blocks().saturating_mul(512)).min(self.budget.unit),
+            ))
+        };
+        let root = &charge.directory.as_ref().unwrap().0;
+        let allocated = (placed(&directory)?, placed(root)?);
+        self.space
+            .lock()
+            .map_err(|_| MediaError::File)?
+            .transfer_directories
+            .insert(charge.slot, allocated);
+        Ok(Workspace::reserved(
+            directory,
+            self.transfer.payload,
+            expires_at,
+            cancellation,
+            charge,
+        ))
+    }
+
+    fn admit(&self, lane: TransferLane) -> Result<TransferCharge, MediaError> {
+        if !self.is_ready() {
+            return Err(MediaError::Unavailable);
+        }
+        let mut space = self.space.lock().map_err(|_| MediaError::File)?;
+        let mut slots = match lane {
+            TransferLane::Preview => 0..=0,
+            TransferLane::Archive => 1..=self.transfer.archive_workers,
+        };
+        let slot = slots
+            .find(|slot| space.transfer_slots & (1 << slot) == 0)
+            .ok_or(MediaError::Pressure)?;
+        let occupied = space.transfer_slots | (1 << slot);
+        let capture_growth = matches!(lane, TransferLane::Archive).then_some(0);
+        let protection =
+            self.transfer
+                .admit_spool(&space, occupied, 0, capture_growth, self.budget.unit)?;
+        let blocks = self.transfer.blocks(self.budget.unit);
+        let extra = blocks
+            * (charged_transfer_slots(occupied) - charged_transfer_slots(space.transfer_slots));
+        let fits = if extra == 0 {
+            // The pool charged this preview budget at archive admission.
+            // Claim it without rechecking other grants against current free
+            // space. Those grants may have allocated blocks since admission.
+            u128::from(space.available(&self.budget)?) >= u128::from(self.budget.floor) + blocks
+        } else {
+            space.fits(
+                &self.budget,
+                space.reserved - space.owned_placed() + extra + protection.remaining,
+            )?
+        };
+        if !fits {
+            return Err(MediaError::Pressure);
+        }
+        space.transfer_slots = occupied;
+        space.reserved += extra;
+        if matches!(lane, TransferLane::Archive) {
+            space.protected_capture = protection.remaining;
+        }
+        Ok(TransferCharge {
+            slot,
+            blocks,
+            payload: self.transfer.payload,
+            unit: self.budget.unit,
+            space: Arc::clone(&self.space),
+            directory: None,
+            _owner: Arc::clone(&self.owner),
+        })
+    }
+}
+
+pub(crate) struct TransferCharge {
+    slot: u32,
+    blocks: u128,
+    payload: u64,
+    unit: u64,
+    space: Arc<Mutex<WriteSpace>>,
+    directory: Option<(File, PathBuf)>,
+    _owner: Arc<StoreOwner>,
+}
+
+impl TransferCharge {
+    pub(crate) fn track(&self) -> io::Result<TransferPlacement> {
+        let mut space = self.space.lock().map_err(|_| io::ErrorKind::Other)?;
+        if space.transfer_placed.contains_key(&self.slot) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let placed = Arc::new(AtomicU64::new(0));
+        space.transfer_placed.insert(self.slot, Arc::clone(&placed));
+        Ok(TransferPlacement {
+            slot: self.slot,
+            space: Arc::clone(&self.space),
+            placed,
+            limit: self.payload,
+            unit: self.unit,
+        })
+    }
+}
+
+pub(crate) struct TransferPlacement {
+    slot: u32,
+    space: Arc<Mutex<WriteSpace>>,
+    placed: Arc<AtomicU64>,
+    limit: u64,
+    unit: u64,
+}
+
+impl TransferPlacement {
+    pub(crate) fn observe(&self, metadata: &fs::Metadata) {
+        let placed = metadata
+            .blocks()
+            .saturating_mul(512)
+            .min(rounded(metadata.len().min(self.limit), self.unit));
+        self.placed.store(placed, Ordering::Release);
+    }
+}
+
+impl Drop for TransferPlacement {
+    fn drop(&mut self) {
+        if let Ok(mut space) = self.space.lock() {
+            space.transfer_placed.remove(&self.slot);
+        }
+    }
+}
+
+impl Drop for TransferCharge {
+    fn drop(&mut self) {
+        if let Ok(mut space) = self.space.lock() {
+            space.transfer_directories.remove(&self.slot);
+        }
+        if let Some((_root, path)) = self.directory.take()
+            && remove_workspace_directory(&path).is_err()
+        {
+            // Keep the slot charged. Only storage startup may recover it.
+            return;
+        }
+        if let Ok(mut space) = self.space.lock() {
+            let remaining = space.transfer_slots & !(1 << self.slot);
+            space.reserved -= self.blocks
+                * (charged_transfer_slots(space.transfer_slots)
+                    - charged_transfer_slots(remaining));
+            if space.transfer_slots & !1 != 0 && remaining & !1 == 0 {
+                space.protected_capture = 0;
+                space.capture_epoch += 1;
+            }
+            space.transfer_slots = remaining;
+        }
+    }
+}
+
+fn workspace_path(root: &File, slot: u32) -> PathBuf {
+    descriptor_path(root).join(format!("slot-{slot}"))
+}
+
+fn create_workspace_directory(path: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
+}
+
+fn open_workspace_directory(path: &Path) -> io::Result<File> {
+    let dir = open_directory(path)?;
+    let metadata = dir.metadata()?;
+    // SAFETY: geteuid has no arguments.
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(dir)
+}
+
+fn remove_workspace_directory(path: &Path) -> io::Result<()> {
+    match fs::remove_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn recover_transfer_workspaces(spool: &File) -> Result<(), MediaError> {
+    let root = match open_workspace_directory(&descriptor_path(spool).join("transfer-workspaces")) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for slot in 0..=MAX_ARCHIVE_WORKERS {
+        let path = workspace_path(&root, slot);
+        match open_workspace_directory(&path) {
+            Ok(directory) => {
+                // A media subprocess inherits the slot lock with its
+                // temporary candidate descriptor and may outlive its parent.
+                // SAFETY: directory is a live descriptor for this slot.
+                if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+                {
+                    let error = io::Error::last_os_error();
+                    return Err(if error.kind() == io::ErrorKind::WouldBlock {
+                        StorageError::Busy.into()
+                    } else {
+                        error.into()
+                    });
+                }
+                remove_workspace_directory(&path)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }
 
 fn writeback_unverified() -> io::Error {
@@ -858,8 +1383,51 @@ const USED_BYTES: &str = "SELECT bytes FROM media_usage WHERE spool = ?";
 struct DispatchSource {
     media: MediaId,
     route: RouteId,
-    legacy_spool: bool,
+    kind: Option<SourceKind>,
     closed_ms: i64,
+}
+
+// Keep the descriptors behind media paths and the lock alive even when only
+// an escaped writer, lease, or file operation remains. The lock drops last.
+struct StoreOwner {
+    _archive: Arc<File>,
+    _spool: Arc<File>,
+    preflight: Option<Arc<StoragePreflight>>,
+    admission: StartupAdmission,
+    workspaces_recovered: AtomicBool,
+    _state: File,
+}
+
+impl StoreOwner {
+    fn recover_workspaces(&self) -> Result<(), MediaError> {
+        if !self.workspaces_recovered.load(Ordering::Acquire) {
+            recover_transfer_workspaces(&self._spool)?;
+            self.workspaces_recovered.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+/// Owns the admitted store and its committed intent before runtime recovery.
+pub struct PreparedMediaStorage {
+    store: MediaStorage,
+    intent: DesiredState,
+}
+
+impl PreparedMediaStorage {
+    pub fn scratch_directory(&self) -> BorrowedFd<'_> {
+        self.store
+            .owner
+            .preflight
+            .as_ref()
+            .expect("prepared storage retains preflight")
+            .directory(StorageRole::Scratch)
+    }
+
+    /// Hand off ownership and intent to startup composition for recovery.
+    pub fn into_parts(self) -> (MediaStorage, DesiredState) {
+        (self.store, self.intent)
+    }
 }
 
 /// The synchronous owner issues file handles for workers outside SQLite.
@@ -875,6 +1443,10 @@ pub struct MediaStorage {
     publication_replay: Sweep,
     file_operations: HashMap<MediaId, Weak<()>>,
     preview_sweep: Sweep,
+    defer_producer_recovery: bool,
+    recording_cap_ns: i64,
+    writer_recovery_through: i64,
+    writer_retries: Option<Sweep>,
     pending_claims: PendingClaims,
     recovery_failures: Vec<RecoveryFailure>,
     archive_floor: u64,
@@ -884,6 +1456,8 @@ pub struct MediaStorage {
     pending_jobs: usize,
     archive_workers: usize,
     delivery_signal: Weak<DeliverySignal>,
+    dispatched_notice: Weak<DeliveryNotice>,
+    live_delivery_policy: DeliveryRoutePolicy,
     control_origins: Vec<(ActorId, RouteId)>,
     delivery_jobs: Sweep,
     delivery_attempts: Sweep,
@@ -892,17 +1466,119 @@ pub struct MediaStorage {
     delivery_expiry: Option<i64>,
     delivery_pass_expiry: Option<i64>,
     retention_ms: i64,
-    owner: Arc<File>,
     spaces: [Arc<Mutex<WriteSpace>>; 2],
-    transfer_bytes: Arc<AtomicU64>,
+    transfer_budget: TransferBudget,
     observe_identity: ObserveIdentity,
     #[cfg(test)]
     unlink: fn(&Path) -> io::Result<()>,
+    owner: Arc<StoreOwner>,
+    #[cfg(test)]
+    stall_mux: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    stall_seal: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    unreadable_snapshot: Option<MediaId>,
+}
+
+pub(crate) struct PendingDeliveryPage {
+    pub(crate) next: Option<(i64, i64)>,
+    pub(crate) count: u32,
+}
+
+pub(crate) struct ReadySnapshotPage {
+    pub(crate) next: Option<(IncidentId, Option<super::EventPartId>)>,
+    pub(crate) media: Vec<ReadyMedia>,
+}
+
+pub(crate) struct ReadyMedia {
+    pub(crate) incident: super::Incident,
+    id: MediaId,
+    pub(crate) duration: Option<Duration>,
+    pub(crate) preview: bool,
+    claim: SourceClaim,
+    bytes: u64,
+    #[cfg(test)]
+    unreadable: bool,
+}
+
+impl ReadyMedia {
+    pub(crate) fn revision(&self) -> u64 {
+        self.id.0 as u64
+    }
+
+    pub(crate) fn open(&self) -> Result<Option<File>, MediaError> {
+        #[cfg(test)]
+        if self.unreadable {
+            return Err(MediaError::File);
+        }
+        self.claim.verified_file(self.bytes, || Ok(()))
+    }
+}
+
+impl MediaProducer<'_> {
+    pub(crate) fn archive_free_bytes(&self) -> Result<u64, MediaError> {
+        let directory = producer::Owner::Shared(self.storage)
+            .access(|store| Ok(Arc::clone(&store.archive.directory)))?;
+        Ok(available_space(&directory)?.0)
+    }
 }
 
 impl MediaStorage {
     pub fn open(settings: &Settings) -> Result<Self, MediaError> {
         Self::open_with_identity(settings, observe_identity)
+    }
+
+    /// Admit existing dedicated storage roles and prepare the canonical store.
+    /// The caller drives route reconciliation and recovery after preparation.
+    pub fn prepare(
+        settings: &Settings,
+        checked: StoragePreflight,
+    ) -> Result<PreparedMediaStorage, MediaError> {
+        let config = settings.storage();
+        let reopen = |role, path: &Path| checked.reopen(role, path);
+        let state = reopen(StorageRole::State, &config.state_path)?;
+        let archive = Budget::from_directory(
+            reopen(StorageRole::Archive, &config.archive_path)?,
+            config.max_archive_bytes,
+            observe_identity,
+        )?;
+        let spool = Budget::from_directory(
+            reopen(StorageRole::Spool, &config.spool_path)?,
+            None,
+            observe_identity,
+        )?;
+        checked.verify_role_path(StorageRole::Scratch, &config.scratch_path)?;
+        lock_state(&state)?;
+
+        let state_path: PathBuf = config.state_path.components().collect();
+        let mut binding = checked.inspect_state(&state, &state_path)?;
+        binding.ensure_present()?;
+        let (storage, writers) = Storage::open_verified(settings, &binding)?;
+        let intent = storage.restore_intent()?;
+        let owner = Arc::new(StoreOwner {
+            _archive: Arc::clone(&archive.directory),
+            _spool: Arc::clone(&spool.directory),
+            preflight: Some(Arc::new(checked)),
+            admission: StartupAdmission::default(),
+            workspaces_recovered: AtomicBool::new(false),
+            _state: state,
+        });
+        let mut store = Self::with_connections(
+            settings,
+            storage,
+            writers,
+            [archive, spool],
+            owner,
+            observe_identity,
+            #[cfg(test)]
+            |path| fs::remove_file(path),
+        );
+        store.writer_recovery_through = store
+            .storage
+            .db
+            .query_row(LAST_MEDIA, [], |row| row.get(0))?;
+        store.load_saved_grants()?;
+        Ok(PreparedMediaStorage { store, intent })
     }
 
     fn open_with_identity(
@@ -923,30 +1599,72 @@ impl MediaStorage {
         #[cfg(test)] unlink: fn(&Path) -> io::Result<()>,
     ) -> Result<Self, MediaError> {
         let config = settings.storage();
-        let storage = Storage::open(settings)?;
-        let state: PathBuf = config.state_path.components().collect();
-        let owner = open_directory(&state)?;
-        // SAFETY: owner is a live directory descriptor retained by the store and its handles.
-        if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(StorageError::Busy.into());
-        }
+        let state = Storage::provision_state(settings)?;
+        let state_directory = open_directory(&state)?;
+        lock_state(&state_directory)?;
         let archive = Budget::open(
             &config.archive_path,
             config.max_archive_bytes,
             observe_identity,
         )?;
-        let spool = Budget::open(
-            &config.spool_path,
-            Some(config.spool_bytes),
-            observe_identity,
-        )?;
-        let state_meta = owner.metadata()?;
+        let spool = Budget::open(&config.spool_path, None, observe_identity)?;
+        let state_meta = state_directory.metadata()?;
         let state_id = (state_meta.dev(), state_meta.ino());
         if archive.key == spool.key || [archive.key, spool.key].contains(&state_id) {
             return Err(MediaError::File);
         }
+        let owner = Arc::new(StoreOwner {
+            _archive: Arc::clone(&archive.directory),
+            _spool: Arc::clone(&spool.directory),
+            preflight: None,
+            admission: StartupAdmission::default(),
+            workspaces_recovered: AtomicBool::new(false),
+            _state: state_directory,
+        });
         let database = state.join(database_name());
-        let mut store = Self {
+        let connect = || {
+            let current = open_directory(&state).map_err(|_| StorageError::StatePath)?;
+            let metadata = current.metadata().map_err(|_| StorageError::StatePath)?;
+            if (metadata.dev(), metadata.ino()) != state_id {
+                return Err(StorageError::StatePath);
+            }
+            Storage::open_database(&database)
+        };
+        let storage = Storage::with_connection(settings, connect()?);
+        let writers = [connect()?, connect()?];
+        let mut store = Self::with_connections(
+            settings,
+            storage,
+            writers,
+            [archive, spool],
+            owner,
+            observe_identity,
+            #[cfg(test)]
+            unlink,
+        );
+        store.load_saved_grants()?;
+        startup::recover_standalone(&mut store)?;
+        Ok(store)
+    }
+
+    fn with_connections(
+        settings: &Settings,
+        storage: Storage,
+        writers: [Connection; 2],
+        [archive, spool]: [Budget; 2],
+        owner: Arc<StoreOwner>,
+        observe_identity: ObserveIdentity,
+        #[cfg(test)] unlink: fn(&Path) -> io::Result<()>,
+    ) -> Self {
+        let config = settings.storage();
+        let spaces = writers.map(|db| {
+            Arc::new(Mutex::new(WriteSpace::new(
+                db,
+                &owner,
+                settings.recording().preview_source_bytes(),
+            )))
+        });
+        Self {
             storage,
             archive,
             spool,
@@ -958,6 +1676,10 @@ impl MediaStorage {
             publication_replay: Sweep::default(),
             file_operations: HashMap::new(),
             preview_sweep: Sweep::default(),
+            defer_producer_recovery: false,
+            recording_cap_ns: i64::from(settings.recording().max_recording_seconds) * 1_000_000_000,
+            writer_recovery_through: 0,
+            writer_retries: None,
             pending_claims: HashMap::new(),
             recovery_failures: Vec::new(),
             archive_floor: config.min_archive_free_bytes,
@@ -967,6 +1689,8 @@ impl MediaStorage {
             pending_jobs: settings.delivery().pending_jobs as usize,
             archive_workers: settings.delivery().archive_workers as usize,
             delivery_signal: Weak::new(),
+            dispatched_notice: Weak::new(),
+            live_delivery_policy: DeliveryRoutePolicy::new(&[]),
             control_origins: settings.control_origins().to_vec(),
             delivery_jobs: Sweep::default(),
             delivery_attempts: Sweep::default(),
@@ -975,28 +1699,49 @@ impl MediaStorage {
             delivery_expiry: None,
             delivery_pass_expiry: None,
             retention_ms: i64::from(config.retention_days) * 86_400_000,
-            owner: Arc::new(owner),
-            spaces: [
-                Arc::new(Mutex::new(WriteSpace::open(&database)?)),
-                Arc::new(Mutex::new(WriteSpace::open(&database)?)),
-            ],
-            transfer_bytes: Arc::new(AtomicU64::new(0)),
+            spaces,
+            transfer_budget: TransferBudget {
+                cap: config.spool_bytes,
+                payload: settings
+                    .delivery()
+                    .video_max_bytes
+                    .min(HOSTED_VIDEO_LIMIT_BYTES)
+                    - 1,
+                preview_capture: settings.recording().preview_source_bytes(),
+                archive_workers: settings.delivery().archive_workers,
+            },
             observe_identity,
             #[cfg(test)]
             unlink,
-        };
-        for (pool, reserved) in store.saved_grants()?.into_iter().enumerate() {
-            store.spaces[pool]
+            #[cfg(test)]
+            stall_mux: None,
+            #[cfg(test)]
+            stall_seal: None,
+            #[cfg(test)]
+            unreadable_snapshot: None,
+            owner,
+        }
+    }
+
+    fn load_saved_grants(&mut self) -> Result<(), MediaError> {
+        for (pool, reserved) in self.saved_grants()?.into_iter().enumerate() {
+            self.spaces[pool]
                 .lock()
                 .map_err(|_| MediaError::File)?
                 .reserved = reserved;
         }
-        store.save_delivery_routes(settings.delivery_routes())?;
-        store.recover()?;
-        store.restore_recording_credit()?;
-        store.recover_delivery_attempts()?;
-        store.sweep_previews()?;
-        Ok(store)
+        Ok(())
+    }
+
+    /// Reclaim interrupted hosted transfer workspaces on the admitted spool.
+    /// Hosted transfer admission stays closed until recovery succeeds.
+    pub fn recover_transfer_workspaces(&mut self) -> Result<(), MediaError> {
+        self.owner.recover_workspaces()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_busy_handler(&self, handler: fn(i32) -> bool) {
+        self.storage.db.busy_handler(Some(handler)).unwrap();
     }
 
     /// A bounded sample of the most recently observed recovery failures.
@@ -1030,8 +1775,270 @@ impl MediaStorage {
             .collect::<Result<_, _>>()?)
     }
 
+    pub(crate) fn pending_delivery_page(
+        &self,
+        after: i64,
+        upper: Option<i64>,
+    ) -> Result<PendingDeliveryPage, MediaError> {
+        let upper = match upper {
+            Some(upper) => upper,
+            None => self.storage.db.query_row(
+                "SELECT coalesce(max(id), 0) FROM media_jobs",
+                [],
+                |row| row.get(0),
+            )?,
+        };
+        let (last, count) = self.storage.db.query_row(
+            "SELECT max(id), sum(pending) FROM (
+                 SELECT id, confirmed = 0 AND expiry IS NULL AND delivery_failure IS NULL AS pending
+                 FROM media_jobs WHERE id > ? AND id <= ? ORDER BY id LIMIT ?
+             )",
+            (after, upper, BATCH),
+            |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<u32>>(1)?)),
+        )?;
+        Ok(PendingDeliveryPage {
+            next: last.filter(|last| *last < upper).map(|last| (last, upper)),
+            count: count.unwrap_or(0),
+        })
+    }
+
+    /// Page incident candidates before checking their media so sparse history
+    /// cannot keep the owner mutex for an entire history scan.
+    pub(crate) fn ready_snapshot_page(
+        &self,
+        cursor: Option<(IncidentId, Option<super::EventPartId>)>,
+    ) -> Result<ReadySnapshotPage, MediaError> {
+        let upper = cursor.map_or(i64::MAX, |(incident, part)| {
+            if part.is_some() {
+                incident.0
+            } else {
+                incident.0 - 1
+            }
+        });
+        let mut query = self.storage.db.prepare(
+            "SELECT id, triggered_at_ms FROM incidents WHERE id <= ? ORDER BY id DESC LIMIT ?",
+        )?;
+        let incidents = query
+            .query_map([upper, BATCH], |row| {
+                Ok(super::Incident {
+                    id: IncidentId(row.get(0)?),
+                    triggered_at_ms: row.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut page = ReadySnapshotPage {
+            next: None,
+            media: Vec::new(),
+        };
+        for incident in incidents {
+            let before = cursor
+                .filter(|(id, _)| *id == incident.id)
+                .and_then(|(_, part)| part);
+            if before.is_none() {
+                let preview = self
+                    .storage
+                    .db
+                    .query_row(
+                        "SELECT id FROM media WHERE spool_incident = ? AND automatic_preview = 1",
+                        [incident.id.0],
+                        |row| row.get::<_, i64>(0).map(MediaId),
+                    )
+                    .optional()?;
+                if let Some(id) = preview
+                    && let Some(media) = self.verified_candidate(incident, id)?
+                {
+                    page.media.push(media);
+                }
+            }
+            let mut query = self.storage.db.prepare(
+                "SELECT p.id, m.id FROM event_parts p LEFT JOIN media m ON m.part = p.id
+                 WHERE p.incident_id = ? AND p.id <= ? ORDER BY p.id DESC LIMIT ?",
+            )?;
+            let parts = query
+                .query_map(
+                    (
+                        incident.id.0,
+                        before.map_or(i64::MAX, |part| part.0 - 1),
+                        BATCH,
+                    ),
+                    |row| {
+                        Ok((
+                            super::EventPartId(row.get(0)?),
+                            row.get::<_, Option<i64>>(1)?.map(MediaId),
+                        ))
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            for &(_, id) in &parts {
+                if let Some(id) = id
+                    && let Some(media) = self.verified_candidate(incident, id)?
+                {
+                    page.media.push(media);
+                }
+            }
+            if parts.len() == BATCH as usize {
+                page.next = Some((incident.id, parts.last().map(|(part, _)| *part)));
+                break;
+            }
+            page.next = Some((incident.id, None));
+            if !page.media.is_empty() {
+                break;
+            }
+        }
+        Ok(page)
+    }
+
+    fn verified_candidate(
+        &self,
+        incident: super::Incident,
+        id: MediaId,
+    ) -> Result<Option<ReadyMedia>, MediaError> {
+        let row: Option<Option<u64>> = self
+            .storage
+            .db
+            .query_row(
+                "SELECT r.end_ns - r.start_ns FROM media m
+             LEFT JOIN recording_outcomes r ON r.media = m.id
+                 AND r.claim = m.output_identity AND r.generation = m.output_generation
+                 AND r.bytes = m.source_bytes AND r.closed_ms = m.closed_ms
+             WHERE m.id = ? AND m.phase = 'ready' AND m.preview_deleting = 0
+                 AND m.closed_ms IS NOT NULL AND (m.handoff = 0 OR r.media IS NOT NULL)",
+                [id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        row.map(|duration| self.ready_candidate(incident, id, duration))
+            .transpose()
+    }
+
+    pub(crate) fn event_ready_media(
+        &self,
+        incident: IncidentId,
+        revision: Option<u64>,
+    ) -> Result<Vec<ReadyMedia>, MediaError> {
+        if revision.is_some_and(|revision| i64::try_from(revision).is_err()) {
+            return Ok(Vec::new());
+        }
+        self.ready_media(incident, revision)
+    }
+
+    fn ready_media(
+        &self,
+        incident: IncidentId,
+        revision: Option<u64>,
+    ) -> Result<Vec<ReadyMedia>, MediaError> {
+        let mut query = self.storage.db.prepare(
+            "SELECT m.id, i.id, i.triggered_at_ms, r.end_ns - r.start_ns
+             FROM incidents i
+             JOIN media m ON m.id IN (
+                 SELECT a.id FROM event_parts p JOIN media a ON a.part = p.id
+                 WHERE p.incident_id = i.id AND (?2 IS NULL OR a.id = ?2)
+                 UNION ALL
+                 SELECT p.id FROM media p WHERE p.spool_incident = i.id AND p.automatic_preview = 1
+             )
+             LEFT JOIN recording_outcomes r ON r.media = m.id
+                 AND r.claim = m.output_identity AND r.generation = m.output_generation
+                 AND r.bytes = m.source_bytes AND r.closed_ms = m.closed_ms
+             WHERE m.phase = 'ready' AND m.preview_deleting = 0 AND m.closed_ms IS NOT NULL
+                 AND (m.handoff = 0 OR r.media IS NOT NULL)
+                 AND i.id = ?1 AND (?2 IS NULL OR m.id = ?2)
+             ORDER BY m.id DESC LIMIT ?3",
+        )?;
+        let rows = query.query_map((incident.0, revision, BATCH), |row| {
+            Ok((
+                MediaId(row.get(0)?),
+                super::Incident {
+                    id: IncidentId(row.get(1)?),
+                    triggered_at_ms: row.get(2)?,
+                },
+                row.get::<_, Option<u64>>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, incident, duration) = row?;
+            self.ready_candidate(incident, id, duration)
+        })
+        .collect()
+    }
+
+    fn ready_candidate(
+        &self,
+        incident: super::Incident,
+        id: MediaId,
+        duration: Option<u64>,
+    ) -> Result<ReadyMedia, MediaError> {
+        let media = self.get(id, "ready")?;
+        Ok(ReadyMedia {
+            incident,
+            id,
+            duration: duration.map(Duration::from_nanos),
+            preview: media.automatic_preview,
+            claim: self.source_claim(&media),
+            bytes: media.source_bytes,
+            #[cfg(test)]
+            unreadable: self.unreadable_snapshot == Some(id),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_snapshot_unreadable(&mut self, id: MediaId) {
+        self.unreadable_snapshot = Some(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_handoff_journal_sync(&mut self, errno: i32) {
+        let budget = self.writer_budget(Volume::Archive);
+        self.spaces[budget.pool]
+            .lock()
+            .unwrap()
+            .fail_next_handoff_journal_sync = Some(errno);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_next_seal(&mut self, stall: impl FnOnce() + Send + 'static) {
+        self.stall_seal = Some(Box::new(stall));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_next_mux(&mut self, stall: impl FnOnce() + Send + 'static) {
+        self.stall_mux = Some(Box::new(stall));
+    }
+
+    pub(crate) fn startup_admission(&self) -> Option<StartupAdmission> {
+        self.owner
+            .preflight
+            .as_ref()
+            .map(|_| self.owner.admission.clone())
+    }
+
+    pub(crate) fn checked_storage(&self) -> Option<Arc<StoragePreflight>> {
+        self.owner.preflight.clone()
+    }
+
+    pub(crate) fn matches_service_policy(&self, settings: &Settings) -> bool {
+        self.control_origins == settings.control_origins()
+            && self.storage.delivery_routes == settings.delivery_routes()
+            && self.archive_writers == i64::from(settings.recording().pending_parts)
+    }
+
+    pub(crate) fn storage_mut(&mut self) -> &mut Storage {
+        &mut self.storage
+    }
+
     pub fn storage(&self) -> &Storage {
         &self.storage
+    }
+
+    /// Obtain the spool admission handle under the storage lock, then reserve
+    /// and prepare outside it.
+    pub fn transfer_spool(&self) -> TransferSpool {
+        let budget = self.writer_budget(Volume::Spool);
+        TransferSpool {
+            space: Arc::clone(&self.spaces[budget.pool]),
+            budget,
+            transfer: self.transfer_budget,
+            owner: Arc::clone(&self.owner),
+        }
     }
 
     pub fn start_incident(&mut self, triggered_at_ms: i64) -> Result<EventPart, MediaError> {
@@ -1114,52 +2121,9 @@ impl MediaStorage {
     /// sources and ask the producer about previews that are not yet ready.
     pub fn reconcile_preview_intents(
         &mut self,
-        mut recovery: impl FnMut(IncidentId, Option<MediaId>) -> PreviewRecovery,
+        recovery: impl FnMut(IncidentId, Option<MediaId>) -> PreviewRecovery,
     ) -> Result<(), MediaError> {
-        let mut cursor = 0;
-        loop {
-            let pending = {
-                let mut query = self.storage.db.prepare(
-                    "SELECT i.incident, m.id, coalesce(m.phase = 'ready', 0)
-                     FROM pending_preview_intents i LEFT JOIN media m
-                     ON m.spool_incident = i.incident AND m.automatic_preview = 1
-                     WHERE i.incident > ?
-                     GROUP BY i.incident ORDER BY i.incident LIMIT ?",
-                )?;
-                query
-                    .query_map((cursor, BATCH), |row| {
-                        Ok((
-                            IncidentId(row.get(0)?),
-                            row.get::<_, Option<i64>>(1)?.map(MediaId),
-                            row.get::<_, bool>(2)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            if pending.is_empty() {
-                return self.sweep_previews();
-            }
-            for (incident, media, ready) in pending {
-                cursor = incident.0;
-                if media.is_some_and(|id| self.file_operation_active(id)) {
-                    continue;
-                }
-                if let Some(id) = media.filter(|_| ready) {
-                    let source = self.get(id, "ready")?;
-                    match self.open_committed_source(&source) {
-                        Ok(Some(_)) => self.recovery_failures.retain(|failure| failure.media != id),
-                        Ok(None) => self.record_preview_failure(incident, "unrecoverable")?,
-                        Err(error) => self.record_recovery_failure(
-                            id,
-                            RecoveryTransition::PreviewVerification,
-                            error,
-                        ),
-                    }
-                } else if recovery(incident, media) == PreviewRecovery::Unrecoverable {
-                    self.record_preview_failure(incident, "unrecoverable")?;
-                }
-            }
-        }
+        startup::reconcile_previews(self, recovery)
     }
 
     fn record_preview_failure(
@@ -1380,7 +2344,7 @@ impl MediaStorage {
 
     #[cfg(test)]
     fn install(&self, media: &Media) -> Result<u64, MediaError> {
-        self.file_io(media).install(media)
+        self.file_io(media).install(media, &|| Ok(()))
     }
 
     fn commit_publication(
@@ -1515,7 +2479,7 @@ impl MediaStorage {
     pub fn lease(&mut self, job: MediaJobId) -> Result<UploadLease, MediaError> {
         let now_ms = wall_time_ms()?;
         let source = self.dispatch_source(job, now_ms)?;
-        if !source.legacy_spool {
+        if source.kind.is_some() {
             return Err(MediaError::Unavailable);
         }
         self.require_lease_slot(job)?;
@@ -1535,13 +2499,19 @@ impl MediaStorage {
             .storage
             .db
             .query_row(
-                "SELECT media, route, kind = 'legacy_spool', closed_ms FROM ready_media_jobs WHERE id = ?",
+                "SELECT media, route, kind, closed_ms FROM ready_media_jobs WHERE id = ?",
                 [job.0],
                 |row| {
+                    let kind = match row.get::<_, String>(2)?.as_str() {
+                        "preview" => Some(SourceKind::Preview),
+                        "archive" => Some(SourceKind::Archive),
+                        "legacy_spool" => None,
+                        _ => return Err(rusqlite::Error::InvalidQuery),
+                    };
                     Ok(DispatchSource {
                         media: MediaId(row.get(0)?),
                         route: RouteId(row.get::<_, i64>(1)? as u64),
-                        legacy_spool: row.get(2)?,
+                        kind,
                         closed_ms: row.get(3)?,
                     })
                 },
@@ -1606,11 +2576,6 @@ impl MediaStorage {
             .clone(),
             observe_identity: self.observe_identity,
         }
-    }
-
-    fn open_committed_source(&self, media: &Media) -> Result<Option<File>, MediaError> {
-        self.source_claim(media)
-            .verified_file(media.source_bytes, || Ok(()))
     }
 
     /// Whole-job confirmation is available only for legacy spool sends.
@@ -1680,35 +2645,18 @@ impl MediaStorage {
         Ok(())
     }
 
-    fn sweep_previews(&mut self) -> Result<(), MediaError> {
-        while self.sweep_preview_page()? {}
-        Ok(())
-    }
-
-    fn sweep_preview_page(&mut self) -> Result<bool, MediaError> {
-        let (page, more) = self.preview_page()?;
-        for (id, phase) in page {
-            let transition = if phase == "ready" {
-                RecoveryTransition::PreviewDeletion
-            } else {
-                RecoveryTransition::Retirement
-            };
-            let result = self.select_preview_cleanup(id, &phase).and_then(|media| {
-                if let Some(media) = media {
-                    let file = self.select_file_transition(media, transition);
-                    producer::Owner::Local(self).run_file_transition(file)?;
-                }
-                Ok(())
-            });
-            if let Err(error) = result {
-                self.record_recovery_failure(id, transition, error);
-            }
-        }
-        Ok(more)
-    }
-
     fn preview_page(&mut self) -> Result<(Vec<(MediaId, String)>, bool), MediaError> {
-        let page = self.preview_sweep.page(
+        let mut sweep = self.preview_sweep;
+        let page = self.preview_page_with(&mut sweep)?;
+        self.preview_sweep = sweep;
+        Ok(page)
+    }
+
+    fn preview_page_with(
+        &self,
+        sweep: &mut Sweep,
+    ) -> Result<(Vec<(MediaId, String)>, bool), MediaError> {
+        let page = sweep.page(
             &self.storage.db,
             LAST_MEDIA,
             "SELECT id, phase, preview_deleting = 1 OR phase = 'deleting' OR NOT EXISTS (
@@ -1722,7 +2670,7 @@ impl MediaStorage {
             .into_iter()
             .filter_map(|(id, (phase, terminal))| terminal.then_some((MediaId(id), phase)))
             .collect();
-        Ok((selected, self.preview_sweep.more()))
+        Ok((selected, sweep.more()))
     }
 
     fn select_preview_cleanup(
@@ -1806,8 +2754,8 @@ impl MediaStorage {
             }
             RecoveryTransition::Retirement => self.commit_retirement(media)?,
             RecoveryTransition::PreviewDeletion => self.commit_preview_deletion(media.id)?,
-            RecoveryTransition::PreviewVerification => {
-                unreachable!("verification has no file transition")
+            RecoveryTransition::PreviewVerification | RecoveryTransition::Recording => {
+                unreachable!("diagnostic has no file transition")
             }
         }
         let claims = [
@@ -1829,6 +2777,11 @@ impl MediaStorage {
         Ok(FileCleanup {
             claims,
             grant,
+            writer_retry_signal: if self.writer_retries.is_some() {
+                self.delivery_signal.clone()
+            } else {
+                Weak::new()
+            },
             _slot: slot,
             _transition: file,
         })
@@ -1879,41 +2832,31 @@ impl MediaStorage {
         }
     }
 
+    fn publication_deferred(&self, id: MediaId, preview: bool, handoff: bool) -> bool {
+        (self.defer_producer_recovery && preview) || self.handoff_recovery_deferred(id, handoff)
+    }
+
+    fn handoff_recovery_deferred(&self, id: MediaId, handoff: bool) -> bool {
+        self.defer_producer_recovery && handoff && id.0 <= self.writer_recovery_through
+    }
+
     fn publication_page(&mut self) -> Result<(Vec<MediaId>, bool), MediaError> {
         let pending = self.publication_replay.page(
             &self.storage.db,
             LAST_MEDIA,
-            "SELECT id FROM media INDEXED BY media_publications_by_id
+            "SELECT id, automatic_preview, handoff FROM media INDEXED BY media_publications_by_id
              WHERE phase = 'publishing' AND id > ? AND id <= ?
              ORDER BY id LIMIT ?",
-            |_| Ok(()),
+            |row| Ok((row.get(1)?, row.get(2)?)),
         )?;
-        Ok((
-            pending.into_iter().map(|(id, ())| MediaId(id)).collect(),
-            self.publication_replay.more(),
-        ))
-    }
-
-    fn replay_publication_page(&mut self) -> Result<bool, MediaError> {
-        let (pending, more) = self.publication_page()?;
-        for id in pending {
-            let result = (|| {
-                self.require_idle_writer(id)?;
-                let media = self.get(id, "publishing")?;
-                let file = self.select_file_transition(media, RecoveryTransition::Publication);
-                producer::Owner::Local(self).run_file_transition(file)
-            })();
-            if let Err(error) = result {
-                self.record_recovery_failure(id, RecoveryTransition::Publication, error);
-            }
-        }
-        Ok(more)
-    }
-
-    fn recover(&mut self) -> Result<(), MediaError> {
-        while self.replay_publication_page()? {}
-        while self.retirement_page(retention::RetirementPage::Deleting, 0)? {}
-        Ok(())
+        let ids = pending
+            .into_iter()
+            .filter_map(|(id, (preview, handoff))| {
+                let id = MediaId(id);
+                (!self.publication_deferred(id, preview, handoff)).then_some(id)
+            })
+            .collect();
+        Ok((ids, self.publication_replay.more()))
     }
 
     fn get(&self, id: MediaId, phase: &str) -> Result<Media, MediaError> {
@@ -1959,7 +2902,7 @@ impl MediaStorage {
 
 struct FileOperation {
     _token: Arc<()>,
-    owner: Arc<File>,
+    owner: Arc<StoreOwner>,
 }
 
 pub(crate) struct FileTransition {
@@ -1971,14 +2914,21 @@ pub(crate) struct FileTransition {
 }
 
 impl FileTransition {
+    #[cfg(test)]
     pub(crate) fn run(&self) -> Result<u64, MediaError> {
-        self.io.run(&self.media, self.transition, &self.ready)
+        self.run_checked(&|| Ok(()))
+    }
+
+    fn run_checked(&self, check: &impl Fn() -> Result<(), MediaError>) -> Result<u64, MediaError> {
+        self.io
+            .run(&self.media, self.transition, &self.ready, check)
     }
 }
 
 pub(crate) struct FileCleanup<'a> {
     claims: [Option<(File, [u8; CLAIM_BYTES])>; 3],
     grant: Option<GrantRelease>,
+    writer_retry_signal: Weak<DeliverySignal>,
     _slot: Option<Arc<()>>,
     _transition: &'a FileTransition,
 }
@@ -1989,6 +2939,9 @@ impl FileCleanup<'_> {
         drop(self.claims);
         if let Some(grant) = self.grant {
             grant.run()?;
+        }
+        if let Some(signal) = self.writer_retry_signal.upgrade() {
+            signal.capacity_released();
         }
         Ok(())
     }
@@ -2023,22 +2976,34 @@ struct FileIo {
 
 impl FileIo {
     fn open(claim: &SourceClaim) -> Result<Option<File>, MediaError> {
+        Self::open_checked(claim, &|| Ok(()))
+    }
+
+    fn open_checked(
+        claim: &SourceClaim,
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> Result<Option<File>, MediaError> {
         open_owned(
             &claim.path,
             claim.identity.as_deref(),
             false,
             claim.observe_identity,
-            || Ok(()),
+            check,
         )
     }
 
-    fn install(&self, media: &Media) -> Result<u64, MediaError> {
+    fn install(
+        &self,
+        media: &Media,
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> Result<u64, MediaError> {
         let (file, limit) = if media.part.is_some() {
-            let file = match Self::open(&self.ready)? {
+            let file = match Self::open_checked(&self.ready, check)? {
                 Some(file) => file,
                 None => {
-                    let file = Self::open(&self.output)?.ok_or(MediaError::File)?;
+                    let file = Self::open_checked(&self.output, check)?.ok_or(MediaError::File)?;
                     Self::publication_size(media, &file, media.output_bytes)?;
+                    check()?;
                     install_link(&file, &self.ready.path)?;
                     file
                 }
@@ -2046,11 +3011,12 @@ impl FileIo {
             (file, media.output_bytes)
         } else {
             (
-                Self::open(&self.source)?.ok_or(MediaError::File)?,
+                Self::open_checked(&self.source, check)?.ok_or(MediaError::File)?,
                 media.source_bytes,
             )
         };
         let size = Self::publication_size(media, &file, limit)?;
+        check()?;
         self.directory.sync_all()?;
         Ok(size)
     }
@@ -2063,8 +3029,13 @@ impl FileIo {
         Ok(size)
     }
 
-    fn unlink(&self, claim: &SourceClaim) -> Result<(), MediaError> {
-        if Self::open(claim)?.is_some() {
+    fn unlink_checked(
+        &self,
+        claim: &SourceClaim,
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        if Self::open_checked(claim, check)?.is_some() {
+            check()?;
             #[cfg(test)]
             (self.unlink)(&claim.path)?;
             #[cfg(not(test))]
@@ -2073,14 +3044,19 @@ impl FileIo {
         Ok(())
     }
 
-    fn remove_staging(&self, media: &Media) -> Result<(), MediaError> {
-        self.unlink(&self.source)?;
+    fn remove_staging(
+        &self,
+        media: &Media,
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        self.unlink_checked(&self.source, check)?;
         if media.part.is_some() {
-            self.unlink(&self.output)?;
+            self.unlink_checked(&self.output, check)?;
         }
         if media.journal_bytes() != 0 {
-            self.unlink(&self.journal)?;
+            self.unlink_checked(&self.journal, check)?;
         }
+        check()?;
         self.directory.sync_all()?;
         Ok(())
     }
@@ -2090,20 +3066,22 @@ impl FileIo {
         media: &Media,
         transition: RecoveryTransition,
         ready_descriptor: &OnceLock<ReadyFile>,
+        check: &impl Fn() -> Result<(), MediaError>,
     ) -> Result<u64, MediaError> {
         match transition {
             RecoveryTransition::Publication => {
-                let size = self.install(media)?;
+                let size = self.install(media, check)?;
                 if media.part.is_some() {
-                    self.remove_staging(media)?;
+                    self.remove_staging(media, check)?;
                 }
                 if media.handoff {
-                    let ready = Self::open(&self.ready)?.ok_or(MediaError::File)?;
+                    let ready = Self::open_checked(&self.ready, check)?.ok_or(MediaError::File)?;
                     Self::publication_size(media, &ready, media.output_bytes)?;
+                    check()?;
                     let ready = ReadyFile::watch(ready)?;
                     // Arm the watch before verifying the public name again.
                     // Subsequent moves or unlink events invalidate this turn.
-                    Self::open(&self.ready)?.ok_or(MediaError::File)?;
+                    Self::open_checked(&self.ready, check)?.ok_or(MediaError::File)?;
                     ready_descriptor
                         .set(ready)
                         .map_err(|_| MediaError::Unavailable)?;
@@ -2111,16 +3089,17 @@ impl FileIo {
                 Ok(size)
             }
             RecoveryTransition::Retirement if media.closed_ms.is_none() => {
-                self.remove_staging(media)?;
+                self.remove_staging(media, check)?;
                 Ok(0)
             }
             RecoveryTransition::Retirement | RecoveryTransition::PreviewDeletion => {
-                self.unlink(&self.ready)?;
+                self.unlink_checked(&self.ready, check)?;
+                check()?;
                 self.directory.sync_all()?;
                 Ok(0)
             }
-            RecoveryTransition::PreviewVerification => {
-                unreachable!("verification has no file transition")
+            RecoveryTransition::PreviewVerification | RecoveryTransition::Recording => {
+                unreachable!("diagnostic has no file transition")
             }
         }
     }
@@ -2134,6 +3113,12 @@ struct SourceClaim {
 }
 
 impl SourceClaim {
+    fn has_malformed_identity(&self) -> bool {
+        self.identity
+            .as_ref()
+            .is_some_and(|identity| identity.len() != CLAIM_BYTES)
+    }
+
     fn verified_file(
         &self,
         bytes: u64,
@@ -2229,14 +3214,19 @@ impl Budget {
             }
             directory = open_directory(&child)?;
         }
+        Self::from_directory(directory, cap, observe_identity)
+    }
+
+    fn from_directory(
+        directory: File,
+        cap: Option<u64>,
+        observe_identity: ObserveIdentity,
+    ) -> Result<Self, MediaError> {
+        require_private_directory(directory.as_fd()).map_err(|_| MediaError::File)?;
         let metadata = directory.metadata()?;
         // Reject unsupported filesystems before creating media entries.
         let identity = observe_identity(&directory, &metadata)?;
         identity.birth()?;
-        // SAFETY: geteuid has no pointer arguments or caller preconditions.
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
-            return Err(MediaError::File);
-        }
         let key = (identity.device, identity.inode);
         let path = descriptor_path(&directory);
         let (_, unit) = available_space(&directory)?;
@@ -2249,6 +3239,20 @@ impl Budget {
             cap,
         })
     }
+}
+
+fn lock_state(directory: &File) -> Result<(), StorageError> {
+    // SAFETY: this live directory descriptor is retained by the store and its handles.
+    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(
+            if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+                StorageError::Busy
+            } else {
+                StorageError::StatePath
+            },
+        );
+    }
+    Ok(())
 }
 
 fn open_directory(path: &Path) -> io::Result<File> {
@@ -2533,7 +3537,7 @@ mod tests {
     use crate::storage::EventPartId;
     use rusqlite::{Connection, params};
     use std::{
-        os::unix::fs::symlink,
+        os::unix::fs::{PermissionsExt, symlink},
         sync::atomic::{AtomicUsize, Ordering},
     };
 
@@ -3997,6 +5001,671 @@ mod tests {
         drop(preview);
         store.retire_at(spool, 1).unwrap();
         assert_eq!(store.writers_after(None).unwrap(), [original]);
+    }
+
+    fn reserve(spool: &TransferSpool, lane: TransferLane) -> Result<Workspace, MediaError> {
+        spool.reserve(
+            lane,
+            Instant::now() + Duration::from_secs(30),
+            Cancellation::default(),
+        )
+    }
+
+    fn transfer_headroom(spool: &TransferSpool, before_directories: u64) {
+        let mut space = spool.space.lock().unwrap();
+        space.available_override =
+            Some(before_directories - space.placed_transfer_directories() as u64);
+    }
+
+    #[test]
+    fn transfer_spool_cap_counts_writers_in_both_admission_orders() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        store.transfer_budget.cap = store.transfer_budget.payload + 1;
+        let spool = store.transfer_spool();
+        let id = store.begin_spool(None).unwrap();
+        let grant = store.grow(id, 2, 0).unwrap();
+        drop(grant);
+        assert_eq!(
+            reserve(&spool, TransferLane::Preview).err(),
+            Some(MediaError::Pressure)
+        );
+        store.retire_at(id, 1).unwrap();
+
+        let workspace = reserve(&spool, TransferLane::Preview).unwrap();
+        let id = store.begin_spool(None).unwrap();
+        assert_eq!(store.grow(id, 2, 0).err(), Some(MediaError::Pressure));
+        drop(store.grow(id, 1, 0).unwrap());
+        drop(workspace);
+        drop(store.grow(id, 1, 0).unwrap());
+        assert_eq!(
+            reserve(&spool, TransferLane::Preview).err(),
+            Some(MediaError::Pressure)
+        );
+    }
+
+    #[test]
+    fn transfer_spool_headroom_counts_writers_in_both_admission_orders() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let spool = store.transfer_spool();
+        let unit = spool.budget.unit;
+        let floor = spool.budget.floor;
+        let blocks = spool.transfer.blocks(unit) as u64;
+        transfer_headroom(&spool, floor + blocks + 2 * unit - 1);
+        let id = store.begin_spool(None).unwrap();
+        drop(store.grow(id, 1, 0).unwrap());
+        assert_eq!(
+            reserve(&spool, TransferLane::Preview).err(),
+            Some(MediaError::Pressure)
+        );
+        store.retire_at(id, 1).unwrap();
+
+        let workspace = reserve(&spool, TransferLane::Preview).unwrap();
+        transfer_headroom(&spool, floor + blocks + 2 * unit - 1);
+        let id = store.begin_spool(None).unwrap();
+        assert_eq!(store.grow(id, 1, 0).err(), Some(MediaError::Pressure));
+        transfer_headroom(&spool, floor + blocks + 2 * unit);
+        drop(store.grow(id, 1, 0).unwrap());
+        drop(workspace);
+        let space = spool.space.lock().unwrap();
+        assert_eq!(space.transfer_slots, 0);
+        assert_eq!(space.reserved, 2 * u128::from(unit));
+    }
+
+    #[test]
+    fn transfer_spool_shares_logical_and_pool_admission_with_anonymous_reservations() {
+        for cap_pressure in [true, false] {
+            let fixture = Fixture::new();
+            let mut store = fixture.open();
+            if cap_pressure {
+                store.transfer_budget.cap = store.transfer_budget.payload;
+            }
+            let spool = store.transfer_spool();
+            let unit = spool.budget.unit;
+            let blocks = spool.transfer.blocks(unit) as u64;
+            let headroom = if cap_pressure {
+                blocks + 3 * unit
+            } else {
+                blocks + 3 * unit - 1
+            };
+            let available = spool.budget.floor + headroom;
+            transfer_headroom(&spool, available);
+            let standalone = store.reserve_transfer(1).unwrap();
+            assert_eq!(
+                reserve(&spool, TransferLane::Preview).err(),
+                Some(MediaError::Pressure)
+            );
+            drop(standalone);
+
+            let workspace = reserve(&spool, TransferLane::Preview).unwrap();
+            transfer_headroom(&spool, available);
+            assert_eq!(store.reserve_transfer(1).err(), Some(MediaError::Pressure));
+            drop(workspace);
+
+            transfer_headroom(&spool, available);
+            drop(store.reserve_transfer(1).unwrap());
+            assert_eq!(spool.space.lock().unwrap().reserved, 0);
+        }
+    }
+
+    #[test]
+    fn transfer_spool_archives_leave_preview_capture_and_transfer_room() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let budget = &mut store.transfer_budget;
+        budget.archive_workers = 2;
+        budget.cap = budget.payload * 3 + budget.preview_capture;
+        let spool = store.transfer_spool();
+        let unit = spool.budget.unit;
+        let capture = spool.transfer.preview_capture;
+        let available = spool.budget.floor
+            + (spool.transfer.blocks(unit) * 3 + grant_blocks(capture, 0, 0, unit)) as u64;
+        transfer_headroom(&spool, available - 1);
+        let archive = reserve(&spool, TransferLane::Archive).unwrap();
+        transfer_headroom(&spool, available - 1);
+        assert_eq!(
+            reserve(&spool, TransferLane::Archive).err(),
+            Some(MediaError::Pressure)
+        );
+        transfer_headroom(&spool, available);
+        let other_archive = std::thread::spawn({
+            let spool = spool.clone();
+            move || reserve(&spool, TransferLane::Archive).unwrap()
+        })
+        .join()
+        .unwrap();
+        transfer_headroom(&spool, available);
+        assert_eq!(
+            reserve(&spool, TransferLane::Archive).err(),
+            Some(MediaError::Pressure)
+        );
+        let legacy = store.begin_spool(None).unwrap();
+        assert_eq!(store.grow(legacy, 1, 0).err(), Some(MediaError::Pressure));
+
+        let incident = store.start_incident(1).unwrap().incident;
+        let media = store.begin_preview(incident).unwrap();
+        drop(store.grow(media, capture, 0).unwrap());
+        let preview = reserve(&spool, TransferLane::Preview).unwrap();
+        assert_eq!(
+            reserve(&spool, TransferLane::Preview).err(),
+            Some(MediaError::Pressure)
+        );
+        let root = fixture.0.join("spool/transfer-workspaces");
+        let mut inodes = (0..=2)
+            .map(|slot| {
+                let meta = fs::metadata(root.join(format!("slot-{slot}"))).unwrap();
+                assert_eq!(meta.mode() & 0o777, 0o700);
+                meta.ino()
+            })
+            .collect::<Vec<_>>();
+        inodes.sort_unstable();
+        inodes.dedup();
+        assert_eq!(inodes.len(), 3);
+        drop((archive, other_archive, preview));
+        assert!(fs::read_dir(root).unwrap().next().is_none());
+        let space = spool.space.lock().unwrap();
+        assert_eq!(space.transfer_slots, 0);
+        assert_eq!(space.reserved, grant_blocks(capture, 0, 0, unit));
+    }
+
+    #[test]
+    fn transfer_spool_written_archive_leaves_preview_headroom() {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let spool = store.transfer_spool();
+        let unit = spool.budget.unit;
+        let blocks = spool.transfer.blocks(unit);
+        let available = spool.budget.floor
+            + (2 * blocks + grant_blocks(spool.transfer.preview_capture, 0, 0, unit)) as u64;
+        spool.space.lock().unwrap().available_override = Some(available);
+        let archive = spool.admit(TransferLane::Archive).unwrap();
+        assert_eq!(spool.space.lock().unwrap().reserved, 2 * blocks);
+        let path = fixture.0.join("spool/candidate");
+        let mut output = File::create(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let placement = archive.track().unwrap();
+        output.write_all(&vec![1; unit as usize]).unwrap();
+        output.sync_data().unwrap();
+        let metadata = output.metadata().unwrap();
+        assert!(metadata.blocks() * 512 >= unit);
+        // Model the capture allocation having consumed the protected space.
+        let available = available - grant_blocks(spool.transfer.preview_capture, 0, 0, unit) as u64;
+        spool.space.lock().unwrap().available_override = Some(available - unit);
+        assert_eq!(placement.placed.load(Ordering::Acquire), 0);
+        let preview = reserve(&spool, TransferLane::Preview).unwrap();
+        assert_eq!(spool.space.lock().unwrap().reserved, 2 * blocks);
+        drop(preview);
+        assert_eq!(spool.space.lock().unwrap().reserved, 2 * blocks);
+
+        spool.space.lock().unwrap().available_override =
+            Some(spool.budget.floor + blocks as u64 - 1);
+        assert_eq!(
+            spool.admit(TransferLane::Preview).err(),
+            Some(MediaError::Pressure)
+        );
+        spool.space.lock().unwrap().available_override = Some(spool.budget.floor + blocks as u64);
+        drop(reserve(&spool, TransferLane::Preview).unwrap());
+        placement.observe(&metadata);
+        assert_eq!(placement.placed.load(Ordering::Acquire), unit);
+        drop(placement);
+        // A retiring candidate loses its credit even if its descriptor has
+        // yet to close. A replacement starts without its predecessor's credit.
+        let replacement = archive.track().unwrap();
+        assert_eq!(replacement.placed.load(Ordering::Acquire), 0);
+        drop(output);
+        drop(replacement);
+        drop(archive);
+        assert_eq!(spool.space.lock().unwrap().reserved, 0);
+    }
+
+    #[test]
+    fn transfer_spool_published_preview_can_send_during_live_capture() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let spool = store.transfer_spool();
+        let unit = spool.budget.unit;
+        let capture = spool.transfer.preview_capture;
+        let blocks = spool.transfer.blocks(unit);
+        let first = store.start_incident(1).unwrap().incident;
+        let published = store.begin_preview(first).unwrap();
+        let mut grant = store.grow(published, 1, 0).unwrap();
+        grant.source.write_all(b"p").unwrap();
+        drop(grant);
+        store.publish(published, 1, &[]).unwrap();
+        assert_eq!(
+            store
+                .jobs_after_at(published, None, 2, false)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let available =
+            spool.budget.floor + (2 * blocks + grant_blocks(capture, 0, 0, unit)) as u64;
+        transfer_headroom(&spool, available);
+        let archive = reserve(&spool, TransferLane::Archive).unwrap();
+        transfer_headroom(&spool, available);
+        let next = store.start_incident(2).unwrap().incident;
+        let recording = store.begin_preview(next).unwrap();
+        let mut grant = store.grow(recording, capture, 0).unwrap();
+        grant.source.write_all(&vec![1; unit as usize]).unwrap();
+        grant.source.sync_all().unwrap();
+        assert!(grant.source.file.metadata().unwrap().blocks() * 512 >= unit);
+        transfer_headroom(&spool, available - unit);
+        let preview = reserve(&spool, TransferLane::Preview).unwrap();
+        assert_eq!(
+            spool.space.lock().unwrap().reserved,
+            2 * blocks + grant_blocks(capture, 0, 0, unit)
+        );
+        drop(archive);
+        assert_eq!(
+            spool.space.lock().unwrap().reserved,
+            blocks + grant_blocks(capture, 0, 0, unit)
+        );
+        drop(preview);
+        assert_eq!(
+            spool.space.lock().unwrap().reserved,
+            grant_blocks(capture, 0, 0, unit)
+        );
+        drop(grant);
+    }
+
+    #[test]
+    fn transfer_spool_preview_can_send_after_publication_at_minimum_cap() {
+        let fixture = Fixture::new();
+        let text = fixture.settings_text("delivery_routes = [2001]");
+        let settings = Settings::parse(&text).unwrap();
+        let capture = settings.recording().preview_source_bytes();
+        let minimum = capture + 2 * settings.delivery().video_max_bytes;
+        let settings = Settings::parse(&text.replace(
+            "spool_bytes = 134217728",
+            &format!("spool_bytes = {minimum}"),
+        ))
+        .unwrap();
+        let mut store = MediaStorage::open(&settings).unwrap();
+        let spool = store.transfer_spool();
+        let archive = reserve(&spool, TransferLane::Archive).unwrap();
+        let incident = store.start_incident(1).unwrap().incident;
+        let preview = store.begin_preview(incident).unwrap();
+        let mut grant = store.grow(preview, capture, 0).unwrap();
+        grant.source.write_all(&vec![1; capture as usize]).unwrap();
+        drop(grant);
+        store.publish(preview, 1, &[]).unwrap();
+        drop(reserve(&spool, TransferLane::Preview).unwrap());
+        drop(archive);
+        assert_eq!(
+            spool.admit(TransferLane::Archive).err(),
+            Some(MediaError::Pressure)
+        );
+    }
+
+    #[test]
+    fn transfer_spool_preview_grows_after_writing_at_exact_headroom() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let spool = store.transfer_spool();
+        let unit = spool.budget.unit;
+        let capture = spool.transfer.preview_capture;
+        let available = spool.budget.floor
+            + (2 * spool.transfer.blocks(unit) + grant_blocks(capture, 0, 0, unit)) as u64;
+        transfer_headroom(&spool, available);
+        let archive = reserve(&spool, TransferLane::Archive).unwrap();
+        transfer_headroom(&spool, available);
+        let incident = store.start_incident(1).unwrap().incident;
+        let preview = store.begin_preview(incident).unwrap();
+        let first = unit + 1;
+        let mut grant = store.grow(preview, first, 0).unwrap();
+        grant.source.write_all(&vec![1; unit as usize]).unwrap();
+        grant.source.sync_all().unwrap();
+        assert!(grant.source.file.metadata().unwrap().blocks() * 512 >= unit);
+        drop(grant);
+
+        let remaining = spool.budget.floor
+            + (spool.transfer.blocks(unit) + grant_blocks(capture, 0, 0, unit)) as u64
+            - unit;
+        spool.space.lock().unwrap().available_override = Some(remaining - 1);
+        assert_eq!(
+            store.grow(preview, capture - first, 0).err(),
+            Some(MediaError::Pressure)
+        );
+        spool.space.lock().unwrap().available_override = Some(remaining);
+        let grant = store.grow(preview, capture - first, 0).unwrap();
+        assert_eq!(grant.source.limit(), capture);
+        drop((grant, archive));
+    }
+
+    #[test]
+    fn transfer_spool_capture_grows_before_archive_allocation_is_observed() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let spool = store.transfer_spool();
+        let unit = spool.budget.unit;
+        let capture = spool.transfer.preview_capture;
+        let available = spool.budget.floor
+            + (2 * spool.transfer.blocks(unit) + grant_blocks(capture, 0, 0, unit)) as u64;
+        transfer_headroom(&spool, available);
+        let archive = spool.admit(TransferLane::Archive).unwrap();
+        let path = fixture.0.join("spool/candidate");
+        let mut output = File::create(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let placement = archive.track().unwrap();
+        output.write_all(&vec![1; unit as usize]).unwrap();
+        output.sync_data().unwrap();
+        assert!(output.metadata().unwrap().blocks() * 512 >= unit);
+        transfer_headroom(&spool, available - unit);
+
+        let incident = store.start_incident(1).unwrap().incident;
+        let preview = store.begin_preview(incident).unwrap();
+        let mut grant = store.grow(preview, capture, 0).unwrap();
+        assert_eq!(grant.source.limit(), capture);
+        assert_eq!(placement.placed.load(Ordering::Acquire), 0);
+        assert_eq!(store.grow(preview, 1, 0).err(), Some(MediaError::Pressure));
+        grant.source.write_all(b"p").unwrap();
+        grant.source.sync_all().unwrap();
+        assert!(grant.source.file.metadata().unwrap().blocks() * 512 >= unit);
+        transfer_headroom(&spool, available - 2 * unit);
+        grant.source.write_all(&vec![1; unit as usize - 1]).unwrap();
+        assert_eq!(placement.placed.load(Ordering::Acquire), 0);
+        grant.source.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(
+            grant.source.write(b"x").unwrap_err().raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+        drop(grant);
+        store.publish(preview, 1, &[]).unwrap();
+        transfer_headroom(&spool, available - 2 * unit);
+        let next = store.start_incident(2).unwrap().incident;
+        let next = store.begin_preview(next).unwrap();
+        assert_eq!(
+            store.grow(next, capture, 0).err(),
+            Some(MediaError::Pressure)
+        );
+        drop((placement, output, archive));
+    }
+
+    #[test]
+    fn transfer_spool_published_preview_cannot_fund_new_capture() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let capture = store.transfer_budget.preview_capture;
+        let first = store.start_incident(1).unwrap().incident;
+        let preview = store.begin_preview(first).unwrap();
+        let mut grant = store.grow(preview, capture, 0).unwrap();
+        grant.source.write_all(&vec![1; capture as usize]).unwrap();
+        drop(grant);
+        store.publish(preview, 1, &[]).unwrap();
+
+        store.transfer_budget.cap = 2 * store.transfer_budget.payload + 2 * capture - 1;
+        assert_eq!(
+            reserve(&store.transfer_spool(), TransferLane::Archive).err(),
+            Some(MediaError::Pressure)
+        );
+        store.transfer_budget.cap += 1;
+        let spool = store.transfer_spool();
+        let archive = reserve(&spool, TransferLane::Archive).unwrap();
+        let next = store.start_incident(2).unwrap().incident;
+        let new_preview = store.begin_preview(next).unwrap();
+        drop(store.grow(new_preview, capture, 0).unwrap());
+        drop(reserve(&spool, TransferLane::Preview).unwrap());
+        drop(archive);
+        assert!(store.get(preview, "ready").is_ok());
+    }
+
+    #[test]
+    fn transfer_spool_counts_growth_once_across_durable_commit() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        store.transfer_budget.cap = store.transfer_budget.payload + 2;
+        let spool = store.transfer_spool();
+        let id = store.begin_spool(None).unwrap();
+        spool
+            .space
+            .lock()
+            .unwrap()
+            .pending_spool_growth
+            .insert(id, 3);
+        assert_eq!(
+            spool.admit(TransferLane::Preview).err(),
+            Some(MediaError::Pressure)
+        );
+
+        spool
+            .space
+            .lock()
+            .unwrap()
+            .pending_spool_growth
+            .insert(id, 2);
+        drop(spool.admit(TransferLane::Preview).unwrap());
+        store
+            .storage
+            .db
+            .execute("UPDATE media SET source_bytes = 2 WHERE id = ?", [id.0])
+            .unwrap();
+        drop(spool.admit(TransferLane::Preview).unwrap());
+        spool.space.lock().unwrap().pending_spool_growth.remove(&id);
+        drop(spool.admit(TransferLane::Preview).unwrap());
+    }
+
+    #[test]
+    fn transfer_spool_setup_rolls_back_after_creating_slot() {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let spool = store.transfer_spool();
+        let error = spool.reserve_with(
+            TransferLane::Preview,
+            Instant::now() + Duration::from_secs(30),
+            Cancellation::default(),
+            |path| {
+                assert!(path.is_dir());
+                assert_eq!(spool.space.lock().unwrap().transfer_slots, 1);
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            },
+        );
+        assert_eq!(error.err(), Some(MediaError::File));
+        {
+            let space = spool.space.lock().unwrap();
+            assert_eq!(space.transfer_slots, 0);
+            assert_eq!(space.reserved, 0);
+        }
+        assert!(!fixture.0.join("spool/transfer-workspaces/slot-0").exists());
+        drop(reserve(&spool, TransferLane::Preview).unwrap());
+    }
+
+    #[test]
+    fn transfer_spool_reopen_recovers_empty_slots_and_preserves_foreign_entries() {
+        let fixture = Fixture::new();
+        drop(fixture.open());
+        let root = fixture.0.join("spool/transfer-workspaces");
+        create_workspace_directory(&root).unwrap();
+        let orphan = root.join(format!("slot-{MAX_ARCHIVE_WORKERS}"));
+        create_workspace_directory(&orphan).unwrap();
+        let foreign = root.join("slot-0");
+        symlink(&fixture.0, &foreign).unwrap();
+        let settings = fixture.settings("delivery_routes = [2001]");
+        assert_eq!(MediaStorage::open(&settings).err(), Some(MediaError::File));
+        assert!(fs::symlink_metadata(&foreign).unwrap().is_symlink());
+        fs::remove_file(foreign).unwrap();
+        let store = MediaStorage::open(&settings).unwrap();
+        assert!(!orphan.exists());
+        drop(reserve(&store.transfer_spool(), TransferLane::Preview).unwrap());
+    }
+
+    #[test]
+    fn validated_handoff_checks_state_again_after_read_only_inspection() {
+        let fixture = Fixture::new();
+        let settings = validated_settings(&fixture, "delivery_routes = [2001]");
+        let config = settings.storage();
+        for path in [&config.state_path, &config.archive_path, &config.spool_path] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let checked = StoragePreflight::check(&settings).unwrap();
+        let state = &config.state_path;
+        let state_directory = checked.reopen(StorageRole::State, state).unwrap();
+        lock_state(&state_directory).unwrap();
+        let mut binding = checked.inspect_state(&state_directory, state).unwrap();
+
+        let saved = fixture.0.join("checked-state");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    fs::rename(state, &saved).unwrap();
+                    fs::create_dir(state).unwrap();
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!(
+            binding.ensure_present(),
+            Err(PreflightError::Directory {
+                role: StorageRole::State,
+                kind: super::super::PreflightFailure::IdentityChanged,
+            })
+        );
+        assert_eq!(fs::read_dir(&saved).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(state).unwrap().count(), 0);
+    }
+
+    pub(super) fn validated_settings(fixture: &Fixture, routes: &str) -> Settings {
+        let settings = Settings::parse(&fixture.settings_text(routes).replace(
+            "/run/surveillance/scratch",
+            fixture.0.join("scratch").to_str().unwrap(),
+        ))
+        .unwrap();
+        fs::create_dir_all(&settings.storage().scratch_path).unwrap();
+        fs::set_permissions(
+            &settings.storage().scratch_path,
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        settings
+    }
+
+    #[test]
+    fn validated_preparation_keeps_routes_and_recovery_pending() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let now = wall_time_ms().unwrap();
+        let (part, id) = archive(&mut store);
+        let mut grant = store.grow(id, 8, 8).unwrap();
+        grant
+            .output
+            .as_mut()
+            .unwrap()
+            .write_all(b"original")
+            .unwrap();
+        drop(grant);
+        store.prepare_publication(id, now, &[ROUTE, OTHER]).unwrap();
+        let preview_part = store.start_incident(now).unwrap();
+        let preview = store.begin_preview(preview_part.incident).unwrap();
+        store
+            .grow(preview, 2, 0)
+            .unwrap()
+            .source
+            .write_all(b"ok")
+            .unwrap();
+        store.publish(preview, now, &[]).unwrap();
+        let job = job_for(&store, preview, ROUTE);
+        drop(store.begin_delivery(job, now).unwrap());
+        let database = fixture.0.join("state/surveillance.db");
+        drop(store);
+        let before = fs::read(&database).unwrap();
+
+        let settings = validated_settings(&fixture, "delivery_routes = [2001]");
+        let checked = StoragePreflight::check(&settings).unwrap();
+        let prepared = MediaStorage::prepare(&settings, checked).unwrap();
+        let scratch = open_directory(&settings.storage().scratch_path).unwrap();
+        let retained = File::from(prepared.scratch_directory().try_clone_to_owned().unwrap());
+        assert_eq!(
+            retained.metadata().unwrap().ino(),
+            scratch.metadata().unwrap().ino()
+        );
+        let (store, _) = prepared.into_parts();
+        assert_eq!(
+            store.pending_recovery_after(None).unwrap(),
+            [(id, RecoveryTransition::Publication)]
+        );
+        let saved = store.saved_grants().unwrap();
+        assert_ne!(saved, [0; 2]);
+        assert_eq!(
+            store
+                .spaces
+                .each_ref()
+                .map(|space| space.lock().unwrap().reserved),
+            saved
+        );
+        assert!(
+            !fixture
+                .0
+                .join("recordings")
+                .join(part.archive_name())
+                .exists()
+        );
+        assert_eq!(fs::read(&database).unwrap(), before);
+        drop(store);
+
+        let store = MediaStorage::open(&settings).unwrap();
+        assert!(store.pending_recovery_after(None).unwrap().is_empty());
+        assert_eq!(
+            fs::read(fixture.0.join("recordings").join(part.archive_name())).unwrap(),
+            b"original"
+        );
+        assert_ne!(fs::read(database).unwrap(), before);
+    }
+
+    #[test]
+    fn validated_owner_outlives_each_escaped_dependency() {
+        let fixture = Fixture::new();
+        drop(fixture.open());
+        let settings = validated_settings(&fixture, "delivery_routes = [2001, 2002]");
+        let prepare =
+            || MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap());
+        let (mut store, _) = prepare().unwrap().into_parts();
+        let busy = Some(MediaError::State(StorageError::Busy));
+        let (_, staged) = archive(&mut store);
+        let stage_name = format!("media-{}.stage", staged.0);
+        let stage = settings.storage().archive_path.join(stage_name);
+        let mut writer = store.grow(staged, 1, 1).unwrap().source;
+        writer.write_all(b"x").unwrap();
+        drop(store);
+        assert_eq!(prepare().err(), busy);
+        drop(writer);
+
+        let (mut store, _) = prepare().unwrap().into_parts();
+        let part = legacy_incident(&mut store, 1).unwrap();
+        let ready = ready_archive(&mut store, part, 1, &[ROUTE]);
+        let job = job_for(&store, ready, ROUTE);
+        let lease = store.lease_at(job, 1).unwrap();
+        drop(store);
+        assert_eq!(prepare().err(), busy);
+        drop(lease);
+
+        let (mut store, _) = prepare().unwrap().into_parts();
+        let cancelled = store.select_retirement_file(staged, 2, true).unwrap();
+        drop(store);
+        assert_eq!(prepare().err(), busy);
+        drop(cancelled);
+        assert!(stage.exists());
+
+        let (mut store, _) = prepare().unwrap().into_parts();
+        let transition = store.select_retirement_file(staged, 2, false).unwrap();
+        let size = transition.run().unwrap();
+        let cleanup = store.finish_file_transition(&transition, size).unwrap();
+        drop(store);
+        assert_eq!(prepare().err(), busy);
+        cleanup.run().unwrap();
+        assert_eq!(prepare().err(), busy);
+        drop(transition);
+        assert!(!stage.exists());
+
+        let (store, _) = prepare().unwrap().into_parts();
+        assert!(store.pending_recovery_after(None).unwrap().is_empty());
+        let space = Arc::clone(&store.spaces[0]);
+        drop(store);
+        assert_eq!(prepare().err(), busy);
+        drop(space);
+        assert!(prepare().is_ok());
     }
 
     #[test]

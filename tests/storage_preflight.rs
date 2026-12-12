@@ -31,7 +31,9 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         let fixture = Self(root);
         for role in ["recordings", "state", "spool", "scratch"] {
-            fs::create_dir(fixture.0.join(role)).unwrap();
+            let directory = fixture.0.join(role);
+            fs::create_dir(&directory).unwrap();
+            fs::set_permissions(directory, Permissions::from_mode(0o700)).unwrap();
         }
         fixture
     }
@@ -269,4 +271,188 @@ fn rechecks_access_on_matching_reopened_descriptor_unprivileged() {
             kind: PreflightFailure::AccessDenied,
         }),
     );
+}
+
+fn prepare_error(settings: &Settings, checked: StoragePreflight) -> PreflightError {
+    use nas_surveillance::storage::{MediaError, MediaStorage, StorageError};
+
+    match MediaStorage::prepare(settings, checked).err().unwrap() {
+        MediaError::State(StorageError::Preflight(error)) => error,
+        error => panic!("unexpected admission error: {error}"),
+    }
+}
+
+#[test]
+fn admission_rejects_replaced_and_unsafe_roles_before_database_creation() {
+    for symlink_replacement in [false, true] {
+        let fixture = Fixture::new();
+        let settings = fixture.settings();
+        let checked = StoragePreflight::check(&settings).unwrap();
+        let state = fixture.0.join("state");
+        fs::rename(&state, fixture.0.join("old-state")).unwrap();
+        if symlink_replacement {
+            symlink("old-state", &state).unwrap();
+        } else {
+            fs::create_dir(&state).unwrap();
+        }
+        let before = fixture.snapshot();
+        assert_eq!(
+            prepare_error(&settings, checked),
+            PreflightError::Directory {
+                role: StorageRole::State,
+                kind: if symlink_replacement {
+                    PreflightFailure::InvalidType
+                } else {
+                    PreflightFailure::IdentityChanged
+                },
+            }
+        );
+        assert_eq!(fixture.snapshot(), before);
+    }
+
+    for (name, role) in [
+        ("recordings", StorageRole::Archive),
+        ("state", StorageRole::State),
+        ("spool", StorageRole::Spool),
+        ("scratch", StorageRole::Scratch),
+    ] {
+        let fixture = Fixture::new();
+        let settings = fixture.settings();
+        let checked = StoragePreflight::check(&settings).unwrap();
+        fs::set_permissions(fixture.0.join(name), Permissions::from_mode(0o770)).unwrap();
+        let before = fixture.snapshot();
+        assert_eq!(
+            prepare_error(&settings, checked),
+            PreflightError::Directory {
+                role,
+                kind: PreflightFailure::UnsafeOwnership,
+            }
+        );
+        assert_eq!(fixture.snapshot(), before);
+    }
+}
+
+#[test]
+fn admission_rejects_database_substitution_and_invalid_entries() {
+    for (replacement, expected) in [
+        ("file", PreflightFailure::IdentityChanged),
+        ("missing", PreflightFailure::IdentityChanged),
+        ("symlink", PreflightFailure::InvalidType),
+        ("directory", PreflightFailure::InvalidType),
+        ("hardlink", PreflightFailure::MultipleLinks),
+    ] {
+        let fixture = Fixture::new();
+        let settings = fixture.settings();
+        let database = fixture.0.join(DATABASE);
+        fs::write(&database, b"preserve original").unwrap();
+        let checked = StoragePreflight::check(&settings).unwrap();
+        let original = fixture.0.join("state/old-db");
+        fs::rename(&database, &original).unwrap();
+        match replacement {
+            "file" => fs::write(&database, b"preserve substitute").unwrap(),
+            "missing" => {}
+            "symlink" => symlink("old-db", &database).unwrap(),
+            "directory" => fs::create_dir(&database).unwrap(),
+            "hardlink" => fs::hard_link(&original, &database).unwrap(),
+            _ => unreachable!(),
+        }
+        let before = fixture.snapshot();
+        assert_eq!(
+            prepare_error(&settings, checked),
+            PreflightError::Database { kind: expected }
+        );
+        assert_eq!(fixture.snapshot(), before);
+    }
+
+    let fixture = Fixture::new();
+    let settings = fixture.settings();
+    let checked = StoragePreflight::check(&settings).unwrap();
+    fs::write(fixture.0.join(DATABASE), b"appeared after preflight").unwrap();
+    let before = fixture.snapshot();
+    assert_eq!(
+        prepare_error(&settings, checked),
+        PreflightError::Database {
+            kind: PreflightFailure::IdentityChanged,
+        }
+    );
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test]
+fn admission_checks_all_sidecars_before_touching_state() {
+    for suffix in ["journal", "wal", "shm"] {
+        let fixture = Fixture::new();
+        let settings = fixture.settings();
+        let sidecar = fixture.0.join(format!("{DATABASE}-{suffix}"));
+        fs::write(&sidecar, b"preserve orphan").unwrap();
+        let before = fixture.snapshot();
+        assert_eq!(
+            prepare_error(&settings, StoragePreflight::check(&settings).unwrap()),
+            PreflightError::Sidecar {
+                kind: PreflightFailure::OrphanedSidecar,
+            }
+        );
+        assert_eq!(fixture.snapshot(), before);
+
+        fs::remove_file(&sidecar).unwrap();
+        drop(nas_surveillance::storage::Storage::open(&settings).unwrap());
+        let checked = StoragePreflight::check(&settings).unwrap();
+        let preserved = fixture.0.join("state/preserve");
+        fs::write(&preserved, b"preserve sidecar target").unwrap();
+        symlink("preserve", &sidecar).unwrap();
+        let before = fixture.snapshot();
+        assert_eq!(
+            prepare_error(&settings, checked),
+            PreflightError::Sidecar {
+                kind: PreflightFailure::InvalidType,
+            }
+        );
+        assert_eq!(fixture.snapshot(), before);
+    }
+}
+
+#[test]
+fn admission_rechecks_effective_access_after_preflight_unprivileged() {
+    if running_as_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let settings = fixture.settings();
+    let database = fixture.0.join(DATABASE);
+    fs::write(&database, b"preserve database").unwrap();
+    let sidecar = fixture.0.join(format!("{DATABASE}-wal"));
+    fs::write(&sidecar, b"preserve sidecar").unwrap();
+    let spool = fixture.0.join("spool");
+
+    for (path, expected, mode) in [
+        (
+            &spool,
+            PreflightError::Directory {
+                role: StorageRole::Spool,
+                kind: PreflightFailure::AccessDenied,
+            },
+            0o500,
+        ),
+        (
+            &database,
+            PreflightError::Database {
+                kind: PreflightFailure::AccessDenied,
+            },
+            0o400,
+        ),
+        (
+            &sidecar,
+            PreflightError::Sidecar {
+                kind: PreflightFailure::AccessDenied,
+            },
+            0o400,
+        ),
+    ] {
+        let checked = StoragePreflight::check(&settings).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+        let before = fixture.snapshot();
+        assert_eq!(prepare_error(&settings, checked), expected);
+        assert_eq!(fixture.snapshot(), before);
+        fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+    }
 }

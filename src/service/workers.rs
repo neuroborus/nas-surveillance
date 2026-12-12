@@ -15,13 +15,13 @@ use crate::{
     },
     config::Settings,
     orchestrator::{EffectOutcome, IntentWrite, RecordingId, RecordingWriteError, SessionId},
-    storage::{Incident, Storage, StorageError},
+    storage::{Incident, MediaStorage, Storage, StorageError},
 };
 
 use super::{
-    EventMedia, EventMediaKind, MEDIA_BATCH, POLL, Publication, PublicationProgress,
-    PublicationStatus, Recorder, RecorderInput, RecorderStart, STATUS_REFRESH, WORKER_RETRY,
-    events::EventUpdate,
+    CaptureEpoch, EventMedia, EventMediaKind, MEDIA_BATCH, POLL, Publication, PublicationProgress,
+    PublicationStatus, Recorder, RecorderInput, RecorderStart, RecordingAttempt, SelectionClock,
+    WORKER_RETRY, events::EventUpdate,
 };
 
 /// Each worker has a dedicated operation mailbox and a reserved terminal reply.
@@ -82,29 +82,35 @@ pub(super) enum StorageReport {
     History(Result<Vec<Incident>, StorageError>),
 }
 
+pub(super) enum ServiceStorage {
+    Standalone(Storage),
+    Archive(Arc<Mutex<MediaStorage>>),
+}
+
+impl ServiceStorage {
+    pub(super) fn access<T>(
+        &mut self,
+        f: impl FnOnce(&mut Storage) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        match self {
+            Self::Standalone(store) => f(store),
+            Self::Archive(store) => f(store.lock().map_err(|_| StorageError::Busy)?.storage_mut()),
+        }
+    }
+}
+
 pub(super) fn storage(
     port: Port<StorageOperation, StorageReport>,
-    mut storage: Storage,
+    mut storage: ServiceStorage,
     mut write: impl FnMut(&mut Storage, IntentWrite) -> Result<(), StorageError>,
-    last_event: &Mutex<Option<Incident>>,
 ) {
-    let mut refresh_at = Instant::now() + STATUS_REFRESH;
-    loop {
-        let report = match port
-            .commands
-            .recv_timeout(refresh_at.saturating_duration_since(Instant::now()))
-        {
-            Ok(StorageOperation::Write(intent)) => {
-                StorageReport::Written(intent, write(&mut storage, intent))
+    while let Ok(command) = port.commands.recv() {
+        let report = match command {
+            StorageOperation::Write(intent) => {
+                StorageReport::Written(intent, storage.access(|store| write(store, intent)))
             }
-            Ok(StorageOperation::History) => StorageReport::History(storage.recent_incidents()),
-            Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {
-                if let Ok(incident) = storage.latest_incident() {
-                    *last_event.lock().unwrap() = incident;
-                }
-                refresh_at = Instant::now() + STATUS_REFRESH;
-                continue;
+            StorageOperation::History => {
+                StorageReport::History(storage.access(|store| store.recent_incidents()))
             }
         };
         if port.reports.send(report).is_err() {
@@ -118,6 +124,9 @@ pub(super) fn storage(
 pub(super) trait SourceSession: Send {
     fn status(&self) -> CaptureStatus;
     fn elapsed(&self) -> Duration;
+    fn video_publication_wait(&self) -> Duration {
+        Duration::ZERO
+    }
     fn first_video_ready_at(&self) -> Option<Duration>;
     fn take_event(&self) -> Option<CaptureEvent>;
     fn take_gray(&self) -> Option<GraySample>;
@@ -134,6 +143,9 @@ impl SourceSession for CaptureSession {
     }
     fn elapsed(&self) -> Duration {
         self.elapsed()
+    }
+    fn video_publication_wait(&self) -> Duration {
+        self.video_publication_wait()
     }
     fn first_video_ready_at(&self) -> Option<Duration> {
         self.first_video_ready_at()
@@ -197,6 +209,7 @@ impl SourceReport {
 pub(super) fn source(
     port: Port<SourceOperation, SourceReport>,
     settings: &Settings,
+    checked: Option<&crate::storage::StoragePreflight>,
     mut start: impl FnMut(
         &mut Capture<'_>,
         SourceMode,
@@ -204,7 +217,7 @@ pub(super) fn source(
     ) -> Result<Box<dyn SourceSession>, CaptureError>,
     shutdown: &AtomicBool,
 ) {
-    let mut capture = Capture::new(settings);
+    let mut capture = Capture::with_checked_storage(settings, checked);
     while let Ok(command) = port.commands.recv() {
         let report = match command {
             SourceOperation::Open(id, mode, cancelled) => {
@@ -256,15 +269,24 @@ fn close_report(
 }
 
 pub(super) enum RecordOperation {
-    Start(RecordingId, Duration, Arc<AtomicBool>),
-    Finalize(RecordingId),
+    Begin(SessionId, CaptureEpoch, Duration, Arc<SelectionClock>),
+    Start(RecordingAttempt, Arc<AtomicBool>),
+    Finalize {
+        id: RecordingId,
+        through: Duration,
+        interrupted: bool,
+        stopping: Arc<AtomicBool>,
+    },
+    Confirm(RecordingAttempt),
+    Discard(RecordingAttempt),
     Release(SessionId),
 }
 
 pub(super) enum RecordReport {
-    Started(RecordingId, EffectOutcome),
-    CapacityRejected(RecordingId),
-    CapacityAvailable(RecordingId),
+    Started(RecordingAttempt, EffectOutcome),
+    Discarded(RecordingAttempt),
+    CapacityRejected(RecordingAttempt),
+    CapacityAvailable(RecordingAttempt),
     WriteConfirmed(RecordingId),
     WriteFailed(RecordingId, RecordingWriteError),
     Finalized(RecordingId, EffectOutcome),
@@ -277,16 +299,41 @@ struct RecordingWrites {
     failed: bool,
 }
 
+impl RecordingWrites {
+    fn report(
+        &mut self,
+        result: Result<RecorderInput, RecordingWriteError>,
+        reports: &SyncSender<RecordReport>,
+    ) -> Result<(), SendError<RecordReport>> {
+        match result {
+            Ok(RecorderInput::Written) if !self.confirmed => {
+                self.confirmed = true;
+                reports.send(RecordReport::WriteConfirmed(self.id))
+            }
+            Err(error) if !self.failed => {
+                self.failed = true;
+                reports.send(RecordReport::WriteFailed(self.id, error))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 pub(super) fn record(
     port: Port<RecordOperation, RecordReport>,
     units: Receiver<(SessionId, MediaLease)>,
     mut recorder: impl Recorder,
 ) {
     let mut active = None;
+    let mut awaiting_retry = None;
     let mut capacity_wait = None;
     loop {
         let report = match port.commands.recv_timeout(POLL) {
-            Ok(RecordOperation::Start(id, triggered_at, cancelled)) => {
+            Ok(RecordOperation::Begin(session, epoch, video_wait, selection)) => {
+                recorder.begin_session(session, epoch, video_wait, selection);
+                continue;
+            }
+            Ok(RecordOperation::Start(attempt, cancelled)) => {
                 capacity_wait = None;
                 for (session, unit) in units.try_iter().take(MEDIA_BATCH) {
                     if cancelled.load(Ordering::Acquire) {
@@ -294,42 +341,84 @@ pub(super) fn record(
                     }
                     let _ = recorder.observe(session, unit);
                 }
+                let id = attempt.id;
                 let result = if cancelled.load(Ordering::Acquire) {
                     RecorderStart::Cancelled
                 } else {
-                    recorder.start(id, triggered_at, &cancelled)
+                    recorder.start(id, attempt.trigger.at, &cancelled)
                 };
-                active = (result == RecorderStart::Started).then_some(RecordingWrites {
-                    id,
-                    confirmed: false,
-                    failed: false,
-                });
+                if result == RecorderStart::Started {
+                    if attempt.retry {
+                        awaiting_retry = Some(attempt);
+                    } else {
+                        active = Some(RecordingWrites {
+                            id,
+                            confirmed: false,
+                            failed: false,
+                        });
+                    }
+                }
                 match result {
-                    RecorderStart::Started => RecordReport::Started(id, EffectOutcome::Succeeded),
-                    RecorderStart::Failed => RecordReport::Started(id, EffectOutcome::Failed),
-                    RecorderStart::Cancelled => RecordReport::Started(id, EffectOutcome::Cancelled),
+                    RecorderStart::Started => {
+                        RecordReport::Started(attempt, EffectOutcome::Succeeded)
+                    }
+                    RecorderStart::Failed => RecordReport::Started(attempt, EffectOutcome::Failed),
+                    RecorderStart::Cancelled => {
+                        RecordReport::Started(attempt, EffectOutcome::Cancelled)
+                    }
                     RecorderStart::CapacityRejected => {
-                        capacity_wait = Some((id, Instant::now() + WORKER_RETRY));
-                        RecordReport::CapacityRejected(id)
+                        capacity_wait = Some((attempt, Instant::now() + WORKER_RETRY, cancelled));
+                        RecordReport::CapacityRejected(attempt)
                     }
                 }
             }
-            Ok(RecordOperation::Finalize(id)) => {
-                // Ingress pauses during sealing. Drain accepted input unless
-                // the recording has already failed a write.
-                if observe_units(
-                    &mut recorder,
-                    units.try_iter(),
-                    active.as_mut(),
-                    &port.reports,
-                )
-                .is_err()
+            Ok(RecordOperation::Finalize {
+                id,
+                through,
+                interrupted,
+                stopping,
+            }) => {
+                recorder.prepare_seal(through, interrupted);
+                loop {
+                    if observe_units(
+                        &mut recorder,
+                        units.try_iter(),
+                        active.as_mut(),
+                        &port.reports,
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                    if recorder.seal_ready()
+                        || stopping.load(Ordering::Acquire)
+                        || active.as_ref().is_some_and(|active| active.failed)
+                    {
+                        break;
+                    }
+                    thread::sleep(POLL);
+                }
+                let result = recorder.finalize(id);
+                if let Some(mut recording) = active.take()
+                    && recording.report(recorder.poll(), &port.reports).is_err()
                 {
                     break;
                 }
-                units.try_iter().for_each(drop);
-                active = None;
-                RecordReport::Finalized(id, recorder.finalize(id))
+                RecordReport::Finalized(id, result)
+            }
+            Ok(RecordOperation::Confirm(attempt)) => {
+                assert_eq!(awaiting_retry.take(), Some(attempt));
+                active = Some(RecordingWrites {
+                    id: attempt.id,
+                    confirmed: false,
+                    failed: false,
+                });
+                continue;
+            }
+            Ok(RecordOperation::Discard(attempt)) => {
+                assert_eq!(awaiting_retry.take(), Some(attempt));
+                let _ = recorder.discard(attempt.id);
+                RecordReport::Discarded(attempt)
             }
             Ok(RecordOperation::Release(id)) => {
                 capacity_wait = None;
@@ -337,6 +426,7 @@ pub(super) fn record(
                 recorder.release(id);
                 RecordReport::Released(id)
             }
+            Err(RecvTimeoutError::Timeout) if awaiting_retry.is_some() => continue,
             Err(RecvTimeoutError::Timeout) => {
                 if observe_units(
                     &mut recorder,
@@ -348,18 +438,23 @@ pub(super) fn record(
                 {
                     break;
                 }
-                let Some((id, due)) = capacity_wait else {
+                let Some((attempt, due, cancelled)) = &mut capacity_wait else {
                     continue;
                 };
-                if Instant::now() < due {
+                if cancelled.load(Ordering::Acquire) {
+                    capacity_wait = None;
                     continue;
                 }
-                if !recorder.capacity_available(id.session()) {
-                    capacity_wait = Some((id, Instant::now() + WORKER_RETRY));
+                if Instant::now() < *due {
                     continue;
                 }
+                if !recorder.capacity_available(attempt.id.session()) {
+                    *due = Instant::now() + WORKER_RETRY;
+                    continue;
+                }
+                let attempt = *attempt;
                 capacity_wait = None;
-                RecordReport::CapacityAvailable(id)
+                RecordReport::CapacityAvailable(attempt)
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
@@ -380,36 +475,33 @@ fn observe_units(
     }
     for (session, unit) in units {
         let result = recorder.observe(session, unit);
-        let Some(recording) = active
+        if let Some(recording) = active
             .as_deref_mut()
             .filter(|recording| recording.id.session() == session)
-        else {
-            continue;
-        };
-        match result {
-            Ok(RecorderInput::Written) if !recording.confirmed => {
-                recording.confirmed = true;
-                reports.send(RecordReport::WriteConfirmed(recording.id))?;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                recording.failed = true;
-                reports.send(RecordReport::WriteFailed(recording.id, error))?;
-                break;
+        {
+            recording.report(result, reports)?;
+            if recording.failed {
+                return Ok(());
             }
         }
+    }
+    let progress = recorder.poll();
+    if let Some(recording) = active {
+        recording.report(progress, reports)?;
     }
     Ok(())
 }
 
 pub(super) enum PublicationOperation {
     Poll,
+    Snapshot,
     Inspect(Vec<Incident>),
     Open(EventMedia),
 }
 
 pub(super) enum PublicationReport {
-    Polled(PublicationProgress, PublicationStatus, Option<EventUpdate>),
+    Polled(PublicationProgress, Option<EventUpdate>),
+    Snapshot(PublicationStatus, Option<Option<Incident>>),
     Inspected(Vec<(Incident, super::EventAvailability)>),
     Opened(std::io::Result<Option<std::fs::File>>),
 }
@@ -426,7 +518,6 @@ pub(super) fn publish(
                     continue;
                 }
                 let progress = publication.publish_next(shutdown);
-                let status = publication.status(shutdown);
                 let event = if shutdown.load(Ordering::Acquire) {
                     None
                 } else {
@@ -439,12 +530,16 @@ pub(super) fn publish(
                         };
                         announced.then_some(EventUpdate {
                             ready,
-                            availability,
+                            availability: publication.automatic_availability(availability),
                         })
                     })
                 };
-                PublicationReport::Polled(progress, status, event)
+                PublicationReport::Polled(progress, event)
             }
+            PublicationOperation::Snapshot => PublicationReport::Snapshot(
+                publication.status(shutdown),
+                publication.last_ready_event(shutdown),
+            ),
             PublicationOperation::Inspect(incidents) => {
                 let mut events = Vec::with_capacity(incidents.len());
                 for incident in incidents {

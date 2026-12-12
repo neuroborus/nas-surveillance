@@ -9,16 +9,13 @@ use super::{
     retention::{CleanupCursors, RetirementPage},
     rounded, writeback_unverified,
 };
-use crate::storage::{EventPartId, StorageError, insert_part};
+use crate::storage::{EventPartId, Incident, StorageError, insert_part};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, Weak},
 };
 
 /// The archive and journal ceilings needed by one recording part.
@@ -93,13 +90,12 @@ pub struct TransferReservation {
     spool: super::Pool,
     directory: Arc<File>,
     unit: u64,
-    charge: TransferCharge,
-    _owner: Arc<File>,
+    bytes: u64,
 }
 
 impl TransferReservation {
     pub fn byte_limit(&self) -> u64 {
-        self.charge.bytes
+        self.bytes
     }
 
     /// Create a bounded anonymous payload in the reserved spool pool.
@@ -233,17 +229,6 @@ impl Write for TransferWriter<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
-    }
-}
-
-struct TransferCharge {
-    total: Arc<AtomicU64>,
-    bytes: u64,
-}
-
-impl Drop for TransferCharge {
-    fn drop(&mut self) {
-        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -419,106 +404,81 @@ impl MediaStorage {
             .optional()?)
     }
 
-    pub(super) fn restore_recording_credit(&self) -> Result<(), MediaError> {
-        let budget = self.writer_budget(Volume::Archive);
-        let mut after = 0;
-        let mut query = self.storage.db.prepare(
-            "SELECT id, phase FROM media WHERE id > ?
-             AND (phase IN ('writing', 'publishing') OR (phase = 'deleting' AND closed_ms IS NULL))
+    pub(super) fn writer_recovery_page(
+        &self,
+        sweep: &mut super::Sweep,
+    ) -> Result<Vec<MediaId>, MediaError> {
+        // Page the existing index before filtering by phase and handoff so
+        // a sparse match cannot scan the whole range under the store lock.
+        let page = sweep.page_through(
+            &self.storage.db,
+            self.writer_recovery_through,
+            "SELECT id, phase = 'writing' AND handoff FROM media INDEXED BY media_writers
+             WHERE id > ? AND id <= ? AND phase != 'ready'
+               AND (phase != 'deleting' OR closed_ms IS NULL)
+             ORDER BY id LIMIT ?",
+            |row| row.get::<_, bool>(1),
+        )?;
+        Ok(page
+            .into_iter()
+            .filter_map(|(id, handoff)| handoff.then_some(MediaId(id)))
+            .collect())
+    }
+
+    pub(super) fn recording_credit_page(
+        &self,
+        sweep: &mut super::Sweep,
+    ) -> Result<Vec<(i64, String)>, MediaError> {
+        sweep.page(
+            &self.storage.db,
+            super::LAST_MEDIA,
+            "SELECT id, phase FROM media INDEXED BY media_writers WHERE id > ? AND id <= ?
+             AND phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL) AND part IS NOT NULL
              AND journal_fragment_bytes > 0 AND writeback_failed = 0 AND writeback_pending = 0
              ORDER BY id LIMIT ?",
-        )?;
-        loop {
-            let writers = query
-                .query_map((after, super::BATCH), |row| {
-                    Ok((MediaId(row.get(0)?), row.get::<_, String>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            if writers.is_empty() {
-                return Ok(());
-            }
-            for (id, phase) in writers {
-                after = id.0;
-                let media = self.get(id, &phase)?;
-                let io = self.file_io(&media);
-                let writing = phase == "writing";
-                let mut space = self.spaces[budget.pool]
-                    .lock()
-                    .map_err(|_| MediaError::File)?;
-                if writing && media.handoff {
-                    let placed = self.storage.db.query_row(
-                        "SELECT handoff_output_placed FROM media WHERE id = ?",
-                        [id.0],
-                        |row| row.get::<_, u64>(0),
-                    )?;
-                    if placed != 0
-                        && let Ok(Some(file)) = FileIo::open(&io.output)
-                        && file
-                            .metadata()
-                            .is_ok_and(|stat| stat.nlink() == 1 && stat.len() <= media.output_bytes)
-                    {
-                        let key = (id, WriterFile::Output);
-                        space.track_handoff(key, &file, budget.unit, media.output_bytes)?;
-                        let tracked = space.files.get_mut(&key).expect("just tracked");
-                        tracked.placed = observed_blocks(&file, budget.unit, placed)?;
-                        tracked.dirty = false;
-                    }
-                    continue;
-                }
-                let mut tracked = false;
-                for (kind, claim, limit) in [
-                    (WriterFile::Source, &io.source, media.source_bytes),
-                    (WriterFile::Output, &io.output, media.output_bytes),
-                    (WriterFile::Journal, &io.journal, media.journal_bytes()),
-                ] {
-                    let mut file = super::FileIo::open(claim).ok().flatten();
-                    let mut links = 1;
-                    if phase == "publishing"
-                        && kind == WriterFile::Output
-                        && let Ok(Some(ready)) = super::FileIo::open(&io.ready)
-                    {
-                        links += u64::from(file.is_some());
-                        file = Some(ready);
-                    }
-                    let Some(file) = file else { continue };
-                    if !file
-                        .metadata()
-                        .is_ok_and(|stat| stat.nlink() == links && stat.len() <= limit)
-                    {
-                        continue;
-                    }
-                    // Pending publication and retirement freeze their writers.
-                    // Credit only after syncing the surviving verified inode,
-                    // under the pool lock that guards admission observations.
-                    let placed = if writing {
-                        0
-                    } else {
-                        let Ok(placed) = file.sync_all().and_then(|()| {
-                            super::observed_blocks(&file, budget.unit, rounded(limit, budget.unit))
-                        }) else {
-                            continue;
-                        };
-                        placed
-                    };
-                    let key = (id, kind);
-                    space.track(key, &Arc::new(file), budget.unit, limit, true);
-                    if !writing {
-                        let tracked = space.files.get_mut(&key).expect("just tracked");
-                        tracked.placed = placed;
-                        tracked.dirty = false;
-                    }
-                    tracked = true;
-                }
-                if tracked && writing && !media.handoff {
-                    let _ = space.sync_staging(id, &[]);
-                }
-            }
+            |row| row.get(1),
+        )
+    }
+
+    pub(super) fn select_recording_credit(
+        &mut self,
+        id: MediaId,
+        phase: &str,
+    ) -> Result<Option<RecordingCredit>, MediaError> {
+        if self.require_idle_writer(id).is_err() {
+            return Ok(None);
         }
+        let media = match self.get(id, phase) {
+            Ok(media) => media,
+            Err(MediaError::Unavailable) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let writing = phase == "writing";
+        let handoff_placed = (writing && media.handoff)
+            .then(|| {
+                self.storage.db.query_row(
+                    "SELECT handoff_output_placed FROM media WHERE id = ?",
+                    [id.0],
+                    |row| row.get::<_, u64>(0),
+                )
+            })
+            .transpose()?;
+        let budget = self.writer_budget(Volume::Archive);
+        Ok(Some(RecordingCredit {
+            space: Arc::clone(&self.spaces[budget.pool]),
+            unit: budget.unit,
+            io: self.file_io(&media),
+            media,
+            _operation: self.start_file_operation(id),
+            writing,
+            publishing: phase == "publishing",
+            handoff_placed,
+        }))
     }
 
     fn check_recording_capacity(&self, total: u64) -> Result<(), MediaError> {
         self.require_writer_slot(false)?;
-        self.check_growth_cap(Volume::Archive, total)
+        self.check_archive_growth_cap(total)
     }
 
     fn allocate_recording(
@@ -597,31 +557,19 @@ impl Owner<'_> {
         if bytes == 0 || bytes > i64::MAX as u64 {
             return Err(MediaError::Unavailable);
         }
-        let (budget, space, spool) = self.access(|store| {
-            store.check_growth_cap(Volume::Spool, bytes)?;
+        let (budget, space, spool, transfer) = self.access(|store| {
             let budget = store.writer_budget(Volume::Spool);
             let space = Arc::clone(&store.spaces[budget.pool]);
-            Ok((budget, space, store.spool.pool))
+            Ok((budget, space, store.spool.pool, store.transfer_budget))
         })?;
-        let blocks = u128::from(rounded(bytes, budget.unit)) + 2 * u128::from(budget.unit);
-        let pool = PoolReservation::reserve(&space, &budget, blocks, None)?;
-        let (charge, owner) = self.access(|store| {
-            store.check_growth_cap(Volume::Spool, bytes)?;
-            store.transfer_bytes.fetch_add(bytes, Ordering::Relaxed);
-            let charge = TransferCharge {
-                total: Arc::clone(&store.transfer_bytes),
-                bytes,
-            };
-            Ok((charge, Arc::clone(&store.owner)))
-        })?;
+        let pool = PoolReservation::reserve_transfer(&space, &budget, transfer, bytes)?;
         Ok(TransferReservation {
             payload: None,
             pool,
             spool,
             directory: budget.directory,
             unit: budget.unit,
-            charge,
-            _owner: owner,
+            bytes,
         })
     }
 
@@ -804,8 +752,18 @@ struct Prefixes {
 
 impl Prefixes {
     fn extend(&mut self, source: &File, journal: &File, ends: (u64, u64)) -> io::Result<()> {
-        hash_range(source, self.source_end, ends.0, &mut self.source)?;
-        hash_range(journal, self.journal_end, ends.1, &mut self.journal)?;
+        self.extend_checked(source, journal, ends, &|| Ok(()))
+    }
+
+    fn extend_checked(
+        &mut self,
+        source: &File,
+        journal: &File,
+        ends: (u64, u64),
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> io::Result<()> {
+        hash_range(source, self.source_end, ends.0, &mut self.source, check)?;
+        hash_range(journal, self.journal_end, ends.1, &mut self.journal, check)?;
         (self.source_end, self.journal_end) = ends;
         Ok(())
     }
@@ -818,13 +776,20 @@ impl Prefixes {
     }
 }
 
-fn hash_range(file: &File, mut start: u64, end: u64, hash: &mut Sha256) -> io::Result<()> {
+fn hash_range(
+    file: &File,
+    mut start: u64,
+    end: u64,
+    hash: &mut Sha256,
+    check: &impl Fn() -> Result<(), MediaError>,
+) -> io::Result<()> {
     #[cfg(test)]
     if let Some(error) = tests::HASH_READ_ERROR.take() {
         return Err(error.into());
     }
     let mut buffer = [0; 64 * 1024];
     while start < end {
+        check().map_err(io::Error::other)?;
         let count = (end - start).min(buffer.len() as u64) as usize;
         file.read_exact_at(&mut buffer[..count], start)?;
         hash.update(&buffer[..count]);
@@ -834,9 +799,18 @@ fn hash_range(file: &File, mut start: u64, end: u64, hash: &mut Sha256) -> io::R
 }
 
 pub(super) fn same_entry(claim: &SourceClaim, file: &File) -> io::Result<()> {
+    same_entry_checked(claim, file, &|| Ok(()))
+}
+
+fn same_entry_checked(
+    claim: &SourceClaim,
+    file: &File,
+    check: &impl Fn() -> Result<(), MediaError>,
+) -> io::Result<()> {
     let stat = file.metadata()?;
+    check().map_err(io::Error::other)?;
     if stat.nlink() != 1
-        || !FileIo::open(claim)
+        || !FileIo::open_checked(claim, check)
             .map_err(io::Error::other)?
             .is_some_and(|entry| {
                 entry
@@ -847,6 +821,102 @@ pub(super) fn same_entry(claim: &SourceClaim, file: &File) -> io::Result<()> {
         return Err(writeback_unverified());
     }
     Ok(())
+}
+
+/// A fenced snapshot of the surviving claims. Restore pool credit without
+/// the shared store mutex, using the existing write-space connection.
+pub(super) struct RecordingCredit {
+    unit: u64,
+    space: Arc<Mutex<WriteSpace>>,
+    media: super::Media,
+    io: FileIo,
+    _operation: super::FileOperation,
+    writing: bool,
+    publishing: bool,
+    handoff_placed: Option<u64>,
+}
+
+impl RecordingCredit {
+    pub(super) fn run(self, check: &impl Fn() -> Result<(), MediaError>) -> Result<(), MediaError> {
+        let media = &self.media;
+        let io = &self.io;
+        let unit = self.unit;
+        let mut space = self.space.lock().map_err(|_| MediaError::File)?;
+        check()?;
+        if let Some(placed) = self.handoff_placed {
+            if placed != 0
+                && let Ok(Some(file)) = FileIo::open_checked(&io.output, check)
+                && file
+                    .metadata()
+                    .is_ok_and(|stat| stat.nlink() == 1 && stat.len() <= media.output_bytes)
+            {
+                check()?;
+                let placed = observed_blocks(&file, unit, placed)?;
+                check()?;
+                let key = (media.id, WriterFile::Output);
+                space.track_handoff(key, &file, unit, media.output_bytes)?;
+                let tracked = space.files.get_mut(&key).expect("just tracked");
+                tracked.placed = placed;
+                tracked.dirty = false;
+            }
+            return check();
+        }
+
+        let mut tracked = false;
+        for (kind, claim, limit) in [
+            (WriterFile::Source, &io.source, media.source_bytes),
+            (WriterFile::Output, &io.output, media.output_bytes),
+            (WriterFile::Journal, &io.journal, media.journal_bytes()),
+        ] {
+            let mut file = FileIo::open_checked(claim, check).ok().flatten();
+            check()?;
+            let mut links = 1;
+            if self.publishing
+                && kind == WriterFile::Output
+                && let Ok(Some(ready)) = FileIo::open_checked(&io.ready, check)
+            {
+                links += u64::from(file.is_some());
+                file = Some(ready);
+            }
+            check()?;
+            let Some(file) = file else { continue };
+            if !file
+                .metadata()
+                .is_ok_and(|stat| stat.nlink() == links && stat.len() <= limit)
+            {
+                continue;
+            }
+            check()?;
+            // Publication and retirement freeze their writers. Credit only
+            // after syncing the surviving inode under the pool lock.
+            let placed = if self.writing {
+                None
+            } else {
+                let synced = file.sync_all();
+                check()?;
+                let Ok(placed) =
+                    synced.and_then(|()| observed_blocks(&file, unit, rounded(limit, unit)))
+                else {
+                    continue;
+                };
+                Some(placed)
+            };
+            check()?;
+            let key = (media.id, kind);
+            space.track(key, &Arc::new(file), unit, limit, true);
+            if let Some(placed) = placed {
+                let tracked = space.files.get_mut(&key).expect("just tracked");
+                tracked.placed = placed;
+                tracked.dirty = false;
+            }
+            tracked = true;
+        }
+        check()?;
+        if tracked && self.writing {
+            let _ = space.sync_staging_checked(media.id, &[], &|| check().is_err());
+        }
+        check()
+    }
 }
 
 impl WriteSpace {
@@ -887,13 +957,79 @@ impl WriteSpace {
         Ok(())
     }
 
-    pub(super) fn handoff_operation<T>(
+    pub(super) fn handoff_write(
         &mut self,
         key: (MediaId, WriterFile),
-        operation: impl FnOnce() -> io::Result<T>,
-    ) -> io::Result<T> {
+        file: &File,
+        claim: &SourceClaim,
+        buf: &[u8],
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<usize> {
+        let mut output = file;
+        self.handoff_write_with(key, file, claim, cancelled, || output.write(buf))
+    }
+
+    fn handoff_write_with(
+        &mut self,
+        key: (MediaId, WriterFile),
+        file: &File,
+        claim: &SourceClaim,
+        cancelled: &impl Fn() -> bool,
+        mut write: impl FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        self.verify_handoff(key, file, claim, cancelled)?;
+        self.start_handoff(key, cancelled)?;
+        let result = loop {
+            match write() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    // Linux reports EINTR only if this call wrote no bytes.
+                    if cancelled() {
+                        self.finish_handoff(key, Ok(()), |_| None)?;
+                        return Err(io::Error::other(MediaError::Unavailable));
+                    }
+                }
+                Ok(0) => break Err(io::ErrorKind::WriteZero.into()),
+                result => break result,
+            }
+        };
+        self.finish_handoff(key, result, |_| None)
+    }
+
+    fn verify_handoff(
+        &mut self,
+        key: (MediaId, WriterFile),
+        file: &File,
+        claim: &SourceClaim,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
+        let check = || super::producer::check_cancelled(cancelled).map_err(io::Error::other);
+        check()?;
+        if !self.files.contains_key(&key) {
+            return Err(io::ErrorKind::Other.into());
+        }
+        let verified =
+            same_entry_checked(claim, file, &|| super::producer::check_cancelled(cancelled));
+        check()?;
+        if verified.is_err() {
+            self.guard_handoff(key)?;
+            self.finish_handoff(key, verified, |_| None)?;
+        }
+        Ok(())
+    }
+
+    fn start_handoff(
+        &mut self,
+        key: (MediaId, WriterFile),
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
         self.guard_handoff(key)?;
-        self.finish_handoff(key, operation(), |_| None)
+        // A verified claim can keep its generation if shutdown arrived
+        // while we were acquiring the guard and no file operation started.
+        if cancelled() {
+            self.finish_handoff(key, Ok(()), |_| None)?;
+            return Err(io::Error::other(MediaError::Unavailable));
+        }
+        Ok(())
     }
 
     fn guard_handoff(&self, key: (MediaId, WriterFile)) -> io::Result<()> {
@@ -945,23 +1081,53 @@ impl WriteSpace {
         Ok(value)
     }
 
-    pub(super) fn handoff_sync(
+    #[cfg(test)]
+    fn handoff_sync(
         &mut self,
         key: (MediaId, WriterFile),
         file: &File,
         claim: &SourceClaim,
         operation: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        self.verify_handoff(key, file, claim, &|| false)?;
         self.guard_handoff(key)?;
-        let tracked = self.files.get_mut(&key).ok_or(io::ErrorKind::Other)?;
-        let result = (|| {
-            same_entry(claim, file)?;
-            operation()?;
+        self.finish_handoff_sync(key, file, claim, operation())
+    }
+
+    pub(super) fn handoff_sync_checked(
+        &mut self,
+        key: (MediaId, WriterFile),
+        file: &File,
+        claim: &SourceClaim,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<()> {
+        self.verify_handoff(key, file, claim, cancelled)?;
+        self.start_handoff(key, cancelled)?;
+        self.finish_handoff_sync(key, file, claim, Ok(()))
+    }
+
+    fn finish_handoff_sync(
+        &mut self,
+        key: (MediaId, WriterFile),
+        file: &File,
+        claim: &SourceClaim,
+        operation: io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(test)]
+        let setup_error = (key.1 == WriterFile::Journal)
+            .then(|| self.fail_next_handoff_journal_sync.take())
+            .flatten();
+        let tracked = self.files.get_mut(&key).expect("guarded descriptor");
+        let result = operation.and_then(|()| {
+            #[cfg(test)]
+            if let Some(errno) = setup_error {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
             tracked.check_sync()?;
             file.sync_all()?;
             same_entry(claim, file)?;
             observed_blocks(file, tracked.unit, tracked.ceiling)
-        })();
+        });
         let placed = self.finish_handoff(key, result, |placed| {
             (key.1 == WriterFile::Output).then_some(*placed)
         })?;
@@ -1067,6 +1233,59 @@ pub(crate) struct Handoff<'a> {
     budget: WriterBudget,
     space: Arc<Mutex<WriteSpace>>,
     output_writer: Weak<()>,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl MediaStorage {
+    pub(crate) fn handoff_incident(&self, id: MediaId) -> Result<Option<Incident>, MediaError> {
+        Ok(self
+            .storage
+            .db
+            .query_row(
+                "SELECT i.id, i.triggered_at_ms FROM media m
+             JOIN event_parts p ON p.id = m.part
+             JOIN incidents i ON i.id = p.incident_id
+             WHERE m.id = ? AND m.handoff = 1 AND m.phase = 'ready'",
+                [id.0],
+                |row| {
+                    Ok(Incident {
+                        id: IncidentId(row.get(0)?),
+                        triggered_at_ms: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Advance over a bounded page, including live writers so the cursor
+    /// advances even when every row on the page is currently owned.
+    pub(crate) fn handoff_work_after(
+        &self,
+        after: Option<MediaId>,
+    ) -> Result<Vec<(MediaId, Option<RecoveryTransition>)>, MediaError> {
+        let mut query = self.storage.db.prepare(
+            "SELECT id, phase = 'deleting'
+                        OR (phase = 'writing' AND replay_journal_bytes = 0 AND handoff_failed != 0)
+             FROM media INDEXED BY media_writers
+             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL)
+                 AND handoff = 1 AND id > ? ORDER BY id LIMIT ?",
+        )?;
+        let after = after.map_or(0, |id| id.0).max(self.writer_recovery_through);
+        let rows = query.query_map((after, super::BATCH), |row| {
+            let id = MediaId(row.get(0)?);
+            let deleting: bool = row.get(1)?;
+            let transition = if deleting {
+                RecoveryTransition::Retirement
+            } else {
+                RecoveryTransition::Publication
+            };
+            Ok((
+                id,
+                self.require_idle_writer(id).is_ok().then_some(transition),
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
 }
 
 impl<'a> MediaProducer<'a> {
@@ -1084,6 +1303,37 @@ impl<'a> MediaProducer<'a> {
 
     pub(crate) fn open_handoff_writer(&self, media: MediaId) -> Result<RecordingGrant, MediaError> {
         Owner::Shared(self.storage).open_recording(media, || false, true)
+    }
+
+    pub(crate) fn set_handoff_closure(
+        &self,
+        id: MediaId,
+        cap_ns: i64,
+        closed_ms: i64,
+    ) -> Result<(), MediaError> {
+        let space = Owner::Shared(self.storage).access(|store| {
+            let budget = store.writer_budget(Volume::Archive);
+            Ok(Arc::clone(&store.spaces[budget.pool]))
+        })?;
+        #[cfg(test)]
+        {
+            let stall = Owner::Shared(self.storage).access(|store| Ok(store.stall_seal.take()))?;
+            if let Some(stall) = stall {
+                stall();
+            }
+        }
+        // Serialize with the staging writer through the pool, after releasing
+        // the owner mutex shared with intent and delivery.
+        let space = space.lock().map_err(|_| MediaError::File)?;
+        let changed = space.failure_db.execute(
+            "UPDATE media SET handoff_cap_ns = ?2, handoff_closed_ms = ?3
+             WHERE id = ?1 AND handoff = 1 AND phase = 'writing' AND seal_bytes = 0",
+            (id.0, cap_ns, closed_ms),
+        )?;
+        if changed != 1 {
+            return Err(MediaError::Unavailable);
+        }
+        Ok(())
     }
 
     pub(crate) fn handoff_state(
@@ -1136,8 +1386,22 @@ impl<'a> MediaProducer<'a> {
         owner.run_file_transition(file)
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_handoff(&'a self, id: MediaId) -> Result<Handoff<'a>, MediaError> {
+        self.select_handoff(id, false, &|| false)
+    }
+
+    pub(crate) fn select_handoff(
+        &'a self,
+        id: MediaId,
+        recovering: bool,
+        cancelled: &'a impl Fn() -> bool,
+    ) -> Result<Handoff<'a>, MediaError> {
         let (file, budget, space) = Owner::Shared(self.storage).access(|store| {
+            super::producer::check_cancelled(cancelled)?;
+            if recovering != (id.0 <= store.writer_recovery_through) {
+                return Err(MediaError::Unavailable);
+            }
             store.require_idle_writer(id)?;
             let media = store.get(id, "writing")?;
             if !media.handoff {
@@ -1154,17 +1418,74 @@ impl<'a> MediaProducer<'a> {
             budget,
             space,
             output_writer: Weak::new(),
+            cancelled,
         })
+    }
+
+    pub(super) fn recover_writer(
+        &self,
+        id: MediaId,
+        now: i64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), MediaError> {
+        let cap = Owner::Shared(self.storage).access(|store| Ok(store.recording_cap_ns))?;
+        let handoff = match self.select_handoff(id, true, cancelled) {
+            Ok(handoff) => handoff,
+            Err(MediaError::Unavailable) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        use crate::recording::ArchivePublicationError;
+        let result = crate::recording::resolve_archive(handoff, cap, now);
+        if let Err(error) = result
+            && !cancelled()
+        {
+            let error = match error {
+                ArchivePublicationError::Storage(error) => error,
+                ArchivePublicationError::Recording(_) => MediaError::File,
+            };
+            Owner::Shared(self.storage).access(|store| {
+                store.record_recovery_failure(id, RecoveryTransition::Recording, error);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 }
 
-impl Handoff<'_> {
+impl<'a> Handoff<'a> {
+    pub(crate) fn cancellation(&self) -> &'a dyn Fn() -> bool {
+        self.cancelled
+    }
+
     fn id(&self) -> MediaId {
         self.file.media.id
     }
 
     fn owner(&self) -> Owner<'_> {
         Owner::Shared(self.producer.storage)
+    }
+
+    fn check(&self) -> Result<(), MediaError> {
+        super::producer::check_cancelled(&self.cancelled)
+    }
+
+    pub(crate) fn retire(mut self, now: i64) -> Result<(), MediaError> {
+        let id = self.id();
+        let mut owner = Owner::Shared(self.producer.storage);
+        owner.access(|store| {
+            self.check()?;
+            if store.is_leased(id) {
+                return Err(MediaError::Unavailable);
+            }
+            store.select_retirement(id, now)?;
+            self.file.media = store.get(id, "deleting")?;
+            self.file.transition = RecoveryTransition::Retirement;
+            Ok(())
+        })?;
+        let cancelled = self.cancelled;
+        owner.run_file_transition_checked(self.file, &|| {
+            super::producer::check_cancelled(&cancelled)
+        })
     }
 
     pub(crate) fn inputs(&self) -> Result<Option<HandoffInputs>, MediaError> {
@@ -1186,6 +1507,8 @@ impl Handoff<'_> {
                     },
                 )?)
             })?;
+        let check = || self.check();
+        check()?;
         if exhausted || matches!(failed, 1 | 3) {
             return Ok(None);
         }
@@ -1199,13 +1522,15 @@ impl Handoff<'_> {
             return Ok(None);
         }
         let (Some(source), Some(journal)) = (
-            FileIo::open(&self.file.io.source)?,
-            FileIo::open(&self.file.io.journal)?,
+            FileIo::open_checked(&self.file.io.source, &check)?,
+            FileIo::open_checked(&self.file.io.journal, &check)?,
         ) else {
             return Ok(None);
         };
         let source_stat = source.metadata()?;
+        check()?;
         let journal_stat = journal.metadata()?;
+        check()?;
         if source_stat.nlink() != 1
             || journal_stat.nlink() != 1
             || !(source_end..=media.source_bytes).contains(&source_stat.len())
@@ -1214,7 +1539,10 @@ impl Handoff<'_> {
             return Ok(None);
         }
         let mut prefixes = Prefixes::default();
-        match prefixes.extend(&source, &journal, (source_end, journal_end)) {
+        let verified =
+            prefixes.extend_checked(&source, &journal, (source_end, journal_end), &check);
+        check()?;
+        match verified {
             Ok(()) if digest.as_deref() == Some(prefixes.digest().as_slice()) => {}
             Ok(()) => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -1223,6 +1551,7 @@ impl Handoff<'_> {
         let mut seal = vec![0; seal_bytes];
         let seal = if seal_bytes != 0 && journal_end + seal_bytes as u64 <= journal_stat.len() {
             journal.read_exact_at(&mut seal, journal_end)?;
+            check()?;
             (seal_digest.as_deref() == Some(Sha256::digest(&seal).as_slice()))
                 .then(|| String::from_utf8(seal).ok())
                 .flatten()
@@ -1239,12 +1568,14 @@ impl Handoff<'_> {
                 media.journal_bytes(),
             ),
         ] {
+            check()?;
             let key = (self.id(), kind);
             space.track_handoff(key, file, self.budget.unit, ceiling)?;
             let tracked = space.files.get_mut(&key).expect("just tracked");
             tracked.placed = observed_blocks(file, tracked.unit, rounded(end, tracked.unit))?;
             tracked.dirty = false;
         }
+        check()?;
         Ok(Some(HandoffInputs {
             source,
             journal,
@@ -1260,6 +1591,7 @@ impl Handoff<'_> {
         closed_ms: i64,
     ) -> Result<(i64, i64), MediaError> {
         self.owner().access(|store| {
+            self.check()?;
             Ok(store.storage.db.query_row(
                 "UPDATE media SET handoff_cap_ns = coalesce(handoff_cap_ns, ?2),
                                   handoff_closed_ms = coalesce(handoff_closed_ms, ?3)
@@ -1302,7 +1634,7 @@ impl Handoff<'_> {
         if guarded {
             return Ok(true);
         }
-        let Some(file) = FileIo::open(&self.file.io.output)? else {
+        let Some(file) = FileIo::open_checked(&self.file.io.output, &|| self.check())? else {
             return Ok(true);
         };
         Ok(file.metadata()?.nlink() != 1)
@@ -1321,10 +1653,12 @@ impl Handoff<'_> {
         if self.output_writer.strong_count() != 0 {
             return Err(MediaError::Unavailable);
         }
+        self.check()?;
         let id = self.id();
         let mut attempt = self.file.media.replacement_attempt.max(1);
         if self.file.media.output.is_some() {
             let pressure = self.owner().access(|store| {
+                self.check()?;
                 Ok(store.storage.db.query_row(
                     "UPDATE media SET replacement_pending = 1 WHERE id = ? AND phase = 'writing'
                      RETURNING handoff_pressure",
@@ -1340,7 +1674,10 @@ impl Handoff<'_> {
             if attempt > REPLACEMENT_ATTEMPTS {
                 self.check_replacement_capacity()?;
             }
-            self.file.io.unlink(&self.file.io.output)?;
+            self.file
+                .io
+                .unlink_checked(&self.file.io.output, &|| self.check())?;
+            // Once the old claim is unlinked, settle its removal and credit.
             self.file.io.directory.sync_all()?;
             let mut space = self.space.lock().map_err(|_| MediaError::File)?;
             self.owner().access(|store| {
@@ -1370,7 +1707,9 @@ impl Handoff<'_> {
             }
         }
         loop {
+            self.check()?;
             self.check_replacement_capacity()?;
+            self.check()?;
             if attempt > REPLACEMENT_ATTEMPTS {
                 self.owner().access(|store| {
                     store.storage.db.execute(
@@ -1382,6 +1721,7 @@ impl Handoff<'_> {
                 return Ok(false);
             }
             let claim = self.owner().access(|store| {
+                self.check()?;
                 store.storage.db.execute(
                     "UPDATE media SET replacement_attempt = ?2 WHERE id = ?1
                        AND output_identity IS NULL AND phase = 'writing'",
@@ -1391,11 +1731,12 @@ impl Handoff<'_> {
                 Ok(store.file_io(&media).output)
             })?;
             let mut claim = claim;
-            if FileIo::open(&claim)?.is_none() {
+            if FileIo::open_checked(&claim, &|| self.check())?.is_none() {
                 let stale = self
                     .owner()
                     .access(|store| Ok(store.pending_claims.remove(&claim.path)))?;
                 drop(stale);
+                self.check()?;
                 let file = match OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -1418,8 +1759,8 @@ impl Handoff<'_> {
                     Ok(())
                 })?;
             }
-            // Keep the live claim across either directory sync or database
-            // failure. After a restart, the unregistered entry stays foreign.
+            // Settle a started creation before honoring cancellation. Keep
+            // the live claim if directory sync or registration fails.
             sync_created(&self.file.io.directory)?;
             let exclusive = match FileIo::open(&claim)? {
                 Some(exact) => exact.metadata()?.nlink() == 1,
@@ -1448,19 +1789,34 @@ impl Handoff<'_> {
             drop(pending);
             self.file.io = io;
             self.file.media = media;
+            self.check()?;
             return Ok(true);
         }
     }
 
     fn check_replacement_capacity(&self) -> Result<(), MediaError> {
         let space = self.space.lock().map_err(|_| MediaError::File)?;
-        if !space.fits(&self.budget, space.reserved - space.placed())? {
+        if !space.fits(
+            &self.budget,
+            space.reserved - space.placed() + space.capture_headroom(self.budget.unit)?,
+        )? {
             return Err(MediaError::Pressure);
         }
         Ok(())
     }
 
     pub(crate) fn reset_output(&mut self) -> Result<MediaWriter, MediaError> {
+        self.reset_output_with(|file| file.set_len(0))
+    }
+
+    fn reset_output_with(
+        &mut self,
+        truncate: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<MediaWriter, MediaError> {
+        #[cfg(test)]
+        if let Some(stall) = self.owner().access(|store| Ok(store.stall_mux.take()))? {
+            stall();
+        }
         if self.output_writer.strong_count() != 0 {
             return Err(MediaError::Unavailable);
         }
@@ -1470,32 +1826,41 @@ impl Handoff<'_> {
             claim.identity.as_deref(),
             true,
             claim.observe_identity,
-            || Ok(()),
+            || self.check(),
         )?
         .ok_or(MediaError::File)?;
         let key = (self.id(), WriterFile::Output);
         let mut space = self.space.lock().map_err(|_| MediaError::File)?;
+        self.check()?;
         space.track_handoff(key, &file, self.budget.unit, self.file.media.output_bytes)?;
-        // Persist invalidation before the inode is truncated. An interruption
-        // before the guard begins leaves old bytes ineligible for outcome reuse.
+        space.verify_handoff(key, &file, claim, &self.cancelled)?;
+        // Start the truncate by invalidating the old outcome and guarding
+        // the new generation together, after verifying the output claim.
         let generation = self.owner().access(|store| {
+            self.check()?;
             let tx = store.storage.db.transaction()?;
             let generation = tx.query_row(
-                "UPDATE media SET output_generation = output_generation + 1, handoff_output_placed = 0
-                 WHERE id = ? AND phase = 'writing' AND handoff_pending = 0 AND handoff_failed = 0
+                "UPDATE media SET output_generation = output_generation + 1, handoff_output_placed = 0,
+                                  handoff_pending = ?2, handoff_guard_generation = output_generation + 1
+                 WHERE id = ?1 AND phase = 'writing' AND handoff_pending = 0 AND handoff_failed = 0
                    AND replacement_pending = 0 RETURNING output_generation",
-                [key.0.0], |row| row.get::<_, u64>(0),
+                (key.0.0, key.1.code()), |row| row.get::<_, u64>(0),
             ).optional()?.ok_or(MediaError::Unavailable)?;
             tx.execute("DELETE FROM recording_outcomes WHERE media = ?", [key.0.0])?;
+            self.check()?;
             tx.commit()?;
             Ok(generation)
         })?;
         space.files.get_mut(&key).expect("reset output").placed = 0;
-        space.handoff_sync(key, &file, claim, || {
-            file.set_len(0)?;
-            (&file).rewind()
-        })?;
         self.file.media.output_generation = Some(generation);
+        if (self.cancelled)() {
+            space.finish_handoff(key, Ok(()), |_| None)?;
+            return Err(MediaError::Unavailable);
+        }
+        // Once truncation starts, settle its sync and guard before honoring
+        // cancellation so restart can reuse the verified inode.
+        space.finish_handoff_sync(key, &file, claim, truncate(&file))?;
+        self.check()?;
         let held = self.owner().access(|store| {
             let held = Arc::new(());
             store.writers.insert(key.0, Arc::downgrade(&held));
@@ -1510,6 +1875,7 @@ impl Handoff<'_> {
             budget: self.budget.clone(),
             exclusive: true,
             protected_prefix: 0,
+            preview_transfer_blocks: None,
             invalidate_output: false,
             handoff_claim: Some(claim.clone()),
             #[cfg(test)]
@@ -1524,9 +1890,10 @@ impl Handoff<'_> {
             return Err(MediaError::Unavailable);
         }
         let claim = &self.file.io.output;
-        let file = FileIo::open(claim)?.ok_or(MediaError::File)?;
-        same_entry(claim, &file)?;
+        let file = FileIo::open_checked(claim, &|| self.check())?.ok_or(MediaError::File)?;
+        self.verify_entry(&file)?;
         super::check_output(&file, self.file.media.output_bytes)?;
+        self.check()?;
         Ok(file)
     }
 
@@ -1554,14 +1921,16 @@ impl Handoff<'_> {
         file: &File,
         outcome: &ValidatedOutput,
     ) -> Result<bool, MediaError> {
-        same_entry(&self.file.io.output, file)?;
+        self.verify_entry(file)?;
         Ok(file.metadata()?.len() == outcome.bytes
             && self.output_digest(file, outcome.bytes)?.as_slice() == outcome.digest)
     }
 
     pub(crate) fn output_digest(&self, file: &File, bytes: u64) -> Result<[u8; 32], MediaError> {
         let mut hash = Sha256::new();
-        hash_range(file, 0, bytes, &mut hash)?;
+        let result = hash_range(file, 0, bytes, &mut hash, &|| self.check());
+        self.check()?;
+        result?;
         Ok(hash.finalize().into())
     }
 
@@ -1582,11 +1951,12 @@ impl Handoff<'_> {
             closed_ms,
             digest: digest.to_vec(),
         };
-        same_entry(&self.file.io.output, file)?;
+        self.verify_entry(file)?;
         if file.metadata()?.len() != bytes {
             return Err(MediaError::File);
         }
         self.owner().access(|store| {
+            self.check()?;
             let changed = store.storage.db.execute(
                 "INSERT INTO recording_outcomes(media, claim, generation, bytes, digest,
                                                 start_ns, end_ns, selection_limit, closed_ms)
@@ -1614,6 +1984,12 @@ impl Handoff<'_> {
         Ok(outcome)
     }
 
+    fn verify_entry(&self, file: &File) -> Result<(), MediaError> {
+        let result = same_entry_checked(&self.file.io.output, file, &|| self.check());
+        self.check()?;
+        Ok(result?)
+    }
+
     pub(crate) fn accept(
         mut self,
         file: &File,
@@ -1623,17 +1999,25 @@ impl Handoff<'_> {
             return Err(MediaError::File);
         }
         self.file.media.validated_bytes = Some(outcome.bytes);
-        self.owner()
-            .access(|store| store.accept_publication(&self.file.media, outcome.closed_ms, &[]))?;
-        // Durable acceptance acknowledges the recording. The same transition
-        // stays discoverable for maintenance if the install encounters I/O.
         let mut owner = Owner::Shared(self.producer.storage);
-        let id = self.file.media.id;
-        if let Err(error) = owner.run_file_transition(self.file) {
-            let _ = owner.access(|store| {
-                store.record_recovery_failure(id, RecoveryTransition::Publication, error);
-                Ok(())
-            });
+        owner.access(|store| {
+            self.check()?;
+            store.accept_publication(&self.file.media, outcome.closed_ms, &[])
+        })?;
+        // Acceptance is durable independently of installation. Shutdown
+        // after acceptance leaves the exact output for publication replay.
+        let cancelled = self.cancelled;
+        let check = || super::producer::check_cancelled(&cancelled);
+        let id = self.id();
+        if let Err(error) =
+            check().and_then(|()| owner.run_file_transition_checked(self.file, &check))
+        {
+            if !cancelled() {
+                let _ = owner.access(|store| {
+                    store.record_recovery_failure(id, RecoveryTransition::Publication, error);
+                    Ok(())
+                });
+            }
             return Ok(false);
         }
         Ok(true)
@@ -1644,10 +2028,19 @@ impl Handoff<'_> {
 mod tests {
     use super::*;
     use crate::storage::{
-        APPLICATION_ID, MIGRATIONS,
-        media::{Pool, observe_identity, tests::Fixture},
+        APPLICATION_ID, MIGRATIONS, StoragePreflight,
+        media::{
+            Pool, observe_identity,
+            tests::{Fixture, validated_settings},
+        },
     };
-    use std::{cell::Cell, fs, os::unix::fs::DirBuilderExt, sync::Barrier, thread};
+    use std::{
+        cell::Cell,
+        fs,
+        os::unix::fs::DirBuilderExt,
+        sync::{Barrier, atomic::Ordering},
+        thread,
+    };
 
     thread_local! {
         pub(super) static HASH_READ_ERROR: Cell<Option<io::ErrorKind>> = const { Cell::new(None) };
@@ -1697,6 +2090,85 @@ mod tests {
         journal.sync_all().unwrap();
         grant.commit_prefixes().unwrap();
         allocation
+    }
+
+    #[test]
+    fn cancellation_after_acceptance_replays_the_same_job_and_output() {
+        use crate::storage::{PreviewRecovery, StartupProgress};
+
+        let fixture = Fixture::new();
+        let settings = validated_settings(&fixture, "delivery_routes = [2001]");
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        let id = allocation.media;
+        drop(storage);
+        let prepare = || {
+            MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap())
+                .unwrap()
+                .startup_replay()
+        };
+        let mut startup = prepare();
+        while startup.progress() == StartupProgress::Pending {
+            startup.advance(|| false, |_, _| unreachable!()).unwrap();
+        }
+        let storage = startup.delivery_storage().unwrap();
+        let producer = MediaProducer::new(&storage);
+        let cancelled = || {
+            storage
+                .try_lock()
+                .is_ok_and(|store| store.get(id, "publishing").is_ok())
+        };
+        let mut handoff = producer.select_handoff(id, true, &cancelled).unwrap();
+        let mut output = handoff.reset_output().unwrap();
+        output.write_all(b"verified").unwrap();
+        output.sync_all().unwrap();
+        drop(output);
+        let file = handoff.output().unwrap();
+        let digest = handoff.output_digest(&file, 8).unwrap();
+        let now = super::super::wall_time_ms().unwrap();
+        let outcome = handoff
+            .save_outcome(&file, 8, 0..1, 1, now, digest)
+            .unwrap();
+        assert!(!handoff.accept(&file, &outcome).unwrap());
+        assert_eq!(
+            startup.advance(cancelled, |_, _| unreachable!()).unwrap(),
+            StartupProgress::Cancelled
+        );
+        let job = {
+            let mut store = storage.lock().unwrap();
+            assert!(store.get(id, "publishing").is_ok());
+            assert!(store.publication_page().unwrap().0.is_empty());
+            assert!(
+                store
+                    .prepare_maintenance_file(FileCandidate::Publication(id), now)
+                    .is_none()
+            );
+            super::super::tests::job_for(&store, id, crate::orchestrator::RouteId(2001))
+        };
+        let ready = settings
+            .storage()
+            .archive_path
+            .join(allocation.part.archive_name());
+        assert!(!ready.exists());
+        drop(file);
+        drop(storage);
+        drop(startup);
+
+        let mut startup = prepare();
+        while startup.progress() != StartupProgress::Complete {
+            startup
+                .advance(|| false, |_, _| PreviewRecovery::Recoverable)
+                .unwrap();
+        }
+        let storage = startup.delivery_storage().unwrap();
+        let store = storage.lock().unwrap();
+        assert_eq!(store.get(id, "ready").unwrap().source_bytes, 8);
+        assert_eq!(
+            super::super::tests::job_for(&store, id, crate::orchestrator::RouteId(2001)),
+            job
+        );
+        assert_eq!(fs::read(ready).unwrap(), b"verified");
     }
 
     #[test]
@@ -1865,6 +2337,260 @@ mod tests {
             assert!(handoff.needs_replacement().unwrap());
             assert!(handoff.replace_output().unwrap());
             assert!(!handoff.needs_replacement().unwrap());
+        }
+    }
+
+    #[test]
+    fn cancelled_replacement_sync_keeps_the_last_claim_across_restart() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let id = production_prefix(&producer).media;
+        {
+            let store = storage.lock().unwrap();
+            fs::remove_file(store.output_path(id)).unwrap();
+            store.archive.directory.sync_all().unwrap();
+            store.storage.db.execute(
+                "UPDATE media SET output_identity = NULL, replacement_attempt = ?2 WHERE id = ?1",
+                (id.0, REPLACEMENT_ATTEMPTS),
+            ).unwrap();
+        }
+        let cancelled = Cell::new(false);
+        let cancel = || cancelled.get();
+        let mut handoff = producer.select_handoff(id, false, &cancel).unwrap();
+        assert_eq!(
+            handoff.replace_output_with_sync(|directory| {
+                cancelled.set(true);
+                directory.sync_all()
+            }),
+            Err(MediaError::Unavailable),
+        );
+        let path = fixture
+            .0
+            .join(format!("recordings/media-1.output-{REPLACEMENT_ATTEMPTS}"));
+        let inode = fs::metadata(&path).unwrap().ino();
+        drop(handoff);
+        drop(storage);
+
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let mut handoff = producer.begin_handoff(id).unwrap();
+        assert!(handoff.inputs().unwrap().is_some());
+        assert!(!handoff.needs_replacement().unwrap());
+        assert_eq!(handoff.file.media.replacement_attempt, REPLACEMENT_ATTEMPTS);
+        let mut writer = handoff.reset_output().unwrap();
+        writer.write_all(b"verified").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let output = handoff.output().unwrap();
+        assert_eq!(output.metadata().unwrap().ino(), inode);
+        let digest = handoff.output_digest(&output, 8).unwrap();
+        let outcome = handoff
+            .save_outcome(&output, 8, 0..1, 1, 1, digest)
+            .unwrap();
+        assert!(handoff.accept(&output, &outcome).unwrap());
+        let store = storage.lock().unwrap();
+        assert!(store.get(id, "ready").is_ok());
+    }
+
+    #[test]
+    fn cancelled_truncate_keeps_the_last_replacement_reusable_across_restart() {
+        assert_last_replacement_reusable(|handoff, cancelled| {
+            assert!(matches!(
+                handoff.reset_output_with(|file| {
+                    cancelled.set(true);
+                    file.set_len(0)
+                }),
+                Err(MediaError::Unavailable)
+            ));
+            assert_eq!(fs::metadata(&handoff.file.io.output.path).unwrap().len(), 0);
+        });
+    }
+
+    #[test]
+    fn cancelled_interrupted_write_keeps_the_last_replacement_reusable_across_restart() {
+        assert_last_replacement_reusable(|handoff, cancelled| {
+            let writer = handoff.reset_output().unwrap();
+            let error = writer
+                .space
+                .lock()
+                .unwrap()
+                .handoff_write_with(
+                    writer.key,
+                    &writer.file,
+                    writer.handoff_claim.as_ref().unwrap(),
+                    &handoff.cancelled,
+                    || {
+                        assert!(!cancelled.replace(true), "cancelled write was retried");
+                        Err(io::Error::from_raw_os_error(libc::EINTR))
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<MediaError>()),
+                Some(&MediaError::Unavailable),
+            );
+            assert_eq!(writer.file.metadata().unwrap().len(), 0);
+        });
+    }
+
+    fn assert_last_replacement_reusable(cancel_effect: impl FnOnce(&mut Handoff<'_>, &Cell<bool>)) {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let id = production_prefix(&producer).media;
+        {
+            let store = storage.lock().unwrap();
+            let original = store.output_path(id);
+            let final_attempt = original.with_extension(format!("output-{REPLACEMENT_ATTEMPTS}"));
+            fs::rename(original, &final_attempt).unwrap();
+            fs::write(&final_attempt, b"old candidate").unwrap();
+            store.archive.directory.sync_all().unwrap();
+            store
+                .storage
+                .db
+                .execute(
+                    "UPDATE media SET replacement_attempt = ?2 WHERE id = ?1",
+                    (id.0, REPLACEMENT_ATTEMPTS),
+                )
+                .unwrap();
+        }
+        let cancelled = Cell::new(false);
+        let cancel = || cancelled.get();
+        let mut handoff = producer.select_handoff(id, false, &cancel).unwrap();
+        let inode = handoff.output().unwrap().metadata().unwrap().ino();
+        cancel_effect(&mut handoff, &cancelled);
+        drop(handoff);
+        drop(storage);
+
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let mut handoff = producer.begin_handoff(id).unwrap();
+        assert!(handoff.inputs().unwrap().is_some());
+        assert!(!handoff.needs_replacement().unwrap());
+        assert_eq!(handoff.file.media.replacement_attempt, REPLACEMENT_ATTEMPTS);
+        let mut writer = handoff.reset_output().unwrap();
+        writer.write_all(b"verified").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let output = handoff.output().unwrap();
+        assert_eq!(output.metadata().unwrap().ino(), inode);
+        let digest = handoff.output_digest(&output, 8).unwrap();
+        let outcome = handoff
+            .save_outcome(&output, 8, 0..1, 1, 1, digest)
+            .unwrap();
+        assert!(handoff.accept(&output, &outcome).unwrap());
+        let store = storage.lock().unwrap();
+        assert!(store.get(id, "ready").is_ok());
+        assert!(
+            !store
+                .storage
+                .db
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM recording_conflicts WHERE media = ?)",
+                    [id.0],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn cancelled_output_verification_preserves_claim_and_generation() {
+        use std::{sync::mpsc, time::Duration};
+
+        type IdentityGate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+        thread_local! {
+            static BEFORE_IDENTITY: Cell<Option<usize>> = const { Cell::new(None) };
+            static IDENTITY_GATE: Cell<Option<IdentityGate>> = const { Cell::new(None) };
+        }
+        fn observe(
+            file: &File,
+            metadata: &fs::Metadata,
+        ) -> Result<super::super::FileIdentity, MediaError> {
+            if let Some(remaining) = BEFORE_IDENTITY.take() {
+                if remaining == 0 {
+                    let (entered, release) = IDENTITY_GATE.take().unwrap();
+                    entered.send(()).unwrap();
+                    release.recv_timeout(Duration::from_secs(8)).unwrap();
+                } else {
+                    BEFORE_IDENTITY.set(Some(remaining - 1));
+                }
+            }
+            observe_identity(file, metadata)
+        }
+
+        for operation in ["write", "sync", "reset"] {
+            let fixture = Fixture::new();
+            let settings = fixture.settings("delivery_routes = [2001]");
+            let storage = Mutex::new(MediaStorage::open_with_identity(&settings, observe).unwrap());
+            let producer = MediaProducer::new(&storage);
+            let id = production_prefix(&producer).media;
+            let mut handoff = producer.begin_handoff(id).unwrap();
+            let mut writer = handoff.reset_output().unwrap();
+            writer.write_all(b"verified").unwrap();
+            writer.sync_all().unwrap();
+            let output = writer.file.try_clone().unwrap();
+            drop(writer);
+            (&output).rewind().unwrap();
+            let digest = handoff.output_digest(&output, 8).unwrap();
+            let outcome = handoff
+                .save_outcome(&output, 8, 0..1, 1, 1, digest)
+                .unwrap();
+            let generation = handoff.file.media.output_generation;
+            let inode = output.metadata().unwrap().ino();
+            drop(handoff);
+
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            let (entered, wait) = mpsc::channel();
+            let (release, stalled) = mpsc::channel();
+            let cancel = || cancelled.load(Ordering::Acquire);
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let mut handoff = producer.select_handoff(id, false, &cancel).unwrap();
+                    let key = (id, WriterFile::Output);
+                    let claim = &handoff.file.io.output;
+                    // Reset opens the writable descriptor before rechecking the claim.
+                    BEFORE_IDENTITY.set(Some(usize::from(operation == "reset")));
+                    IDENTITY_GATE.set(Some((entered, stalled)));
+                    let result = match operation {
+                        "write" => handoff
+                            .space
+                            .lock()
+                            .unwrap()
+                            .handoff_write(key, &output, claim, b"changed", &cancel)
+                            .map(|_| ())
+                            .map_err(MediaError::from),
+                        "sync" => handoff
+                            .space
+                            .lock()
+                            .unwrap()
+                            .handoff_sync_checked(key, &output, claim, &cancel)
+                            .map_err(MediaError::from),
+                        "reset" => handoff.reset_output().map(|_| ()),
+                        _ => unreachable!(),
+                    };
+                    assert!(result.is_err());
+                });
+                wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                cancelled.store(true, Ordering::Release);
+                release.send(()).unwrap();
+                worker.join().unwrap();
+            });
+            drop(output);
+            drop(storage);
+
+            let storage = Mutex::new(fixture.open());
+            let producer = MediaProducer::new(&storage);
+            let handoff = producer.begin_handoff(id).unwrap();
+            assert!(!handoff.needs_replacement().unwrap());
+            assert_eq!(handoff.file.media.output_generation, generation);
+            let output = handoff.output().unwrap();
+            assert_eq!(output.metadata().unwrap().ino(), inode);
+            assert!(handoff.saved_outcome().unwrap().is_some());
+            assert!(handoff.verify_outcome(&output, &outcome).unwrap());
         }
     }
 
@@ -2300,9 +3026,29 @@ mod tests {
         }
         drop(db);
 
+        let settings = validated_settings(&fixture, "delivery_routes = [2001]");
         for _ in 0..2 {
-            let mut store = fixture.open();
-            assert!(store.storage.restore_orchestrator(&[]).unwrap().1.is_some());
+            let mut startup =
+                MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap())
+                    .unwrap()
+                    .startup_replay();
+            assert_eq!(startup.intent(), crate::orchestrator::DesiredState::Armed);
+            while startup.progress() != crate::storage::StartupProgress::Complete {
+                startup
+                    .advance(|| false, |_, _| super::super::PreviewRecovery::Recoverable)
+                    .unwrap();
+            }
+            let storage = startup.delivery_storage().unwrap();
+            let mut store = storage.lock().unwrap();
+            assert_eq!(
+                store.storage.db.query_row(
+                    "SELECT count(*) FROM preview_intents WHERE incident = 1 AND route IN (2001, 2002)",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                ).unwrap(),
+                2,
+            );
+            assert_eq!(store.get(MediaId(2), "ready").unwrap().source_bytes, 7);
             assert_eq!(store.writers_after(None).unwrap(), [MediaId(1)]);
             let mut grant = store.open_recording(MediaId(1), || false).unwrap();
             let (source, output, journal) = grant.files();
@@ -2422,34 +3168,60 @@ mod tests {
 
     #[test]
     fn owned_grants_restore_exact_fit_credit_before_writer_reopen() {
-        let fixture = Fixture::new();
-        let mut store = fixture.open();
-        let id = store.reserve_recording(FIRST, LIMITS, 1).unwrap().media;
-        let mut grant = store.open_recording(id, || false).unwrap();
-        grant.files().0.write_all(b"src").unwrap();
-        store
-            .checkpoint_recording(
-                &mut grant,
-                RecordingCheckpoint {
-                    source_bytes: 3,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        drop(grant);
-        drop(store);
+        for validated in [false, true] {
+            let fixture = Fixture::new();
+            let mut store = fixture.open();
+            let id = store.reserve_recording(FIRST, LIMITS, 1).unwrap().media;
+            let mut grant = store.open_recording(id, || false).unwrap();
+            grant.files().0.write_all(b"src").unwrap();
+            store
+                .checkpoint_recording(
+                    &mut grant,
+                    RecordingCheckpoint {
+                        source_bytes: 3,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            drop(grant);
+            drop(store);
 
-        let mut store = fixture.open();
-        let unit = store.archive.unit;
-        store.spaces[0].lock().unwrap().available_override =
-            Some(store.archive_floor + 17 * unit - 1);
-        assert_eq!(
-            store.reserve_recording(FIRST, LIMITS, 1),
-            Err(MediaError::Pressure)
-        );
-        store.spaces[0].lock().unwrap().available_override = Some(store.archive_floor + 17 * unit);
-        assert!(store.reserve_recording(FIRST, LIMITS, 1).is_ok());
-        assert_ledger(&store);
+            let mut store = if validated {
+                let settings = validated_settings(&fixture, "delivery_routes = [2001, 2002]");
+                let checked = StoragePreflight::check(&settings).unwrap();
+                let mut prepared = MediaStorage::prepare(&settings, checked).unwrap();
+                let store = &mut prepared.store;
+                let unit = store.archive.unit;
+                store.spaces[0].lock().unwrap().available_override =
+                    Some(store.archive_floor + 17 * unit);
+                assert_eq!(
+                    store.reserve_recording(FIRST, LIMITS, 1),
+                    Err(MediaError::Pressure)
+                );
+                let mut startup = prepared.startup_replay();
+                while startup.progress() != super::super::StartupProgress::Complete {
+                    startup
+                        .advance(|| false, |_, _| super::super::PreviewRecovery::Recoverable)
+                        .unwrap();
+                }
+                let storage = startup.delivery_storage().unwrap();
+                drop(startup);
+                Arc::into_inner(storage).unwrap().into_inner().unwrap()
+            } else {
+                fixture.open()
+            };
+            let unit = store.archive.unit;
+            store.spaces[0].lock().unwrap().available_override =
+                Some(store.archive_floor + 17 * unit - 1);
+            assert_eq!(
+                store.reserve_recording(FIRST, LIMITS, 1),
+                Err(MediaError::Pressure)
+            );
+            store.spaces[0].lock().unwrap().available_override =
+                Some(store.archive_floor + 17 * unit);
+            assert!(store.reserve_recording(FIRST, LIMITS, 1).is_ok());
+            assert_ledger(&store);
+        }
     }
 
     #[test]
@@ -2947,7 +3719,7 @@ mod tests {
             drop(store.grow(preview, 1, 0).unwrap());
             let transfer = store.reserve_transfer(1).unwrap();
             assert_eq!(transfer.byte_limit(), 1);
-            store.spool.cap = Some(2);
+            store.transfer_budget.cap = 2;
             assert_eq!(store.reserve_transfer(1).err(), Some(MediaError::Pressure));
             assert_eq!(store.grow(preview, 1, 0).err(), Some(MediaError::Pressure));
             let start = RecordingStart::Successor(incident);

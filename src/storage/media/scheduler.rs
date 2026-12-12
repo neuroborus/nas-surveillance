@@ -1,6 +1,7 @@
 use super::{
-    BATCH, FileCleanup, FileTransition, MediaError, MediaId, MediaJobId, MediaStorage,
-    RecoveryTransition, retention::RetirementPage, wall_time_ms,
+    BATCH, DeliveryRoutePolicy, FileCleanup, FileTransition, MediaError, MediaId, MediaJobId,
+    MediaStorage, RecoveryTransition, descriptor_path, producer::Owner, retention::RetirementPage,
+    wall_time_ms,
 };
 use crate::{
     config::Settings,
@@ -11,10 +12,44 @@ use crate::{
     storage::IncidentId,
 };
 use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 use std::{
+    ffi::{CStr, CString, OsStr},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::{
+        fd::FromRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+
+const NOTICE_RETRY_FILE: &str = "notice-retry.json";
+const NOTICE_RETRY_MAX_BYTES: u64 = 512;
+
+#[derive(Deserialize, Serialize)]
+struct NoticeRetry {
+    route: u64,
+    retry_at_ms: i64,
+    kind: NoticeRetryKind,
+}
+
+#[derive(Deserialize, Serialize)]
+enum NoticeRetryKind {
+    Job {
+        id: i64,
+        failure: Option<String>,
+        possible_duplicate: bool,
+    },
+    Preview {
+        id: i64,
+        failure: String,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdmissionPass {
@@ -29,6 +64,7 @@ pub(crate) enum Maintenance {
     Intents,
     Attempts,
     Publications,
+    Writers,
     Previews,
     Deleting,
     Archive,
@@ -37,11 +73,12 @@ pub(crate) enum Maintenance {
 }
 
 impl Maintenance {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Jobs,
         Self::Intents,
         Self::Attempts,
         Self::Publications,
+        Self::Writers,
         Self::Previews,
         Self::Deleting,
         Self::Archive,
@@ -53,6 +90,7 @@ impl Maintenance {
         matches!(
             self,
             Self::Publications
+                | Self::Writers
                 | Self::Previews
                 | Self::Deleting
                 | Self::Archive
@@ -63,6 +101,7 @@ impl Maintenance {
 
 pub(crate) enum FileCandidate {
     Publication(MediaId),
+    Writer(MediaId),
     Preview(MediaId, String),
     Retirement(MediaId, bool),
 }
@@ -73,18 +112,28 @@ impl MediaStorage {
         &mut self,
         settings: &Settings,
     ) -> Result<(), MediaError> {
-        self.save_delivery_routes(settings.delivery_routes())?;
-        self.storage.delivery_routes = settings.delivery_routes().to_vec();
+        self.commit_delivery_routes(settings.delivery_routes())?;
+        self.control_origins = settings.control_origins().to_vec();
+        Ok(())
+    }
+
+    pub(super) fn commit_delivery_routes(&mut self, routes: &[RouteId]) -> Result<(), MediaError> {
+        self.save_delivery_routes(routes)?;
+        self.storage.delivery_routes = routes.to_vec();
         self.delivery_jobs = Default::default();
         self.delivery_intent_cursor = (0, i64::MIN);
         self.delivery_expiry = None;
         self.delivery_pass_expiry = None;
-        self.control_origins = settings.control_origins().to_vec();
+        self.live_delivery_policy.publish(routes);
         if let Some(signal) = self.delivery_signal.upgrade() {
             signal.revoke(&self.storage.delivery_routes);
             signal.wake();
         }
         Ok(())
+    }
+
+    pub(crate) fn delivery_route_policy(&self) -> DeliveryRoutePolicy {
+        self.live_delivery_policy.clone()
     }
 
     pub(super) fn save_delivery_routes(&mut self, routes: &[RouteId]) -> Result<(), MediaError> {
@@ -177,14 +226,21 @@ impl MediaStorage {
     }
 
     pub(crate) fn attach_delivery(
-        &mut self,
+        storage: &std::sync::Mutex<Self>,
         signal: &Arc<DeliverySignal>,
     ) -> Result<(usize, Duration), MediaError> {
-        if self.delivery_signal.upgrade().is_some() {
-            return Err(MediaError::Unavailable);
-        }
-        self.delivery_signal = Arc::downgrade(signal);
-        Ok((self.archive_workers, self.lease_time))
+        let mut owner = Owner::Shared(storage);
+        let limits = owner.access(|store| {
+            if store.delivery_signal.upgrade().is_some() {
+                return Err(MediaError::Unavailable);
+            }
+            // Reserve the attachment before dropping the mutex for recovery.
+            // The caller starts dispatch only after this function succeeds.
+            store.delivery_signal = Arc::downgrade(signal);
+            Ok((store.archive_workers, store.lease_time))
+        })?;
+        owner.recover_notice_retry()?;
+        Ok(limits)
     }
 
     pub(super) fn wake_delivery(&self) {
@@ -211,10 +267,21 @@ impl MediaStorage {
         count: usize,
         now: i64,
         cursor: &mut Option<AdmissionPass>,
+        route_verified: impl Fn(RouteId) -> bool,
     ) -> Result<Vec<MediaJobId>, MediaError> {
         let lane_capacity = if preview { 1 } else { self.pending_jobs - 1 };
         let count = count.min(lane_capacity.saturating_sub(running));
         if count == 0 {
+            return Ok(Vec::new());
+        }
+        if !self
+            .storage
+            .delivery_routes
+            .iter()
+            .copied()
+            .any(&route_verified)
+        {
+            *cursor = None;
             return Ok(Vec::new());
         }
         let sql = format!(
@@ -231,7 +298,7 @@ impl MediaStorage {
              ), page AS (
                  SELECT * FROM same_retry UNION ALL SELECT * FROM later_retries
              )
-             SELECT p.id, p.retry_at_ms,
+             SELECT p.id, p.retry_at_ms, p.route,
                     p.id <= ?7 AND p.route IN ({}) AND p.id NOT IN ({}) AND EXISTS (
                         SELECT 1 FROM ready_media_jobs r JOIN media_jobs j USING (id)
                         WHERE r.id = p.id AND r.closed_ms > ?6 AND j.attempt_count < ?8
@@ -276,7 +343,7 @@ impl MediaStorage {
             // beyond this pass, skip the rest of that bucket on the next seek.
             pass.after = (row.get(1)?, id.min(pass.through_id));
             seen += 1;
-            if row.get(2)? {
+            if row.get::<_, bool>(3)? && route_verified(RouteId(row.get::<_, i64>(2)? as u64)) {
                 selected.push(MediaJobId(id));
                 if selected.len() == count {
                     *cursor = Some(pass);
@@ -288,22 +355,61 @@ impl MediaStorage {
         Ok(selected)
     }
 
-    pub(crate) fn next_delivery_wake(&self, now: i64) -> Result<Option<i64>, MediaError> {
+    pub(crate) fn next_delivery_wake(
+        &self,
+        now: i64,
+        route_verified: impl Fn(RouteId) -> bool,
+    ) -> Result<Option<i64>, MediaError> {
         let mut next = self.delivery_expiry.filter(|&expiry| expiry > now);
+        let verified: Vec<_> = self
+            .storage
+            .delivery_routes
+            .iter()
+            .copied()
+            .filter(|&route| route_verified(route))
+            .collect();
+        if verified.is_empty() {
+            return Ok(next);
+        }
+        // The fixed storage poll and due-work cursors find retries behind a
+        // full lookahead page. The page size is independent of worker slots.
         let mut jobs = self.storage.db.prepare_cached(
-            "SELECT min(retry_at_ms) FROM media_jobs INDEXED BY delivery_open_jobs
-             WHERE kind = ? AND confirmed = 0 AND expiry IS NULL AND delivery_failure IS NULL
-               AND retry_at_ms > ?",
+            "WITH page AS MATERIALIZED (
+                 SELECT id, retry_at_ms, route FROM media_jobs INDEXED BY delivery_open_jobs
+                 WHERE kind = ?1 AND confirmed = 0 AND expiry IS NULL AND delivery_failure IS NULL
+                   AND retry_at_ms > ?2 ORDER BY retry_at_ms, id LIMIT ?3
+             )
+             SELECT p.retry_at_ms, p.route FROM page p
+             WHERE EXISTS (
+                 SELECT 1 FROM ready_media_jobs r JOIN media_jobs j USING (id)
+                 WHERE r.id = p.id AND r.closed_ms > ?4 AND j.attempt_count < ?5
+                   AND NOT EXISTS (
+                       SELECT 1 FROM delivery_attempts a WHERE a.job = r.id AND a.outcome IS NULL
+                   )
+             )
+             ORDER BY p.retry_at_ms, p.id",
         )?;
         for kind in ["preview", "archive"] {
-            next = earlier(next, jobs.query_row((kind, now), |row| row.get(0))?);
+            let mut rows = jobs.query((
+                kind,
+                now,
+                BATCH,
+                self.delivery_age_cutoff(now),
+                self.delivery.max_attempts,
+            ))?;
+            while let Some(row) = rows.next()? {
+                if verified.contains(&RouteId(row.get::<_, i64>(1)? as u64)) {
+                    next = earlier(next, Some(row.get(0)?));
+                    break;
+                }
+            }
         }
         let mut notices = self.storage.db.prepare_cached(
             "SELECT
                 (SELECT min(due) FROM pending_job_notices WHERE route = ?1 AND due > ?2),
                 (SELECT min(due) FROM pending_preview_notices WHERE route = ?1 AND due > ?2)",
         )?;
-        for route in &self.storage.delivery_routes {
+        for route in verified {
             let (job, preview) =
                 notices.query_row((route.0 as i64, now), |row| Ok((row.get(0)?, row.get(1)?)))?;
             next = earlier(next, earlier(job, preview));
@@ -323,6 +429,10 @@ impl MediaStorage {
         )?)
     }
 
+    pub(crate) fn writer_retries_enabled(&self) -> bool {
+        self.writer_retries.is_some()
+    }
+
     /// Advance one bounded category, returning file work for execution outside the owner lock.
     pub(crate) fn delivery_maintenance(
         &mut self,
@@ -338,6 +448,17 @@ impl MediaStorage {
                 (
                     more,
                     ids.into_iter().map(FileCandidate::Publication).collect(),
+                )
+            }
+            Maintenance::Writers => {
+                let Some(mut sweep) = self.writer_retries else {
+                    return Ok((false, Vec::new()));
+                };
+                let ids = self.writer_recovery_page(&mut sweep)?;
+                self.writer_retries = Some(sweep);
+                (
+                    sweep.more(),
+                    ids.into_iter().map(FileCandidate::Writer).collect(),
                 )
             }
             Maintenance::Previews => {
@@ -376,13 +497,17 @@ impl MediaStorage {
         now: i64,
     ) -> Option<FileTransition> {
         let (id, transition, selected) = match candidate {
+            FileCandidate::Writer(_) => unreachable!("writer recovery uses the recorder resolver"),
             FileCandidate::Publication(id) => (
                 id,
                 RecoveryTransition::Publication,
                 self.require_idle_writer(id)
                     .and_then(|()| self.get(id, "publishing"))
-                    .map(|media| {
-                        self.select_file_transition(media, RecoveryTransition::Publication)
+                    .and_then(|media| {
+                        if self.publication_deferred(id, media.automatic_preview, media.handoff) {
+                            return Err(MediaError::Unavailable);
+                        }
+                        Ok(self.select_file_transition(media, RecoveryTransition::Publication))
                     }),
             ),
             FileCandidate::Preview(id, phase) => {
@@ -567,7 +692,11 @@ impl MediaStorage {
         self.storage.delivery_routes.contains(&route)
     }
 
-    pub(crate) fn select_notice(&self, now: i64) -> Result<Option<DeliveryNotice>, MediaError> {
+    pub(crate) fn select_notice(
+        &self,
+        now: i64,
+        route_verified: impl Fn(RouteId) -> bool,
+    ) -> Result<Option<DeliveryNotice>, MediaError> {
         let mut query = self.storage.db.prepare_cached(
             "WITH job AS (
                  SELECT * FROM pending_job_notices WHERE route = ?1 AND due <= ?2
@@ -579,7 +708,13 @@ impl MediaStorage {
              SELECT * FROM job UNION ALL SELECT * FROM preview ORDER BY due, id, producer LIMIT 1",
         )?;
         let mut next = None;
-        for route in &self.storage.delivery_routes {
+        for route in self
+            .storage
+            .delivery_routes
+            .iter()
+            .copied()
+            .filter(|&route| route_verified(route))
+        {
             let candidate = query
                 .query_row((route.0 as i64, now), |row| {
                     let route = RouteId(row.get::<_, i64>(1)? as u64);
@@ -624,13 +759,168 @@ impl MediaStorage {
         notice: DeliveryNotice,
         retry: Option<(i64, Duration)>,
     ) -> Result<bool, MediaError> {
-        let retry = retry.map(|(now, delay)| self.delivery.retry_at(now, 1, delay));
-        let changed = match notice.kind {
+        self.finish_notice_checked(notice, retry, |tx| Ok(tx.commit()?))
+    }
+
+    pub(crate) fn dispatch_notice(
+        &mut self,
+        notice: &Arc<DeliveryNotice>,
+        now: i64,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        if self.select_notice(now, |route| route == notice.route)? != Some(**notice) {
+            return Err(MediaError::Unavailable);
+        }
+        // Consume exactly the selected components before external I/O. A
+        // crash after this commit leaves uncertain sends ineligible for replay.
+        if self.finish_notice_checked(**notice, None, commit)? {
+            // Report the job notice as pending while its worker can still
+            // restore it. Selection reads only the durable flags.
+            self.dispatched_notice = Arc::downgrade(notice);
+            Ok(())
+        } else {
+            Err(MediaError::Unavailable)
+        }
+    }
+
+    pub(crate) fn retry_dispatched_notice(
+        &mut self,
+        notice: DeliveryNotice,
+        now: i64,
+        delay: Duration,
+    ) -> Result<(), MediaError> {
+        self.restore_notice_retry(notice, self.delivery.retry_at(now, 1, delay))
+    }
+
+    pub(crate) fn save_notice_retry(
+        &self,
+        notice: DeliveryNotice,
+        now: i64,
+        delay: Duration,
+    ) -> Result<(), MediaError> {
+        let state = &self.owner._state;
+        let record = NoticeRetry {
+            route: notice.route.0,
+            retry_at_ms: self.delivery.retry_at(now, 1, delay),
+            kind: match notice.kind {
+                NoticeKind::Job {
+                    job,
+                    failure,
+                    possible_duplicate,
+                } => NoticeRetryKind::Job {
+                    id: job.0,
+                    failure: failure.map(|failure| failure.storage_reason().to_owned()),
+                    possible_duplicate,
+                },
+                NoticeKind::Preview { incident, failure } => NoticeRetryKind::Preview {
+                    id: incident.0,
+                    failure: failure.storage_reason().to_owned(),
+                },
+            },
+        };
+        let bytes = serde_json::to_vec(&record).map_err(|_| MediaError::File)?;
+        let directory = descriptor_path(state);
+        let path = CString::new(directory.join(NOTICE_RETRY_FILE).as_os_str().as_bytes())
+            .map_err(|_| MediaError::File)?;
+        let mut staging = CString::new(
+            directory
+                .join(".notice-retry-XXXXXX")
+                .as_os_str()
+                .as_bytes(),
+        )
+        .map_err(|_| MediaError::File)?
+        .into_bytes_with_nul();
+        // SAFETY: staging is a writable, NUL-terminated template ending in six Xs.
+        let fd = unsafe { libc::mkostemp(staging.as_mut_ptr().cast(), libc::O_CLOEXEC) };
+        if fd == -1 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: mkostemp returned a new descriptor and retained the trailing NUL.
+        let (mut file, staging) = unsafe {
+            (
+                File::from_raw_fd(fd),
+                CStr::from_bytes_with_nul_unchecked(&staging),
+            )
+        };
+        let installed = file
+            .write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                // SAFETY: both paths are live C strings under the held state directory.
+                if unsafe {
+                    libc::renameat2(
+                        libc::AT_FDCWD,
+                        staging.as_ptr(),
+                        libc::AT_FDCWD,
+                        path.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                } == 0
+                {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        if let Err(error) = installed {
+            let _ = fs::remove_file(OsStr::from_bytes(staging.to_bytes()));
+            return Err(error.into());
+        }
+        state.sync_all()?;
+        Ok(())
+    }
+
+    fn restore_notice_retry(&self, notice: DeliveryNotice, retry: i64) -> Result<(), MediaError> {
+        match notice.kind {
             NoticeKind::Job {
                 job,
                 failure,
                 possible_duplicate,
             } => self.storage.db.execute(
+                "UPDATE media_jobs SET notice_retry_at_ms = ?1,
+                     notice_pending = notice_pending OR
+                         coalesce(coalesce(expiry, delivery_failure) = ?2, 0),
+                     ambiguity_notice_pending = ambiguity_notice_pending OR ?3
+                 WHERE id = ?4 AND route = ?5 AND (
+                     coalesce(expiry, delivery_failure) = ?2 OR ?3
+                 )",
+                (
+                    retry,
+                    failure.map(DeliveryFailure::storage_reason),
+                    possible_duplicate,
+                    job.0,
+                    notice.route.0 as i64,
+                ),
+            )?,
+            NoticeKind::Preview { incident, failure } => self.storage.db.execute(
+                "UPDATE preview_intents SET notice_retry_at_ms = ?1, notice_pending = 1
+                 WHERE incident = ?2 AND route = ?3
+                   AND CASE WHEN route_revoked = 1 THEN 'revoked' ELSE failure END = ?4",
+                (
+                    retry,
+                    incident.0,
+                    notice.route.0 as i64,
+                    failure.storage_reason(),
+                ),
+            )?,
+        };
+        Ok(())
+    }
+
+    fn finish_notice_checked(
+        &mut self,
+        notice: DeliveryNotice,
+        retry: Option<(i64, Duration)>,
+        commit: impl FnOnce(rusqlite::Transaction<'_>) -> Result<(), MediaError>,
+    ) -> Result<bool, MediaError> {
+        let retry = retry.map(|(now, delay)| self.delivery.retry_at(now, 1, delay));
+        let tx = self.storage.db.transaction()?;
+        let changed = match notice.kind {
+            NoticeKind::Job {
+                job,
+                failure,
+                possible_duplicate,
+            } => tx.execute(
                 "UPDATE media_jobs SET notice_retry_at_ms = coalesce(?1, 0),
                      notice_pending = notice_pending AND NOT (
                          ?1 IS NULL AND ?2 IS NOT NULL AND coalesce(expiry, delivery_failure) = ?2
@@ -643,7 +933,7 @@ impl MediaStorage {
                 (retry, failure.map(DeliveryFailure::storage_reason), possible_duplicate,
                  job.0, notice.route.0 as i64),
             )?,
-            NoticeKind::Preview { incident, failure } => self.storage.db.execute(
+            NoticeKind::Preview { incident, failure } => tx.execute(
                 "UPDATE preview_intents SET notice_retry_at_ms = coalesce(?1, 0),
                      notice_pending = (?1 IS NOT NULL)
                  WHERE incident = ?2 AND route = ?3 AND notice_pending = 1
@@ -651,8 +941,73 @@ impl MediaStorage {
                 (retry, incident.0, notice.route.0 as i64, failure.storage_reason()),
             )?,
         };
+        commit(tx)?;
         Ok(changed != 0)
     }
+}
+
+impl Owner<'_> {
+    pub(super) fn recover_notice_retry(&mut self) -> Result<(), MediaError> {
+        let owner = self.access(|store| Ok(Arc::clone(&store.owner)))?;
+        let state = &owner._state;
+        let path = descriptor_path(state).join(NOTICE_RETRY_FILE);
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => {
+                check_notice_retry_file(&file, state)?;
+                let mut bytes = Vec::new();
+                file.take(NOTICE_RETRY_MAX_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > NOTICE_RETRY_MAX_BYTES {
+                    return Err(MediaError::File);
+                }
+                let record: NoticeRetry =
+                    serde_json::from_slice(&bytes).map_err(|_| MediaError::File)?;
+                let kind = match record.kind {
+                    NoticeRetryKind::Job {
+                        id,
+                        failure,
+                        possible_duplicate,
+                    } => NoticeKind::Job {
+                        job: MediaJobId(id),
+                        failure: super::checkpoints::delivery_failure(failure.as_deref())?,
+                        possible_duplicate,
+                    },
+                    NoticeRetryKind::Preview { id, failure } => NoticeKind::Preview {
+                        incident: IncidentId(id),
+                        failure: preview_failure(&failure)?,
+                    },
+                };
+                let notice = DeliveryNotice {
+                    route: RouteId(record.route),
+                    kind,
+                };
+                self.access(|store| store.restore_notice_retry(notice, record.retry_at_ms))?;
+                fs::remove_file(path)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        // The retry must not reappear after a subsequent dispatch. Also
+        // sync on retry if a previous call unlinked it but failed to sync.
+        state.sync_all()?;
+        Ok(())
+    }
+}
+
+fn check_notice_retry_file(file: &File, state: &File) -> Result<(), MediaError> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != state.metadata()?.uid()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(MediaError::File);
+    }
+    Ok(())
 }
 
 fn preview_failure(reason: &str) -> rusqlite::Result<PreviewFailure> {

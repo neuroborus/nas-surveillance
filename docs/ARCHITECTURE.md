@@ -2,14 +2,14 @@
 
 ## Status
 
-The Rust library coordinates typed control, SQLite intent, supervised capture,
-grayscale detection, authorized media access, manual capture, incident staging,
-MP4 publication, Telegram polling and hosted video preparation. A single SQLite
-store coordinates retention and durable delivery through a transport-neutral
-scheduler. The amd64 package assets pin the Rust builder and Ubuntu runtime
-roots, and Compose defines the non-root service and scoped mounts and devices.
-The production entry point, synthetic diagnostic, service composition and
-deployment acceptance remain pending.
+The Rust library assembles typed control, checked SQLite ownership, capture,
+archive recording and publication, bounded recovery and hosted delivery.
+Offline tests use generated media and fake HTTP. The amd64 package assets pin
+the Rust builder and Ubuntu runtime, with non-root Compose and scoped mounts.
+The production executable, diagnostic and HOST acceptance are pending.
+The separately reviewed production rollover delta will follow as a narrow
+import. Preview convergence uses both imports before canonical preview grants
+and early preview. Schema v9 is current.
 [Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
@@ -60,30 +60,31 @@ transfer payload per configured archive slot plus the preview slot.
 
 ### Read-only storage preflight
 
-The future entry point will pass settings from `StartupConfig::load` to
-`StoragePreflight::check`. Offline config validation ends there. Normal
-startup runs preflight before opening the service, migrating or recovering
-storage, acquiring devices or contacting external services.
+Startup will use `StoragePreflight::check` before opening SQLite, acquiring
+devices or contacting external services. It walks all four roles without
+following symlinks, checks effective access with `faccessat2` and rejects
+visible role overlap. It retains role descriptors and the regular, single-link,
+readable and writable database descriptor or records its absence.
 
-Preflight walks archive, state, spool and scratch from the Linux root with
-descriptor-relative, no-follow directory opens. It requires search access
-on ancestors and read, write and search access on the role directories.
-The kernel and container policy must support descriptor-based `faccessat2`,
-which checks effective credentials, supplementary groups and mount access.
-Roles must have distinct device/inode identities outside one another's
-visible ancestor chains. Distinct siblings can share a volume.
+`MediaStorage::prepare` rechecks device, inode, `statx` mount ID and effective
+access. It requires service-owned roots protected from group and other writes,
+builds budgets from the verified archive and spool and retains scratch. It
+takes nonblocking exclusive `flock` on the state directory before SQLite.
+Under the lock it rechecks the directory binding, verifies the database and
+sidecars, and leaves valid crash artifacts for SQLite. It creates a missing
+database exclusively at mode `0600`. The lock outlives SQLite and escaped handles.
 
-An existing `surveillance.db` in the checked state directory must be a regular,
-single-link file with effective read and write access. Preflight returns
-typed errors with only role and failure information and creates no entries.
-Normal startup will use the checked handles for descriptor-relative storage.
-Before using a reopened descriptor, verify its identity and recheck access
-on that descriptor. A read-only mount can expose the same directory identity.
+Admission rechecks the binding before each of three literal absolute opens
+with `SQLITE_OPEN_NOFOLLOW` and creation disabled. It verifies writable
+connections and the binding before SQL, migrates the canonical schema once,
+restores intent and loads grant totals. Routes, attempts and accepted
+publications stay unchanged. V9 retains the durable prefix index and exact
+output binding. [Startup replay](#automatic-delivery-readiness) handles
+workspace recovery and dispatch admission under that owner.
 
-A descendant bind-mounted at another role path can hide its source ancestry
-from the walk. Once the entry point is assembled, the supervising operator
-will verify disjoint bind sources and mount writability as the deployed
-non-root identity during [host acceptance](TESTING.md#acceptance-evidence).
+SQLite resolves paths and sidecars independently of the verified descriptors.
+Deployment requires stable operator-controlled parents and mounts.
+[Storage admission tests and Native results](TESTING.md#validated-storage-admission) · [Host acceptance](TESTING.md#acceptance-evidence)
 
 ## Offline lifecycle
 
@@ -139,9 +140,8 @@ private reply and dedicated storage request and completion slots. Other
 intent changes return busy while it settles. Retry dispatch and source
 admission check the separate shutdown signal, including for queued opens.
 Starts have operation-scoped cancellation and terminal reports have dedicated
-mailboxes. Status reads cached lifecycle, track health, recording phase,
-transport readiness, uptime, SQLite last-event metadata and optional
-publication values for archive free bytes and pending deliveries.
+mailboxes. Status reads cached lifecycle, tracks, recording phase, transport readiness
+and publication counters. Verified ready media supplies the last event.
 
 Initialization ends when video is running and the detector accepts a
 current-generation grayscale seed. Calibration runs from the first recorded
@@ -151,17 +151,13 @@ orchestrator waits for release before retrying. Capture supervises later
 reopens and reports terminal camera loss. Microphone exhaustion leaves video
 operational.
 
-The recorder handoff holds one capture backlog of video and AAC. When full,
-the coordinator holds one pending unit, signals pressure and pauses dequeueing.
-Capture keeps its queue and scratch limits. During an ordinary stabilization
-seal, monitoring and manual collection continue. The seal uses previously
-accepted input. New recorder copies queue in publication order within the
-capture per-track limits. Overflow drops the incoming copy and signals pressure.
-Detection supplies the trigger on the capture session's monotonic timeline.
-A write failure reports the recording ID, cuts its input and starts sealing
-immediately. Each recording's first write failure contributes to each
-destination's pending notice. Write health is separate from source health.
-Only a confirmed write in a subsequent recording clears the write fault.
+The recorder handoff holds one capture backlog of video and AAC. When it
+fills, manual collection can still use new leases. A bounded per-track
+backlog retains recorder copies in publication order and reports overflow.
+The archive stager selects through the latest accepted detector sample or the
+fixed stabilization cut. A paired wall epoch maps the trigger and cut to
+Unix milliseconds. Only a confirmed write in a subsequent recording clears
+the write fault. A failed write stops that recording's input and requests a seal.
 
 Committed disarm, shutdown and terminal camera loss fence ingress and cancel
 surveillance opens through a flag shared by startup and acquisition workers.
@@ -172,25 +168,24 @@ deadline. In-flight users keep their scratch charge until they exit.
 Replacement waits for source stop, scratch reclaim and recorder release.
 [Quiescence fixtures](TESTING.md#behavioral-coverage)
 
-Recording admission uses the recorder's bounded local capacity. Capacity
-rejection defers admission through the orchestrator. When the recorder reports
-available capacity, only the same armed and active session can retry, using
-the original trigger time. Video must be running with an accepted detector
-sample from the current generation. Stabilization and teardown clear the
-deferred admission. If stabilization happens during an in-flight start, a
-late success is sealed before another recording starts. The coordinator
-processes camera updates before applying a failed start or seal completion,
-so terminal loss takes precedence over a queued restart.
+Pressure defers one admission while the same armed session remains active.
+Capacity reports match the session, camera generation and recording attempt.
+After reopen, the first valid current-generation frame can requalify the
+original trigger without reactivating detection. The recorder waits for
+confirmation before staging a retried admission. Superseded grants retire
+through storage. Stabilization or teardown clears deferral. A late successful start seals at the first stabilization cut.
 
-The future production recorder adapter will enforce `pending_parts` as the
-limit on work awaiting local finalization. Finished output remains at its
-durable owner while publication is stalled. The publication worker polls that
-backlog one part at a time, including on restart and after
-disarm. Its port retries an unsuccessful handoff and retires a part only
-after taking durable responsibility for it by identity. The offline fixtures
-exercise this contract through a shared fake backlog. Wiring the durable
-recorder and publication adapters to these ports remains integration work.
-Actual transfers run downstream of this boundary.
+The coordinator can bind an opened `MediaStorage` to intent, history, recording
+and publication. A row-backed slot charges writing and waiting parts against
+`pending_parts`. Publication scans durable work by ID, handles one part per
+turn and checks shutdown between turns. Ready snapshots and event handles
+verify the registered file claim. Snapshot turns page incidents, parts and
+pending jobs. An unreadable claim leaves older candidates eligible for
+verification. Automatic recording notices carry metadata. The durable
+scheduler offers originals after the corresponding route's preview
+disposition. Transfers run downstream independently. Native FFmpeg 6.1.1
+fixtures decoded the sealed A/V and reopened video-only recordings.
+[Coordinator fixtures](TESTING.md#behavioral-coverage)
 
 Startup, shutdown, failure, recovery and pressure notices coalesce by kind
 and configured destination until the transport takes them. The latest
@@ -249,9 +244,9 @@ capture scratch budget. The output expires at the smaller of 30 seconds and
 `attempt_timeout_seconds` after handoff to the requester. A confirmed retryable
 failure retains the same payload for at most ten more seconds within that
 original lifetime. Delivery, terminal failure and ambiguous outcomes release
-it. Authorized disarm, shutdown, expiration and authorization loss revoke
-access and cancel the active attempt. The coordinator closes its output even
-if the transport is stalled and no receipt arrives.
+it. Authorized disarm, shutdown, expiry and requester revocation cancel the
+attempt. A stop handle also releases the hosted worker's retained payload.
+The coordinator reclaims output during a stalled transport.
 
 ## Durable state and event metadata
 
@@ -350,36 +345,34 @@ passed 251 tests. [Replay and decode evidence](TESTING.md#archive-and-durable-de
 
 ### Automatic delivery readiness
 
-Schema v5 preserves existing queue identities, whole-job confirmations,
-expiry reasons and pending notices. A durable part key identifies a
-legacy archive obligation. Old spool jobs remain on the legacy API, including
-those associated with an incident.
+Originals remain held per route until the associated preview is confirmed
+or reaches a durable terminal disposition. Preview failures queue notices.
+Prepared open owns the verified state lock before SQLite and loads committed
+intent and writer grants. Explicit replay reclaims hosted workspaces on the
+verified spool and restores durable notice retry before dispatch. Workspace
+and retry-file I/O leave the store mutex available for intent writes. Replay
+serializes the SQLite restore and commits route policy before publishing it
+to the shared client. Standalone opens share these recovery operations. The retry file protects unstarted notices
+through SQLite contention and shutdown. Sent and ambiguous outcomes settle
+under the existing notice contract.
 
-Incident creation stores a preview intent for each configured destination in
-the same transaction as the initial event part. An automatic preview uses an
-explicit reservation and binds its registered destinations to the owned file
-when publication is accepted. Archive publication for a new incident uses
-all registered destinations, including routes revoked since registration.
-Current authorization governs dispatch. A destination's originals
-remain held until its preview is confirmed or has a durable terminal
-disposition. A producer failure records a reason and a pending notice for
-each affected destination.
+At `DeliveryReady`, authorized manual media and hosted delivery can proceed
+while replay verifies previews and classifies interrupted writers. The
+shared client is available for binding hosted control without starting polling.
+A recoverable accepted preview keeps its route holds, including when output is temporarily
+blocked. Missing or definitively invalid output records `unrecoverable` for the
+affected routes. Canonical verification and leases protect ready sources. Ready
+offers require current authorization and an unexpired source.
 
-At startup storage replays accepted publications first, then settles interrupted
-attempts and any reduced attempt budget before workers can start. The recorder
-can reconcile unfinished preview producers in bounded pages after opening
-storage. Recoverable producers keep their intents. An unrecoverable producer
-releases the affected holds with a durable reason, and storage retires
-abandoned staging. Reconciliation
-also verifies committed previews against their stored file claims. A missing
-or replaced source releases the hold, while a verification error leaves the
-preview pending for retry. If an unrecoverable preview already has linked
-jobs, the same transaction marks those jobs missing and queues their notices.
-Offers, legacy spool leases and automatic preparation share the readiness
-checks. They require current route authorization and a source younger than
-the configured retention interval, measured from media closure. A lease can
-read and seek within the committed byte length on the verified open descriptor.
-Direct leases and whole-job confirmation are reserved for legacy spool sends.
+At `Complete`, the coordinator admits surveillance with current committed
+armed intent. It uses the checked scratch binding to verify the descriptor at
+physical capture. Startup alone classifies writers through the prepare-time
+ID cutoff. The scheduler retries deferred writers in that range in bounded
+pages with backoff. The live publisher selects post-cutoff grants under the
+writer and file-operation fences. Cancellation and fatal replay close admission,
+stop delivery and the coordinator, and join workers before releasing custody.
+A replay error remains primary if shutdown arrives during the failing turn.
+[Startup replay evidence](TESTING.md#bounded-startup-replay)
 
 Storage can reclaim a committed automatic preview after every destination
 is terminal and all its leases have stopped. It saves a deletion intent,
@@ -435,39 +428,33 @@ scheduler. Playable segmentation and network I/O belong to the adapters.
 
 ### Bounded automatic delivery
 
-`DeliveryLoop` uses the archive's `MediaStorage` owner. The library loop can
-run independently of recording and control. SQLite orders eligible work by
-retry time and job ID.
-The runnable admission window reserves one of `pending_jobs` for preview
-work and the remainder for archives. Active jobs count against their own
-lane's admission. Each lane examines an indexed page before checking
-readiness and resumes from its own cursor. Each pass fixes its highest job ID
-and retry cutoff so newly arriving work cannot delay a return to earlier
-jobs. Overflow, held originals and delayed retries stay in SQLite. A preview
-worker runs alongside up to `archive_workers` archive and notice workers.
-One notice can run at a time and shares archive capacity with media jobs.
+`DeliveryLoop` uses the archive's `MediaStorage` independently of recording
+and control. SQLite orders eligible work by retry time and job ID.
+One of `pending_jobs` is reserved for preview, including its active worker.
+Indexed pages filter by readiness and live route eligibility. Each lane
+keeps its own cursor, maximum job ID and retry cutoff per pass. Overflow,
+held originals, unverified routes and delayed retries stay pending in SQLite.
+Up to `archive_workers` other workers include at most one notice.
 
-Storage reserves the attempt and lease before a worker opens and verifies the
-claimed file outside the storage mutex. Each worker uses one deadline across
-source verification, preparation and send. The adapter receives the same
-cancellation signal for preparation, source and payload reads and seeks, and
-transport waits. It must stop its I/O and join its work before returning.
+Storage requires live eligibility when charging an attempt and reserving its
+lease. Outside the mutex, the worker uses one deadline for source verification,
+preparation and send. One cancellation signal covers source and payload I/O
+and transport waits. The adapter stops its I/O and joins its work before return.
 The worker keeps its slot and source lease through that unwind. A busy
 manifest or dispatch write is retried against the same attempt within its
 deadline.
-Local source verification and reads check cancellation around synchronous
-filesystem operations. If a kernel call stalls, the worker and lease stay
-accounted for until it returns, and the worker discards the late result.
+Cancellation brackets synchronous file I/O. A stalled worker keeps its slot
+and lease until the kernel returns, then discards the late result.
 
 The send-start decision rechecks policy and source age after the marker.
 The operation also checks the media expiry at the adapter's last
 cancellation check before external I/O, independently of reconciliation.
-Policy changes cancel affected operations immediately. Adapter I/O runs
-outside storage locks and transactions. A worker that skips the transport
-or receives confirmation that no request started records an unstarted
-dispatch. Crash recovery treats a marker with no recorded outcome as
-uncertain. Storage rejects a result for a terminal or superseded attempt and
-discards receipts from late transport completions.
+Policy withdrawal cancels affected operations. Adapter I/O runs outside
+storage locks. Work that stops before external I/O records an unstarted
+dispatch. Recovery treats an unsettled dispatch marker as uncertain.
+Settlement checks admission and bound proof before each SQLite commit attempt.
+The verifier releases its lock before synchronous commit I/O. SQLite lock
+contention triggers a fresh authorization decision.
 
 Schema v7 records job and incident ID cutoffs when a delivery route is
 revoked. Reauthorization extends the job cutoff to include archives
@@ -497,24 +484,22 @@ Database-only turns preserve the next file category, so a long publication
 replay yields to preview and archive cleanup between pages. Shutdown joins
 the maintenance worker.
 
-The Native workspace gate for the v8 integration covered the producer stalls.
-The fixtures observed dispatch and receipt settlement during file and pool waits.
-[Archive and delivery fixtures](TESTING.md#archive-and-durable-delivery)
+The v8 Native fixtures observed dispatch and receipt settlement during file
+and pool waits. [Archive and delivery fixtures](TESTING.md#archive-and-durable-delivery)
 
-Revocation and expiry release the affected preview hold. Terminal previews
-become reclaimable after their last lease releases. The archive retention
-component owns physical archive deletion. Pending producer, failure and
-deletion notices wait for authorization and available transport capacity.
-A cancelled notice send leaves the notice pending for retry.
-A job notice can carry both a terminal reason and the coalesced duplication
-warning. Verified control origins can page through job status and look up
-producer outcomes even for revoked delivery destinations.
+Revocation and expiry release route-specific preview holds. Terminal previews
+can be reclaimed once their leases close. Retention owns archive deletion.
+Notice selection and wakeups filter for allowed, verified routes. Workers bind
+live proof and recheck it with the notice before durably claiming it for transport.
+Job status stays pending while the worker owns the claim. If SQLite remains busy
+through shutdown grace, the worker records confirmed nonacceptance in the verified
+state directory. Recovery restores the notice and clears the record before another
+dispatch. Accepted and uncertain claims stay ineligible on reopen. Job notices carry
+terminal reasons and coalesced warnings. Verified control can query revoked outcomes.
 
-Publication, preview disposition, authorization changes and worker or lease
-release wake the loop. It also waits for the next retry, expiry or operation
-deadline. It uses indexed retry lookups and learns expiry times during
-reconciliation. The periodic storage poll also picks up separately applied
-deletion facts.
+Publication, preview disposition, policy, proof and worker or lease release
+wake the loop. Indexed lookahead finds eligible retries. Storage polls reach
+later pages and external deletion facts.
 
 ### Media retention and cleanup
 
@@ -805,41 +790,52 @@ names. Same-incident successor handoff and preview publication are
 subsequent steps.
 
 The archive recorder uses the same parser, selection and muxer with bounded
-storage-owned descriptors and no whole-file copies. Automatic coordinator
-composition and full-duration rollover remain pending. Delivery integration
-must account for the original's fragmented layout.
+storage-owned descriptors without whole-file copies. The service feeds
+leases into the shared recorder history, and the same bounded stager writes
+and seals the journal after admission. The recorder relinquishes staged claims after sealing,
+and publication can recover the same incident and part after reopen. Rollover and early
+preview follow their reviewed production imports.
 [Publication coverage](TESTING.md#synthetic-media-gate)
 
 ## Hosted Telegram transport
 
-`telegram::BotClient` uses the startup bot token and validated delivery
-settings. Its blocking reqwest client uses rustls and sends to the fixed
-HTTPS Telegram origin with redirects, proxies and automatic retries disabled.
-Errors are typed and redact URLs, identifiers and message and media contents.
+One shared `Arc<BotClient>` serves lookup, polling and both delivery lanes
+over the fixed Telegram HTTPS origin with rustls and the startup token.
+The clients disable redirects, proxies, retries and idle pooling. Typed
+errors redact URLs, identifiers and message and media contents.
+`bytes` supplies upload chunks. `http-body` provides streaming body frames
+and exact size hints for the HTTP stack. Tokio supplies a single-thread
+runtime, bounded channels, timers and Unix pipe I/O for cancellable exchanges.
+The `http` dependency is scoped to fake responses in tests.
 
-Long polling requests messages and callback queries. The caller supplies a
-nonnegative offset, a wait of up to 50 seconds and a limit of 1–100 updates.
-The HTTP deadline adds five seconds to the wait. A batch that exceeds the
-1 MiB response cap can be retried at the same offset with a smaller limit.
-The transport preserves sender and chat context for runtime verification.
+Long polling takes a nonnegative offset, a wait up to 50 seconds and a
+limit of 1–100 updates. The HTTP deadline adds five seconds. A batch over
+1 MiB can be retried at the same offset with a smaller limit.
 [Bot API getUpdates](https://core.telegram.org/bots/api#getupdates)
 
-The client answers callbacks, sends text and inline buttons, and streams
-multipart JPEG photos and MP4 videos. The caller supplies a stable readable
-file. The client checks its size, rewinds it and streams the verified byte
-count. It rejects empty files and premature EOF. Photos are capped at
-10,000,000 bytes. Videos use `delivery.video_max_bytes`, which is
-45,000,000 bytes in the example and must be below the 50,000,000-byte
-hosted limit. Outbound calls use `delivery.attempt_timeout_seconds`.
+`getChat` checks the live allowlist published by `MediaStorage` after
+commit. An exact positive, representable private result within five seconds
+and 1 MiB yields a client-scoped `PrivateChatProof`. The library's
+`DeliveryVerifier` starts with all routes ineligible and owns one revocable
+`VerifiedDeliveryScope` per verified route. One worker starts at most one
+lookup per second over the 64-route policy. The timer refreshes at seven
+minutes and expires proof at 15 minutes. Unchanged proof renews in place.
+[Bot API getChat](https://core.telegram.org/bots/api#getchat)
+
+Manual JPEG and MP4 uploads share the automatic video's cancellable reader,
+one-slot multipart producer and exact byte accounting. Cancellation joins
+the reader before return. Photos have a 10,000,000-byte limit and video uses
+the configured ceiling below 50,000,000 bytes.
 [Bot API sendPhoto](https://core.telegram.org/bots/api#sendphoto) ·
 [Bot API sendVideo](https://core.telegram.org/bots/api#sendvideo)
 
-A confirmed send returns the chat ID and a positive message ID. A zero
-message ID or a lost or unusable send response is ambiguous. A valid 429
-response provides a typed retry delay. The runtime still needs live
-destination verification and must connect the transport to the durable
-scheduler. Exactly-once Telegram delivery cannot be guaranteed.
-[Bot API response parameters](https://core.telegram.org/bots/api#responseparameters)
+A confirmed send returns the chat ID and a positive message ID. Lost or
+unusable receipts are ambiguous. Typed 429 delays can outlast the verifier's
+five-minute retry cap. Rejected or unusable lookups revoke proof and recheck
+in five minutes. A current, explicit bot-blocked 403 fences the generation
+and blocks the route until a fresh service instance.
+[Bot API response parameters](https://core.telegram.org/bots/api#responseparameters) ·
+[Offline fixtures](TESTING.md#expiring-hosted-route-verification)
 
 ### Telegram control input
 
@@ -854,16 +850,15 @@ control tickets. `/events` requests recent history. Snapshot and clip request
 manual capture. `/start` builds the control keyboard and `/help` lists the
 available commands.
 
-The caller schedules `PollSession`, which processes at most one batch per
-step. Each hosted poll waits up to five seconds with a ten-second HTTP
-deadline. The session orders updates by ID and advances its cursor after
-skipping an update or receiving a permanent refusal or acceptance.
-Backpressure retains the current item and the rest of the batch.
-Ordinary polling retries use capped backoff. Rate limits use the full delay
-from poll return. An oversized response lowers the batch limit at the same
-offset. An oversized response at limit one, an invalid response or a terminal
-error stops the session with a typed fault. Shutdown stops further polls and
-dispatches once observed.
+The caller schedules `PollSession`. A step processes one batch and each
+hosted poll waits up to five seconds with a ten-second HTTP deadline. The
+session orders updates by ID and advances the cursor after a skip, permanent
+refusal or acceptance. Backpressure retains the batch from the current item.
+Pre-dispatch interruption retries at the same offset with capped polling
+backoff. Rate limits use the full delay. An oversized response lowers the
+batch limit. Oversize at limit one, invalid responses and terminal errors
+stop polling. A higher offset confirms earlier IDs. Shutdown halts dispatch,
+and a restart can receive unconfirmed updates.
 
 The adapter reserves one of 32 requester slots before dispatch. Busy ingress
 retains the current offset and leaves the slot free. Stopped service ingress
@@ -882,21 +877,18 @@ callback ID and requester pair. A full or disconnected queue drops the
 acknowledgement and increments the session's drop counter. Handoff discards
 acknowledgements for revoked requesters.
 
-Health and event notices use spare outbound capacity and require a configured
-delivery route with current private-chat verification supplied by the
-trusted caller. Health notices for routes awaiting verification stay queued
-and continue to coalesce. Handoff rotates among verified destinations with
-pending health notices. Successful manual capture hands off the requester
-and a typed media descriptor. The consumer uses that pair and opaque handle
-with `BeginDelivery`, reads through the revocable reader and reports the
-attempt through `Report`. The service retains expiry and confirmed-retry rules.
+Committed policy governs notice destinations and automatic media `Begin` and
+`Report`. The verified route list filters handoff. Health notices coalesce
+and rotate among eligible routes. The same scope must remain live through
+dispatch and settlement. Expiry or revocation cancels stalled HTTP. Unstarted
+sends return for fresh selection. Possible acceptance ends the handoff.
 
-The downstream consumer owns outbound calls. Telegram confirms earlier IDs
-when it receives a higher polling offset. The in-memory cursor suppresses
-older IDs during the session. A restarted session may see unconfirmed updates
-again.
-[Polling fixtures](TESTING.md#telegram-polling) ·
-[Service binding fixtures](TESTING.md#telegram-service-binding)
+`Adapter::with_manual_delivery` adds one worker with one waiting slot. Busy
+handoff replies before taking custody. The worker uses the original pair and
+typed handle for `BeginDelivery` and `Report`, including for manual-only chats.
+`Adapter::send_text` checks the same pair throughout the outcome exchange.
+Route removal fences in-flight lookups. Verifier shutdown revokes scopes
+before joining its worker. [Hosted fixtures](TESTING.md#hosted-manual-delivery)
 
 ## Hosted video preparation
 
@@ -921,8 +913,12 @@ file-size limit covers writes through muxer close. Cancellation and expiry
 wait for active payload reads before closing the file, and interrupted
 preparation reaps the media child before cleanup.
 
-Storage lease and spool reservation wiring, durable job and part tracking,
-and target throughput under concurrent capture and delivery remain pending.
+Hosted slots and standalone anonymous reservations share the canonical spool
+cap and filesystem pool with media producers. Admission counts durable use,
+uncommitted producer growth and live transfer reservations once. The pool
+retains its free-space floor and allocation credits. Archive transfer slots
+reserve preview capture and upload headroom.
+Durable coordinates and receipts let retries regenerate the exact unconfirmed part.
 [Local transfer tests](TESTING.md#hosted-video-preparation)
 
 ## Replaceable interfaces
@@ -991,7 +987,7 @@ full-service acceptance remain pending.
 | Correlation and recovery | A/V timebase and drift behavior, bounded keyframe interval, playable rollover at the media-time cap and recovery after interruption |
 | Libraries and processes | Required features, supported upstream behavior and impact on the full container |
 | Storage and state | Confirmed HDD/SSD mounts, ownership and isolation, durable queue, retention coordination and cleanup/recovery policy |
-| Telegram delivery | Runtime destination verification, retry and expiry behavior, receipt reconciliation and playable segment delivery |
+| Telegram delivery | Hosted end-to-end verification, receipt reconciliation and playable segment delivery on the deployed target |
 | Deployable defaults | Validated resolution, capture cadence, detector calibration interval, camera and microphone fallback, and [resource measurements](MEASUREMENTS.md) |
 
 Update this page as decisions are verified, retaining the rationale and links to

@@ -783,6 +783,11 @@ fn deferred_admission_requires_the_same_ready_and_active_session() {
                 panic!("uninterrupted activity must retry");
             };
             assert_ne!(recording, rejected);
+            assert_eq!(
+                core.complete_media(MediaCompletion::RecordingCapacityRejected(rejected)),
+                None
+            );
+            assert_eq!(core.recording_capacity_available(session), None);
             core.complete_media(MediaCompletion::RecordingStart(
                 recording,
                 EffectOutcome::Succeeded,

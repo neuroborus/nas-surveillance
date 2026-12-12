@@ -24,6 +24,7 @@ const MAX_TOKEN_BYTES: usize = 256;
 const CAPTURE_SECONDS: u32 = 5;
 pub const MAX_RECORDING_SECONDS: u32 = 3_600;
 pub const HOSTED_VIDEO_LIMIT_BYTES: u64 = 50_000_000;
+pub(crate) const MAX_ARCHIVE_WORKERS: u32 = 8;
 const MIN_VIDEO_CEILING_BYTES: u64 = 256_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +251,12 @@ pub struct RecordingSettings {
     pub capture_queue_segments: u32,
     pub pending_parts: u32,
     pub finalize_workers: u32,
+}
+
+impl RecordingSettings {
+    pub(crate) fn preview_source_bytes(&self) -> u64 {
+        self.max_segment_bytes * u64::from(CAPTURE_SECONDS.div_ceil(self.segment_seconds) + 2)
+    }
 }
 
 #[derive(Deserialize)]
@@ -494,7 +501,7 @@ fn validate_recording(
 fn validate_delivery(delivery: &DeliverySettings, destinations: u32) -> Result<(), ConfigError> {
     // At least one preview and one original obligation per destination.
     if !(2 * destinations..=100_000).contains(&delivery.pending_jobs)
-        || !(1..=8).contains(&delivery.archive_workers)
+        || !(1..=MAX_ARCHIVE_WORKERS).contains(&delivery.archive_workers)
         || delivery.archive_workers + 1 > delivery.pending_jobs
         || !(MIN_VIDEO_CEILING_BYTES..HOSTED_VIDEO_LIMIT_BYTES).contains(&delivery.video_max_bytes)
         || !(1..=32).contains(&delivery.max_attempts)
@@ -532,8 +539,7 @@ fn validate_storage(
     let capture_bytes =
         recording.max_segment_bytes * (u64::from(recording.capture_queue_segments) + 1);
     // Keep room for the preview window and its preceding decode segment.
-    let preview_bytes = recording.max_segment_bytes
-        * u64::from(CAPTURE_SECONDS.div_ceil(recording.segment_seconds) + 2);
+    let preview_bytes = recording.preview_source_bytes();
     let transfer_bytes = delivery.video_max_bytes * (u64::from(delivery.archive_workers) + 1);
     if !(1..=3650).contains(&storage.retention_days)
         || storage.min_archive_free_bytes == 0

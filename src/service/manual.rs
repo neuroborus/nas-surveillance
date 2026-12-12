@@ -77,6 +77,8 @@ pub struct ManualMedia {
     pub kind: ManualKind,
     pub bytes: u64,
     pub audio: ManualAudio,
+    /// Original admission deadline. The live reader enforces shorter retention.
+    pub expires_at: Instant,
 }
 
 pub enum ManualReply {
@@ -122,6 +124,13 @@ impl ManualRead {
             || self.payload.current().is_none()
     }
 
+    /// Check whether an accepted retry can still use the retained payload.
+    /// A reported attempt's own reader remains cancelled.
+    pub(crate) fn retained_until(&self) -> Option<Instant> {
+        let state = self.payload.storage.lock().unwrap();
+        self.payload.is_live(&state).then_some(state.expires)
+    }
+
     #[cfg(test)]
     pub(super) fn released(&self) -> bool {
         self.payload.storage.lock().unwrap().file.is_none()
@@ -152,15 +161,27 @@ struct Payload {
 struct PayloadStorage {
     file: Option<Arc<File>>,
     expires: Instant,
+    delivery_stop: Option<Arc<AtomicBool>>,
 }
 
 impl Payload {
     fn current(&self) -> Option<Arc<File>> {
         let state = self.storage.lock().unwrap();
-        if self.revoked.load(Ordering::Acquire) || Instant::now() >= state.expires {
-            return None;
+        if self.is_live(&state) {
+            state.file.clone()
+        } else {
+            None
         }
-        state.file.clone()
+    }
+
+    fn is_live(&self, state: &PayloadStorage) -> bool {
+        state.file.is_some()
+            && !self.revoked.load(Ordering::Acquire)
+            && Instant::now() < state.expires
+            && !state
+                .delivery_stop
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Acquire))
     }
 
     fn shorten(&self, deadline: Instant) {
@@ -181,7 +202,20 @@ impl Control {
         origin: ControlOrigin,
         command: ManualCommand,
     ) -> Result<RequestTicket<ManualResult>, Admission> {
-        self.enqueue(origin, |reply| Request::Manual(command, reply))
+        self.enqueue(origin, |reply| Request::Manual(command, None, reply))
+    }
+
+    /// Begin delivery with a one-way adapter stop signal bound to this payload
+    /// after custody is granted. Setting the signal bypasses ingress pressure.
+    pub(crate) fn begin_cancellable_manual_delivery(
+        &self,
+        origin: ControlOrigin,
+        handle: ManualHandle,
+        stop: Arc<AtomicBool>,
+    ) -> Result<RequestTicket<ManualResult>, Admission> {
+        self.enqueue(origin, |reply| {
+            Request::Manual(ManualCommand::BeginDelivery(handle), Some(stop), reply)
+        })
     }
 }
 
@@ -448,6 +482,7 @@ impl Manual {
             kind: request.kind,
             bytes: prepared.bytes,
             audio: prepared.audio,
+            expires_at: Instant::now() + self.lifetime,
         };
         let origin = request.reply.origin;
         if request.reply.reply(Ok(ManualReply::Captured(media))) {
@@ -458,7 +493,8 @@ impl Manual {
                     revoked,
                     storage: Mutex::new(PayloadStorage {
                         file: Some(Arc::new(prepared.file)),
-                        expires: Instant::now() + self.lifetime,
+                        expires: media.expires_at,
+                        delivery_stop: None,
                     }),
                 }),
                 attempt: None,
@@ -467,7 +503,18 @@ impl Manual {
         }
     }
 
-    fn operate(&mut self, origin: ControlOrigin, command: ManualCommand) -> ManualResult {
+    fn operate(
+        &mut self,
+        origin: ControlOrigin,
+        command: ManualCommand,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> ManualResult {
+        if stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Acquire))
+        {
+            return Err(ManualError::Stopped);
+        }
         let handle = match command {
             ManualCommand::Open(handle) | ManualCommand::BeginDelivery(handle) => handle,
             ManualCommand::Report(attempt, _) => attempt.handle,
@@ -493,6 +540,7 @@ impl Manual {
             ManualCommand::Open(_) => Ok(ManualReply::Opened(reader(None))),
             ManualCommand::BeginDelivery(_) if output.attempt.is_some() => Err(ManualError::Busy),
             ManualCommand::BeginDelivery(handle) => {
+                output.payload.storage.lock().unwrap().delivery_stop = stop;
                 output.sequence = output
                     .sequence
                     .checked_add(1)
@@ -540,6 +588,7 @@ impl Coordinator<'_> {
     pub(super) fn request_manual(
         &mut self,
         command: ManualCommand,
+        stop: Option<Arc<AtomicBool>>,
         reply: ReplyPort<ManualResult>,
     ) {
         if let Err(denial) = self.authorize_requester(reply.origin) {
@@ -550,11 +599,19 @@ impl Coordinator<'_> {
             reply.reply(Err(ManualError::Stopped));
             return;
         }
+        if self
+            .admission
+            .as_ref()
+            .is_some_and(|gate| !gate.delivery_ready())
+        {
+            reply.reply(Err(ManualError::Unavailable));
+            return;
+        }
         self.expire_manual_output();
         match command {
             ManualCommand::Capture(kind) => self.capture_manual(kind, reply),
             _ => {
-                let result = self.manual.operate(reply.origin, command);
+                let result = self.manual.operate(reply.origin, command, stop);
                 let began = matches!(&result, Ok(ManualReply::Delivery { .. }));
                 if !reply.reply(result) && began {
                     self.manual.output = None;
@@ -571,7 +628,7 @@ impl Coordinator<'_> {
         let mut session = None;
         let mut requested_ns = 0;
         let mut camera = None;
-        if self.core.status().desired == DesiredState::Armed {
+        if self.core.surveillance_admitted() && self.core.status().desired == DesiredState::Armed {
             let Some(media) = self
                 .media
                 .as_ref()

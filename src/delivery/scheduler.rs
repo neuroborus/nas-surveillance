@@ -4,8 +4,8 @@ use super::{
 use crate::{
     orchestrator::RouteId,
     storage::{
-        AdmissionPass, FileCandidate, IncidentId, Maintenance, MediaError, MediaJobId,
-        MediaStorage, PendingSource, StorageError,
+        AdmissionPass, FileCandidate, IncidentId, LOCK_WAIT, Maintenance, MediaError, MediaJobId,
+        MediaProducer, MediaStorage, PendingSource, StorageError,
     },
 };
 use std::{
@@ -18,9 +18,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+const WRITER_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const STORAGE_POLL: Duration = Duration::from_secs(1);
 const SETTLE_RETRY: Duration = Duration::from_millis(20);
-const SHUTDOWN_RECEIPT_GRACE: Duration = Duration::from_secs(1);
+const WATCH_POLL: Duration = Duration::from_millis(20);
+const SHUTDOWN_SETTLEMENT_GRACE: Duration = Duration::from_secs(1);
 
 pub struct PreparedPart<P> {
     pub source: SourceSpan,
@@ -28,13 +30,13 @@ pub struct PreparedPart<P> {
     pub payload: P,
 }
 
-/// A manifest ordinal is a preparation coordinate. Only a sealed description
-/// carries a stable transfer identity.
+/// Describe the next ordinal using the previous committed span, or prepare
+/// the same part described by a sealed manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartRequest {
     Describe {
-        job: MediaJobId,
         ordinal: u64,
+        previous: Option<SourceSpan>,
     },
     Regenerate {
         part: TransferPartId,
@@ -52,6 +54,19 @@ pub trait PayloadIo {
 pub struct PreparedReader<P> {
     payload: P,
     operation: Arc<Operation>,
+}
+
+impl<P> Dispatch<PreparedReader<P>> {
+    /// Access the adapter's immutable payload metadata during dispatch.
+    pub fn prepared_payload(&self) -> &P {
+        &self.payload.get_ref().payload
+    }
+
+    /// Bind the reader for its sole dispatch. The caller cancels this
+    /// operation when the exchange stops and joins the borrowed reader.
+    pub(crate) fn bind_send_reader(&mut self, operation: Arc<Operation>) {
+        self.payload.get_mut().operation = operation;
+    }
 }
 
 impl<P: PayloadIo> Read for PreparedReader<P> {
@@ -77,6 +92,25 @@ pub trait DeliveryAdapter: Send + Sync + 'static {
     /// An exclusively owned immutable reader. Keep at most one prepared
     /// payload per call, within the supplied byte ceiling.
     type Payload: PayloadIo;
+
+    /// Consult local verification state when selecting work and retry times.
+    fn route_verified(&self, _route: RouteId) -> bool {
+        true
+    }
+
+    /// Bind any adapter-specific route verification before opening a source
+    /// or sending a notice. Storage independently enforces the allowlist.
+    /// Media admission calls this under the storage lock, so it must only
+    /// inspect and bind local verification state.
+    fn bind_route(&self, _route: RouteId, _operation: &Arc<Operation>) -> bool {
+        true
+    }
+
+    /// Check the proof bound to this attempt. An on-time receipt may be
+    /// settled after the attempt deadline while its route proof is current.
+    fn route_bound(&self, _route: RouteId, _operation: &Operation) -> bool {
+        true
+    }
 
     fn prepare(
         &self,
@@ -135,6 +169,9 @@ impl PreviewFailure {
 
 pub enum NoticeOutcome {
     Delivered,
+    /// The request may have been accepted. Settle without replay.
+    Ambiguous,
+    /// The request did not start or was rejected without acceptance.
     Retry,
     RateLimited(Duration),
 }
@@ -145,17 +182,38 @@ pub enum NoticeOutcome {
 pub struct Operation {
     deadline: Instant,
     media_expiry: Option<(i64, Arc<Clock>)>,
-    cancelled: Mutex<bool>,
+    cancellation: Mutex<Cancellation>,
     changed: Condvar,
+    notified: tokio::sync::Notify,
+    watch: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct Cancellation {
+    requested: bool,
+    reader: Weak<Operation>,
 }
 
 impl Operation {
-    fn new(deadline: Instant, media_expiry: Option<(i64, Arc<Clock>)>) -> Self {
+    pub(crate) fn new(deadline: Instant, media_expiry: Option<(i64, Arc<Clock>)>) -> Self {
         Self {
             deadline,
             media_expiry,
-            cancelled: Mutex::new(false),
+            cancellation: Mutex::default(),
             changed: Condvar::new(),
+            notified: tokio::sync::Notify::new(),
+            watch: None,
+        }
+    }
+
+    /// Watch an external lease or authority that cannot signal this operation.
+    pub(crate) fn watching(
+        deadline: Instant,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            watch: Some(Arc::new(cancelled)),
+            ..Self::new(deadline, None)
         }
     }
 
@@ -164,7 +222,9 @@ impl Operation {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.attempt_cancelled() || self.media_expired()
+        self.attempt_cancelled()
+            || self.media_expired()
+            || self.watch.as_ref().is_some_and(|cancelled| cancelled())
     }
 
     fn attempt_cancelled(&self) -> bool {
@@ -178,10 +238,10 @@ impl Operation {
     }
 
     fn cancellation_requested(&self) -> bool {
-        *self.cancelled.lock().unwrap()
+        self.cancellation.lock().unwrap().requested
     }
 
-    pub(super) fn check(&self) -> io::Result<()> {
+    pub(crate) fn check(&self) -> io::Result<()> {
         if self.is_cancelled() {
             Err(io::ErrorKind::TimedOut.into())
         } else {
@@ -192,24 +252,65 @@ impl Operation {
     /// Wait until cancellation or deadline without polling a media reader.
     pub fn wait_cancelled(&self) {
         while !self.is_cancelled() {
-            let mut wait = self.deadline.saturating_duration_since(Instant::now());
-            if let Some((expiry, clock)) = &self.media_expiry {
-                let remaining = clock().map_or(0, |now| expiry.saturating_sub(now).max(0));
-                wait = wait
-                    .min(Duration::from_millis(remaining as u64))
-                    .min(STORAGE_POLL);
-            }
+            let wait = self.wait_bound();
             drop(
                 self.changed
-                    .wait_timeout_while(self.cancelled.lock().unwrap(), wait, |value| !*value)
+                    .wait_timeout_while(self.cancellation.lock().unwrap(), wait, |state| {
+                        !state.requested
+                    })
                     .unwrap(),
             );
         }
     }
 
-    fn cancel(&self) {
-        *self.cancelled.lock().unwrap() = true;
+    pub(crate) async fn cancelled(&self) {
+        loop {
+            let notified = self.notified.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            let _ = tokio::time::timeout(self.wait_bound(), notified).await;
+        }
+    }
+
+    fn wait_bound(&self) -> Duration {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if self.watch.is_some() {
+            return remaining.min(WATCH_POLL);
+        }
+        match &self.media_expiry {
+            Some((expiry, clock)) => remaining
+                .min(Duration::from_millis(
+                    clock().map_or(0, |now| expiry.saturating_sub(now).max(0)) as u64,
+                ))
+                .min(STORAGE_POLL),
+            None => remaining,
+        }
+    }
+
+    /// A send can stop its active read after an early response without
+    /// cancelling the scheduler's attempt or discarding a valid rejection.
+    pub(crate) fn send_reader_operation(&self) -> Arc<Self> {
+        let reader = Arc::new(Self {
+            watch: self.watch.clone(),
+            ..Self::new(self.deadline, self.media_expiry.clone())
+        });
+        let mut state = self.cancellation.lock().unwrap();
+        if state.requested {
+            reader.cancel();
+        }
+        state.reader = Arc::downgrade(&reader);
+        reader
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut state = self.cancellation.lock().unwrap();
+        state.requested = true;
+        if let Some(reader) = state.reader.upgrade() {
+            reader.cancel();
+        }
         self.changed.notify_all();
+        self.notified.notify_waiters();
     }
 }
 
@@ -217,6 +318,7 @@ impl Operation {
 pub(crate) struct DeliverySignal {
     state: Mutex<SignalState>,
     changed: Condvar,
+    capacity_released: AtomicBool,
 }
 
 #[derive(Default)]
@@ -230,6 +332,11 @@ impl DeliverySignal {
     pub(crate) fn wake(&self) {
         self.state.lock().unwrap().wake = true;
         self.changed.notify_one();
+    }
+
+    pub(crate) fn capacity_released(&self) {
+        self.capacity_released.store(true, Ordering::Release);
+        self.wake();
     }
 
     fn register(&self, route: RouteId, operation: &Arc<Operation>) {
@@ -255,7 +362,7 @@ impl DeliverySignal {
         let mut state = self.state.lock().unwrap();
         state
             .shutdown_deadline
-            .get_or_insert_with(|| Instant::now() + SHUTDOWN_RECEIPT_GRACE);
+            .get_or_insert_with(|| Instant::now() + SHUTDOWN_SETTLEMENT_GRACE);
         for (_, operation) in &state.operations {
             if let Some(operation) = operation.upgrade() {
                 operation.cancel();
@@ -279,12 +386,12 @@ impl DeliverySignal {
         self.state.lock().unwrap().shutdown_deadline.is_some()
     }
 
-    fn retry_settlement(&self, preserve_receipt: bool) -> bool {
+    fn retry_settlement(&self, during_shutdown: bool) -> bool {
         self.state
             .lock()
             .unwrap()
             .shutdown_deadline
-            .is_none_or(|deadline| preserve_receipt && Instant::now() < deadline)
+            .is_none_or(|deadline| during_shutdown && Instant::now() < deadline)
     }
 }
 
@@ -314,9 +421,14 @@ pub(crate) enum Checkpoint {
     BeforeManifest,
     BeforeDispatch,
     BeforeReceipt,
+    AfterCommitDecision,
     ReceiptBusy,
     AfterMarker,
+    BeforeNoticeBind,
     BeforeNotice,
+    AfterNoticeDispatch,
+    AfterNoticeOutcome,
+    NoticeRetryBusy,
     Busy,
 }
 
@@ -344,6 +456,7 @@ struct Worker {
 }
 
 struct FileWorker {
+    writer_round_end: bool,
     done: Arc<AtomicBool>,
     thread: JoinHandle<Result<(), MediaError>>,
 }
@@ -359,6 +472,7 @@ pub struct DeliveryLoop<A> {
     file_worker: Option<FileWorker>,
     maintenance_next: usize,
     maintenance_db_next: usize,
+    writer_retry_after: Option<Instant>,
     maintenance_pending: [bool; Maintenance::ALL.len()],
     preview_selection: Option<AdmissionPass>,
     archive_selection: Option<AdmissionPass>,
@@ -377,7 +491,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         clock: impl Fn() -> Result<i64, MediaError> + Send + Sync + 'static,
     ) -> Result<Self, MediaError> {
         let signal = Arc::new(DeliverySignal::default());
-        let (archive_workers, attempt_timeout) = lock(&storage)?.attach_delivery(&signal)?;
+        let (archive_workers, attempt_timeout) = MediaStorage::attach_delivery(&storage, &signal)?;
         Ok(Self {
             context: Arc::new(WorkerContext {
                 adapter,
@@ -393,6 +507,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             file_worker: None,
             maintenance_next: 0,
             maintenance_db_next: 0,
+            writer_retry_after: None,
             maintenance_pending: [true; Maintenance::ALL.len()],
             preview_selection: None,
             archive_selection: None,
@@ -450,7 +565,11 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
                     worker.operation.cancel();
                 }
             }
-            (more, store.next_delivery_wake(now)?)
+            (
+                more,
+                store
+                    .next_delivery_wake(now, |route| self.context.adapter.route_verified(route))?,
+            )
         };
 
         let previews = self
@@ -467,6 +586,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             1,
             now,
             &mut self.preview_selection,
+            |route| self.context.adapter.route_verified(route),
         )?;
         let preview_started = match jobs.first() {
             Some(&job) => self.start_media(Work::Preview(job), job)?,
@@ -489,7 +609,10 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         Ok(if more || more_previews || more_archives {
             Duration::ZERO
         } else {
-            [storage_wait, deadline_wait]
+            let writer_wait = self
+                .writer_retry_after
+                .and_then(|retry| retry.checked_duration_since(Instant::now()));
+            [storage_wait, deadline_wait, writer_wait]
                 .into_iter()
                 .flatten()
                 .fold(STORAGE_POLL, Duration::min)
@@ -498,8 +621,24 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
 
     fn maintain(&mut self, store: &mut MediaStorage, now: i64) -> Result<bool, MediaError> {
         let count = Maintenance::ALL.len();
+        if self
+            .context
+            .signal
+            .capacity_released
+            .swap(false, Ordering::AcqRel)
+        {
+            self.writer_retry_after = None;
+        }
+        let writers_due = store.writer_retries_enabled()
+            && self
+                .writer_retry_after
+                .is_none_or(|retry| Instant::now() >= retry);
+        let eligible = |index: usize, file_busy: bool| {
+            let category = Maintenance::ALL[index];
+            (!file_busy || !category.uses_files())
+                && (!matches!(category, Maintenance::Writers) || writers_due)
+        };
         let file_busy = self.file_worker.is_some();
-        let eligible = |index: usize| !file_busy || !Maintenance::ALL[index].uses_files();
         let cursor = if file_busy {
             &mut self.maintenance_db_next
         } else {
@@ -507,24 +646,28 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         };
         let next = (0..count)
             .map(|offset| (*cursor + offset) % count)
-            .find(|&index| self.maintenance_pending[index] && eligible(index));
+            .find(|&index| self.maintenance_pending[index] && eligible(index, file_busy));
         if let Some(index) = next {
-            let (more, files) = store.delivery_maintenance(Maintenance::ALL[index], now)?;
+            let category = Maintenance::ALL[index];
+            let (more, files) = store.delivery_maintenance(category, now)?;
             self.maintenance_pending[index] = more;
+            let writer_round_end = matches!(category, Maintenance::Writers) && !more;
             *cursor = (index + 1) % count;
             if !files.is_empty() {
                 // Database-only turns must not move the cursor past file work.
                 self.maintenance_db_next = *cursor;
-                self.start_file_worker(files, now)?;
+                self.start_file_worker(files, now, writer_round_end)?;
+            } else if writer_round_end {
+                self.writer_retry_after = Some(Instant::now() + WRITER_RETRY_BACKOFF);
             }
         }
-        let more = (0..count).any(|index| {
-            self.maintenance_pending[index]
-                && (self.file_worker.is_none() || !Maintenance::ALL[index].uses_files())
-        });
+        let file_busy = self.file_worker.is_some();
+        let more =
+            (0..count).any(|index| self.maintenance_pending[index] && eligible(index, file_busy));
         if !more {
             for index in (0..count).filter(|&index| {
-                self.file_worker.is_none() || !Maintenance::ALL[index].uses_files()
+                matches!(Maintenance::ALL[index], Maintenance::Writers)
+                    || eligible(index, file_busy)
             }) {
                 self.maintenance_pending[index] = true;
             }
@@ -532,7 +675,12 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         Ok(more)
     }
 
-    fn start_file_worker(&mut self, files: Vec<FileCandidate>, now: i64) -> Result<(), MediaError> {
+    fn start_file_worker(
+        &mut self,
+        files: Vec<FileCandidate>,
+        now: i64,
+        writer_round_end: bool,
+    ) -> Result<(), MediaError> {
         let storage = Arc::clone(&self.context.storage);
         let signal = Arc::clone(&self.context.signal);
         let done = Arc::new(AtomicBool::new(false));
@@ -544,22 +692,13 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
                     signal: &signal,
                     done: &completion,
                 };
-                for candidate in files {
-                    if signal.stopped() {
-                        break;
-                    }
-                    let file = lock(&storage)?.prepare_maintenance_file(candidate, now);
-                    if let Some(file) = file {
-                        let result = file.run();
-                        let cleanup = lock(&storage)?.finish_maintenance_file(&file, result);
-                        if let Some(cleanup) = cleanup {
-                            cleanup.run()?;
-                        }
-                    }
-                }
-                Ok(())
+                MediaProducer::new(&storage).run_maintenance_files(files, now, || signal.stopped())
             })?;
-        self.file_worker = Some(FileWorker { done, thread });
+        self.file_worker = Some(FileWorker {
+            writer_round_end,
+            done,
+            thread,
+        });
         Ok(())
     }
 
@@ -573,7 +712,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             {
                 None
             } else {
-                store.select_notice(now)?
+                store.select_notice(now, |route| self.context.adapter.route_verified(route))?
             };
             let running = self
                 .workers
@@ -588,15 +727,17 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
                     media_slots,
                     now,
                     &mut self.archive_selection,
+                    |route| self.context.adapter.route_verified(route),
                 )?,
                 notice,
             )
         };
         let mut available = free;
         let mut notice = notice;
-        if let Some(next) = notice.filter(|_| self.notice_first) {
-            self.start_notice(next)?;
-            notice = None;
+        if self.notice_first
+            && let Some(next) = notice.take()
+            && self.start_notice(next)?
+        {
             self.notice_first = false;
             available -= 1;
         }
@@ -609,8 +750,9 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
                 self.notice_first = true;
             }
         }
-        if let Some(next) = notice.filter(|_| available > 0) {
-            self.start_notice(next)?;
+        if let Some(next) = notice.filter(|_| available > 0)
+            && self.start_notice(next)?
+        {
             self.notice_first = false;
             available -= 1;
         }
@@ -620,31 +762,46 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
     fn start_media(&mut self, work: Work, job: MediaJobId) -> Result<bool, MediaError> {
         let reserved = {
             let mut store = lock(&self.context.storage)?;
-            store.reserve_delivery(job, (self.context.clock)()?)
+            store.reserve_delivery(
+                job,
+                (self.context.clock)()?,
+                |route, deadline, expires_at| {
+                    let operation = Arc::new(Operation::new(
+                        deadline,
+                        Some((expires_at, Arc::clone(&self.context.clock))),
+                    ));
+                    self.context
+                        .adapter
+                        .bind_route(route, &operation)
+                        .then_some(operation)
+                },
+                |route, operation, tx| {
+                    if self.context.stopping(operation) {
+                        return Err(MediaError::Unavailable);
+                    }
+                    self.context.commit_verified(route, operation, tx)
+                },
+            )
         };
-        let pending = match reserved {
+        let (pending, operation) = match reserved {
             Ok(pending) => pending,
             Err(MediaError::Unavailable) => return Ok(false),
             Err(error) => return Err(error),
         };
-        let deadline = pending.deadline();
-        let expiry = (pending.expires_at(), Arc::clone(&self.context.clock));
         self.spawn(
             work,
             pending.route(),
-            deadline,
-            Some(expiry),
+            operation,
             move |context, operation| context.deliver(pending, operation),
-        )?;
-        Ok(true)
+        )
     }
 
-    fn start_notice(&mut self, notice: DeliveryNotice) -> Result<(), MediaError> {
+    fn start_notice(&mut self, notice: DeliveryNotice) -> Result<bool, MediaError> {
+        self.context.checkpoint_hook(Checkpoint::BeforeNoticeBind);
         self.spawn(
             Work::Notice(notice),
             notice.route,
-            Instant::now() + self.attempt_timeout,
-            None,
+            Arc::new(Operation::new(Instant::now() + self.attempt_timeout, None)),
             move |context, operation| context.notify(notice, operation),
         )
     }
@@ -653,21 +810,33 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         &mut self,
         work: Work,
         route: RouteId,
-        deadline: Instant,
-        expiry: Option<(i64, Arc<Clock>)>,
+        operation: Arc<Operation>,
         body: impl FnOnce(&WorkerContext<A>, &Arc<Operation>) -> Result<(), MediaError> + Send + 'static,
-    ) -> Result<(), MediaError> {
-        let operation = Arc::new(Operation::new(deadline, expiry));
-        // Register under the same policy lock that applies revocations.
+    ) -> Result<bool, MediaError> {
+        // Bind notices and register operations under the policy lock, so a
+        // concurrent allowlist change can always cancel admitted work.
         {
             let store = lock(&self.context.storage)?;
+            let authorized = store.notice_authorized(route);
+            match work {
+                Work::Notice(_) => {
+                    if !authorized || !self.context.adapter.bind_route(route, &operation) {
+                        return Ok(false);
+                    }
+                }
+                Work::Preview(job) | Work::Archive(job) => {
+                    if !authorized || store.delivery_terminal(job)? {
+                        // The attempt already exists. The worker must settle it.
+                        operation.cancel();
+                    }
+                }
+            }
             self.context.signal.register(route, &operation);
-            let terminal = match work {
-                Work::Preview(job) | Work::Archive(job) => store.delivery_terminal(job)?,
-                Work::Notice(_) => false,
-            };
-            if terminal || !store.notice_authorized(route) || self.context.signal.stopped() {
+            if self.context.signal.stopped() {
                 operation.cancel();
+            }
+            if matches!(work, Work::Notice(_)) && operation.is_cancelled() {
+                return Ok(false);
             }
         }
         let done = Arc::new(AtomicBool::new(false));
@@ -689,7 +858,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             done,
             thread,
         });
-        Ok(())
+        Ok(true)
     }
 
     fn reap(&mut self) -> Result<(), MediaError> {
@@ -719,7 +888,13 @@ impl<A> DeliveryLoop<A> {
 
     fn join_file_worker(&mut self) -> Result<(), MediaError> {
         match self.file_worker.take() {
-            Some(worker) => worker.thread.join().unwrap_or(Err(MediaError::Unavailable)),
+            Some(worker) => {
+                let result = worker.thread.join().unwrap_or(Err(MediaError::Unavailable));
+                if worker.writer_round_end {
+                    self.writer_retry_after = Some(Instant::now() + WRITER_RETRY_BACKOFF);
+                }
+                result
+            }
             None => Ok(()),
         }
     }
@@ -757,6 +932,9 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
         pending: PendingSource,
         operation: &Arc<Operation>,
     ) -> Result<(), MediaError> {
+        if !self.route_current(pending.route(), operation) {
+            operation.cancel();
+        }
         let (mut prep, opened) = pending.open(Some(operation));
         if opened != Ok(true) {
             let now = (self.clock)()?;
@@ -765,7 +943,7 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
                     Err(MediaError::File) => Ok(()),
                     result => result,
                 },
-                false,
+                None,
             );
         }
         let Some(payload) = self.prepare(&mut prep, operation)? else {
@@ -781,8 +959,9 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
         // Serialize the send-start decision with policy and storage changes.
         self.checkpoint_hook(Checkpoint::AfterMarker);
         let mut dispatch = prep.take_dispatch(payload)?;
+        let route = dispatch.route();
         let started = self.checkpoint(operation, |store, now| {
-            if store.delivery_can_start(&dispatch, now)? {
+            if self.route_current(route, operation) && store.delivery_can_start(&dispatch, now)? {
                 Ok(())
             } else {
                 Err(MediaError::Unavailable)
@@ -792,7 +971,7 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
             let now = (self.clock)()?;
             return self.settle(
                 |store| store.finish_unstarted_dispatch(&dispatch, now),
-                false,
+                None,
             );
         }
         let outcome = self.adapter.send(&mut dispatch, operation);
@@ -807,7 +986,7 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
             .media_expiry
             .as_ref()
             .is_some_and(|(expiry, _)| now >= *expiry);
-        let outcome = if !matches!(outcome, SendOutcome::NotStarted)
+        let outcome = if !matches!(outcome, SendOutcome::NotStarted | SendOutcome::Rejected)
             && (operation.cancellation_requested() || (media_expired && accepted))
         {
             SendOutcome::Ambiguous
@@ -815,9 +994,19 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
             outcome
         };
         let completion = dispatch.complete(outcome, now);
-        let preserve_receipt = matches!(completion.outcome, Some(SendOutcome::Accepted(_)));
+        let receipt_busy = matches!(completion.outcome, Some(SendOutcome::Accepted(_)))
+            .then_some(Checkpoint::ReceiptBusy);
         self.checkpoint_hook(Checkpoint::BeforeReceipt);
-        self.settle(|store| store.finish_delivery(&completion), preserve_receipt)
+        self.settle(
+            |store| {
+                let current =
+                    store.notice_authorized(route) && self.route_current(route, operation);
+                store.finish_delivery_checked(&completion, current, |tx| {
+                    self.commit_verified(route, operation, tx)
+                })
+            },
+            receipt_busy,
+        )
     }
 
     fn checkpoint_hook(&self, _stage: Checkpoint) {
@@ -829,7 +1018,7 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
 
     fn fail_preparation(&self, prep: &super::Preparation) -> Result<(), MediaError> {
         let now = (self.clock)()?;
-        self.settle(|store| store.fail_delivery_preparation(prep, now), false)
+        self.settle(|store| store.fail_delivery_preparation(prep, now), None)
     }
 
     // Retry a checkpoint without reopening the source or regenerating the payload.
@@ -869,8 +1058,8 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
             let request = match next {
                 Some((part, expected)) => PartRequest::Regenerate { part, expected },
                 None => PartRequest::Describe {
-                    job: prep.target.job,
                     ordinal: prep.manifest_next,
+                    previous: prep.manifest_previous,
                 },
             };
             let max = prep.video_max_bytes();
@@ -911,25 +1100,66 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
 
     fn notify(&self, notice: DeliveryNotice, operation: &Operation) -> Result<(), MediaError> {
         self.checkpoint_hook(Checkpoint::BeforeNotice);
-        let started = {
-            let store = lock(&self.storage)?;
-            store.notice_authorized(notice.route) && !self.stopping(operation)
-        };
-        if !started || self.stopping(operation) {
+        let dispatched_notice = Arc::new(notice);
+        let dispatched = self.checkpoint(operation, |store, now| {
+            store.dispatch_notice(&dispatched_notice, now, |tx| {
+                if self.stopping(operation) {
+                    return Err(MediaError::Unavailable);
+                }
+                self.commit_verified(notice.route, operation, tx)
+            })
+        })?;
+        if !dispatched {
             return Ok(());
         }
-        let outcome = self.adapter.notify(notice, operation);
-        let cancelled = self.stopping(operation);
-        let now = (self.clock)()?;
-        let retry = match outcome {
-            NoticeOutcome::Delivered if !cancelled => None,
-            NoticeOutcome::RateLimited(delay) if !cancelled => Some((now, delay)),
-            _ => Some((now, Duration::ZERO)),
+        self.checkpoint_hook(Checkpoint::AfterNoticeDispatch);
+        let outcome = if self.stopping(operation) {
+            NoticeOutcome::Retry
+        } else {
+            self.adapter.notify(notice, operation)
         };
-        self.settle(
-            |store| store.finish_notice(notice, retry).map(|_| ()),
-            false,
-        )
+        self.checkpoint_hook(Checkpoint::AfterNoticeOutcome);
+        let delay = match outcome {
+            NoticeOutcome::Ambiguous | NoticeOutcome::Delivered => return Ok(()),
+            NoticeOutcome::RateLimited(delay) => delay,
+            NoticeOutcome::Retry => Duration::ZERO,
+        };
+        let now = (self.clock)()?;
+        let settled = self.settle(
+            |store| store.retry_dispatched_notice(notice, now, delay),
+            Some(Checkpoint::NoticeRetryBusy),
+        );
+        match settled {
+            // The shutdown grace elapsed. Preserve a known nonacceptance
+            // independently of the SQLite writer before releasing the owner.
+            Err(MediaError::State(StorageError::Busy)) => {
+                lock(&self.storage)?.save_notice_retry(notice, now, delay)
+            }
+            result => result,
+        }
+    }
+
+    fn route_current(&self, route: RouteId, operation: &Operation) -> bool {
+        self.adapter.route_bound(route, operation)
+    }
+
+    fn commit_verified(
+        &self,
+        route: RouteId,
+        operation: &Operation,
+        tx: rusqlite::Transaction<'_>,
+    ) -> Result<(), MediaError> {
+        // A busy commit must retry from a fresh authorization decision.
+        // Once authorized, this commit can finish independently of proof expiry.
+        tx.busy_timeout(Duration::ZERO)?;
+        let result = if self.route_current(route, operation) {
+            self.checkpoint_hook(Checkpoint::AfterCommitDecision);
+            tx.execute_batch("COMMIT").map_err(MediaError::from)
+        } else {
+            Err(MediaError::Unavailable)
+        };
+        tx.busy_timeout(LOCK_WAIT)?;
+        result
     }
 
     fn stopping(&self, operation: &Operation) -> bool {
@@ -939,7 +1169,7 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
     fn settle(
         &self,
         mut write: impl FnMut(&mut MediaStorage) -> Result<(), MediaError>,
-        preserve_receipt: bool,
+        shutdown_busy: Option<Checkpoint>,
     ) -> Result<(), MediaError> {
         loop {
             let result = {
@@ -950,10 +1180,10 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
                 // A concurrent terminal transition has invalidated the attempt.
                 Err(MediaError::Unavailable) => return Ok(()),
                 Err(MediaError::State(StorageError::Busy))
-                    if self.signal.retry_settlement(preserve_receipt) =>
+                    if self.signal.retry_settlement(shutdown_busy.is_some()) =>
                 {
-                    if preserve_receipt {
-                        self.checkpoint_hook(Checkpoint::ReceiptBusy);
+                    if let Some(stage) = shutdown_busy {
+                        self.checkpoint_hook(stage);
                     }
                     thread::sleep(SETTLE_RETRY);
                 }

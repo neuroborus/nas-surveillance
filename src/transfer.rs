@@ -3,7 +3,7 @@
 use std::{
     fmt,
     fs::File,
-    io::{self, Read},
+    io::{self, Read, SeekFrom},
     ops::Range,
     os::{
         fd::{AsRawFd, FromRawFd},
@@ -21,7 +21,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::config::{HOSTED_VIDEO_LIMIT_BYTES, MAX_RECORDING_SECONDS, Settings};
+use crate::{
+    config::{HOSTED_VIDEO_LIMIT_BYTES, MAX_RECORDING_SECONDS, Settings},
+    delivery::{
+        Operation, PartRequest, PayloadError, PayloadIo, PreparedPart, SourceKind, SourceReader,
+        SourceSpan,
+    },
+    storage::{MediaError, TransferCharge, TransferLane, TransferPlacement, TransferSpool},
+};
 
 const SOURCE_LIMIT_US: i64 = MAX_RECORDING_SECONDS as i64 * 1_000_000;
 const POLL: Duration = Duration::from_millis(5);
@@ -33,11 +40,15 @@ const QUALITY: [&str; 5] = ["23", "30", "37", "44", "51"];
 /// lifetime of this borrow and any resulting payload.
 pub struct AuthorizedSource<'a> {
     file: &'a File,
+    byte_len: Option<u64>,
 }
 
 impl<'a> AuthorizedSource<'a> {
     pub fn from_caller_lease(file: &'a File) -> Self {
-        Self { file }
+        Self {
+            file,
+            byte_len: None,
+        }
     }
 }
 
@@ -50,6 +61,7 @@ pub struct Workspace {
     files: u32,
     expires_at: Instant,
     cancellation: Cancellation,
+    charge: Option<TransferCharge>,
 }
 
 impl Workspace {
@@ -66,6 +78,20 @@ impl Workspace {
             files,
             expires_at,
             cancellation,
+            charge: None,
+        }
+    }
+
+    pub(crate) fn reserved(
+        directory: File,
+        bytes: u64,
+        expires_at: Instant,
+        cancellation: Cancellation,
+        charge: TransferCharge,
+    ) -> Self {
+        Self {
+            charge: Some(charge),
+            ..Self::new(directory, bytes, 1, expires_at, cancellation)
         }
     }
 }
@@ -122,6 +148,8 @@ pub enum ArchiveResume {
     Start,
     Unconfirmed(Part),
     Confirmed(Part),
+    /// Continue building a manifest after a description has been persisted.
+    Described(Part),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +180,8 @@ pub enum PayloadKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PayloadInfo {
     pub part: Part,
+    /// End of the source on the same presentation timeline as the part.
+    pub source_end: Duration,
     pub bytes: u64,
     pub audio: Audio,
     pub kind: PayloadKind,
@@ -191,6 +221,112 @@ impl fmt::Display for TransferError {
 
 impl std::error::Error for TransferError {}
 
+/// Prepare the scheduler's requested part from its verified source claim.
+/// The scheduler keeps the source lease until the owning payload is closed.
+pub fn prepare_delivery(
+    source: SourceReader<'_>,
+    request: PartRequest,
+    video_max_bytes: u64,
+    spool: &TransferSpool,
+) -> Result<PreparedPart<DeliveryPayload>, PayloadError> {
+    let operation = source.operation().ok_or(PayloadError::Deadline)?;
+    operation.check().map_err(|_| PayloadError::Deadline)?;
+    let id = source.job();
+    let job = u64::try_from(id.number()).map_err(|_| PayloadError::Changed)?;
+    let (lane, request) = match source.kind() {
+        SourceKind::Preview => {
+            match request {
+                PartRequest::Describe {
+                    ordinal: 0,
+                    previous: None,
+                } => {}
+                PartRequest::Regenerate { part, .. } if part.job == id && part.ordinal == 0 => {}
+                _ => return Err(PayloadError::Changed),
+            }
+            (TransferLane::Preview, Request::Clip { job })
+        }
+        SourceKind::Archive => {
+            let part = |ordinal, span: SourceSpan| {
+                Ok(Part {
+                    id: PartId {
+                        job,
+                        ordinal: u32::try_from(ordinal).map_err(|_| PayloadError::Changed)?,
+                    },
+                    interval: SourceInterval {
+                        start: Duration::from_micros(span.start),
+                        end: Duration::from_micros(span.end),
+                    },
+                })
+            };
+            let resume = match request {
+                PartRequest::Describe {
+                    ordinal: 0,
+                    previous: None,
+                } => ArchiveResume::Start,
+                PartRequest::Describe {
+                    ordinal,
+                    previous: Some(previous),
+                } if ordinal > 0 => ArchiveResume::Described(part(ordinal - 1, previous)?),
+                PartRequest::Regenerate {
+                    part: target,
+                    expected,
+                } if target.job == id => {
+                    ArchiveResume::Unconfirmed(part(target.ordinal, expected.source)?)
+                }
+                _ => return Err(PayloadError::Changed),
+            };
+            (TransferLane::Archive, Request::Archive { job, resume })
+        }
+    };
+    let ceiling = video_max_bytes.min(HOSTED_VIDEO_LIMIT_BYTES);
+    if ceiling.checked_sub(1) != Some(spool.payload_budget()) {
+        return Err(PayloadError::Admission);
+    }
+    let workspace = spool
+        .reserve(lane, operation.deadline(), Cancellation::default())
+        .map_err(|error| match error {
+            MediaError::Pressure => PayloadError::Admission,
+            _ => PayloadError::Io,
+        })?;
+    let verified = AuthorizedSource {
+        file: source.file().ok_or(PayloadError::Io)?,
+        byte_len: Some(source.byte_len()),
+    };
+    let (open, info) = prepare_open(
+        &verified,
+        workspace,
+        request,
+        ceiling,
+        &Control::Delivery(operation),
+        &mut |_| {},
+    )
+    .map_err(|error| match error {
+        TransferError::Cancelled | TransferError::TimedOut | TransferError::Expired => {
+            PayloadError::Deadline
+        }
+        TransferError::InvalidPart => PayloadError::Changed,
+        TransferError::WorkspaceLimit => PayloadError::Admission,
+        TransferError::PartDoesNotFit
+        | TransferError::RecordedIntervalDoesNotFit
+        | TransferError::WindowDoesNotFit => PayloadError::Size,
+        _ => PayloadError::Io,
+    })?
+    .ok_or(PayloadError::Changed)?;
+    let interval = info.part.interval;
+    Ok(PreparedPart {
+        source: SourceSpan {
+            start: interval.start.as_micros() as u64,
+            end: interval.end.as_micros() as u64,
+        },
+        last: interval.end == info.source_end,
+        payload: DeliveryPayload {
+            open,
+            info,
+            offset: 0,
+        },
+    })
+}
+
 /// Prepares at most one payload. None means the caller confirmed the final
 /// archive interval. Release the payload before asking for the next part.
 pub fn prepare<'a>(
@@ -200,12 +336,43 @@ pub fn prepare<'a>(
     request: Request,
     mut progress: impl FnMut(Progress),
 ) -> Result<Option<Payload<'a>>, TransferError> {
-    let control = Control {
-        cancellation: workspace.cancellation.clone(),
-        expiry: workspace.expires_at,
+    let cancellation = workspace.cancellation.clone();
+    let expiry = workspace.expires_at;
+    let control = Control::Standalone {
+        cancellation: &cancellation,
+        expiry,
         timeout: Instant::now()
             + Duration::from_secs(settings.delivery().attempt_timeout_seconds.into()),
     };
+    let ceiling = settings
+        .delivery()
+        .video_max_bytes
+        .min(HOSTED_VIDEO_LIMIT_BYTES);
+    let Some((open, info)) = prepare_open(
+        &source,
+        workspace,
+        request,
+        ceiling,
+        &control,
+        &mut progress,
+    )?
+    else {
+        return Ok(None);
+    };
+    let payload = Payload::new(open, info, source, cancellation.clone(), expiry)?;
+    progress(Progress::Ready(info));
+    control.check()?;
+    Ok(Some(payload))
+}
+
+fn prepare_open(
+    source: &AuthorizedSource<'_>,
+    workspace: Workspace,
+    request: Request,
+    ceiling: u64,
+    control: &Control<'_>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Option<(OpenPayload, PayloadInfo)>, TransferError> {
     control.check()?;
     let directory = lock_workspace(&workspace.directory)?;
     let metadata = source
@@ -215,6 +382,7 @@ pub fn prepare<'a>(
     // SAFETY: F_GETFL only inspects the open descriptor.
     let flags = unsafe { libc::fcntl(source.file.as_raw_fd(), libc::F_GETFL) };
     if !metadata.is_file()
+        || source.byte_len.is_some_and(|bytes| bytes != metadata.len())
         || flags == -1
         || flags & libc::O_PATH != 0
         || flags & libc::O_ACCMODE == libc::O_WRONLY
@@ -222,13 +390,10 @@ pub fn prepare<'a>(
         return Err(TransferError::SourceFile);
     }
     let source_file = reopen(source.file).map_err(|_| TransferError::SourceFile)?;
+    control.check()?;
 
-    let ceiling = settings
-        .delivery()
-        .video_max_bytes
-        .min(HOSTED_VIDEO_LIMIT_BYTES);
     progress(Progress::Inspecting);
-    let media = probe(&source_file, &control)?;
+    let media = probe(&source_file, &directory, control)?;
     let can_borrow = media.deliverable(metadata.len(), ceiling);
     let limit = workspace.bytes.min(ceiling - 1);
     let planning_limit = if can_borrow { metadata.len() } else { limit };
@@ -241,9 +406,12 @@ pub fn prepare<'a>(
         flexible,
         failure,
     } = selection;
-    let (file, info) = if span == media.span && can_borrow {
+    let (candidate, info) = if span == media.span && can_borrow {
         (
-            source_file,
+            Candidate {
+                file: source_file,
+                placement: None,
+            },
             media.info(id, span, metadata.len(), PayloadKind::Original),
         )
     } else {
@@ -251,15 +419,16 @@ pub fn prepare<'a>(
             return Err(TransferError::WorkspaceLimit);
         }
         let mut work = Preparation {
-            control: &control,
+            control,
             source: &source_file,
             media: &media,
             directory: &directory,
+            charge: workspace.charge.as_ref(),
             limit,
             ceiling,
             id,
             output_limited: false,
-            progress: &mut progress,
+            progress,
         };
         match work.part(span, flexible)? {
             Some(part) => part,
@@ -273,10 +442,14 @@ pub fn prepare<'a>(
         }
     };
     control.check()?;
-    let payload = Payload::new(file, directory, info, source, workspace)?;
-    progress(Progress::Ready(info));
-    control.check()?;
-    Ok(Some(payload))
+    Ok(Some((
+        OpenPayload {
+            candidate,
+            _directory: directory,
+            _charge: workspace.charge,
+        },
+        info,
+    )))
 }
 
 fn reopen(file: &File) -> io::Result<File> {
@@ -318,27 +491,79 @@ struct LeaseState {
 }
 
 struct OpenPayload {
-    file: File,
+    // Drop both descriptors before releasing the storage reservation.
+    candidate: Candidate,
     _directory: File,
+    _charge: Option<TransferCharge>,
+}
+
+/// An owned descriptor and reservation, read only within the selected length.
+/// The scheduler supplies the same operation on every read and seek.
+pub struct DeliveryPayload {
+    open: OpenPayload,
+    info: PayloadInfo,
+    offset: u64,
+}
+
+impl DeliveryPayload {
+    pub fn info(&self) -> PayloadInfo {
+        self.info
+    }
+}
+
+impl PayloadIo for DeliveryPayload {
+    fn read(&mut self, buf: &mut [u8], operation: &Operation) -> io::Result<usize> {
+        operation.check()?;
+        let len = (buf.len() as u64).min(self.info.bytes - self.offset) as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        let result = self
+            .open
+            .candidate
+            .file
+            .read_at(&mut buf[..len], self.offset);
+        operation.check()?;
+        let count = result?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.offset += count as u64;
+        Ok(count)
+    }
+
+    fn seek(&mut self, position: SeekFrom, operation: &Operation) -> io::Result<u64> {
+        operation.check()?;
+        let offset = match position {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(delta) => self.offset.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.info.bytes.checked_add_signed(delta),
+        }
+        .filter(|&offset| offset <= self.info.bytes)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        self.offset = offset;
+        Ok(offset)
+    }
+}
+
+struct Candidate {
+    // Remove the allocation credit before closing the descriptor.
+    placement: Option<TransferPlacement>,
+    file: File,
 }
 
 impl<'a> Payload<'a> {
     fn new(
-        file: File,
-        directory: File,
+        open: OpenPayload,
         info: PayloadInfo,
         source: AuthorizedSource<'a>,
-        workspace: Workspace,
+        cancellation: Cancellation,
+        expiry: Instant,
     ) -> Result<Self, TransferError> {
         let state = Arc::new(LeaseState {
-            open: Mutex::new(Some(OpenPayload {
-                file,
-                _directory: directory,
-            })),
+            open: Mutex::new(Some(open)),
             released: AtomicBool::new(false),
         });
-        let expiry = workspace.expires_at;
-        let cancellation = workspace.cancellation;
         let monitor_state = Arc::clone(&state);
         let monitor_cancel = cancellation.clone();
         let monitor = thread::Builder::new()
@@ -420,7 +645,7 @@ impl PayloadReader<'_> {
         self.cancellation.check(self.expiry)?;
         let open = self.state.open.lock().unwrap();
         self.cancellation.check(self.expiry)?;
-        let file = &open.as_ref().ok_or(TransferError::ToolIo)?.file;
+        let file = &open.as_ref().ok_or(TransferError::ToolIo)?.candidate.file;
         let count = read(file, self.offset);
         self.cancellation.check(self.expiry)?;
         let count = count.map_err(|_| TransferError::ToolIo)?;
@@ -436,17 +661,32 @@ impl Read for PayloadReader<'_> {
     }
 }
 
-struct Control {
-    cancellation: Cancellation,
-    expiry: Instant,
-    timeout: Instant,
+enum Control<'a> {
+    Standalone {
+        cancellation: &'a Cancellation,
+        expiry: Instant,
+        timeout: Instant,
+    },
+    Delivery(&'a Operation),
 }
 
-impl Control {
+impl Control<'_> {
     fn check(&self) -> Result<(), TransferError> {
-        self.cancellation.check(self.expiry)?;
-        if Instant::now() >= self.timeout {
-            return Err(TransferError::TimedOut);
+        match *self {
+            Self::Standalone {
+                cancellation,
+                expiry,
+                timeout,
+            } => {
+                cancellation.check(expiry)?;
+                if Instant::now() >= timeout {
+                    return Err(TransferError::TimedOut);
+                }
+            }
+            Self::Delivery(operation) if operation.is_cancelled() => {
+                return Err(TransferError::Cancelled);
+            }
+            Self::Delivery(_) => {}
         }
         Ok(())
     }
@@ -572,6 +812,7 @@ impl Media {
                 id,
                 interval: span.as_source_interval(self.span.start),
             },
+            source_end: Duration::from_micros(self.span.length() as u64),
             bytes,
             audio: if self.audio_in(span).next().is_some() {
                 Audio::Aac
@@ -618,7 +859,10 @@ fn select(
     };
     let mut id = PartId { job, ordinal: 0 };
     let mut start = media.span.start;
-    if let ArchiveResume::Unconfirmed(part) | ArchiveResume::Confirmed(part) = resume {
+    if let ArchiveResume::Unconfirmed(part)
+    | ArchiveResume::Confirmed(part)
+    | ArchiveResume::Described(part) = resume
+    {
         let invalid = TransferError::InvalidPart;
         let absolute = |value: Duration| {
             let micros = i64::try_from(value.as_micros()).map_err(|_| invalid)?;
@@ -683,10 +927,11 @@ fn select(
 }
 
 struct Preparation<'a, 'b> {
-    control: &'a Control,
+    control: &'a Control<'a>,
     source: &'a File,
     media: &'a Media,
     directory: &'a File,
+    charge: Option<&'a TransferCharge>,
     limit: u64,
     ceiling: u64,
     id: PartId,
@@ -699,7 +944,7 @@ impl Preparation<'_, '_> {
         &mut self,
         mut span: Span,
         flexible: bool,
-    ) -> Result<Option<(File, PayloadInfo)>, TransferError> {
+    ) -> Result<Option<(Candidate, PayloadInfo)>, TransferError> {
         for _ in 0..4 {
             let at_keyframe = self
                 .media
@@ -753,7 +998,7 @@ impl Preparation<'_, '_> {
         &mut self,
         span: Span,
         quality: Option<&str>,
-    ) -> Result<Option<(File, PayloadInfo)>, TransferError> {
+    ) -> Result<Option<(Candidate, PayloadInfo)>, TransferError> {
         let kind = if quality.is_some() {
             PayloadKind::Reencoded
         } else {
@@ -762,7 +1007,14 @@ impl Preparation<'_, '_> {
         (self.progress)(Progress::Preparing { id: self.id, kind });
         self.control.check()?;
         let file = temporary_file(self.directory)?;
-        let mut command = media_command("ffmpeg", self.source)?;
+        let placement = self
+            .charge
+            .map(TransferCharge::track)
+            .transpose()
+            .map_err(|_| TransferError::Workspace)?;
+        let output = Candidate { file, placement };
+        let file = &output.file;
+        let mut command = media_command("ffmpeg", self.source, self.directory)?;
         command.args([
             "-nostdin",
             "-xerror",
@@ -856,8 +1108,12 @@ impl Preparation<'_, '_> {
                 Ok(())
             });
         }
-        let written = run_tool(command, self.control, None)?;
-        let bytes = file.metadata().map_err(|_| TransferError::ToolIo)?.len();
+        let written = run_tool(command, self.control, None, Some(&output))?;
+        let metadata = file.metadata().map_err(|_| TransferError::ToolIo)?;
+        if let Some(placement) = &output.placement {
+            placement.observe(&metadata);
+        }
+        let bytes = metadata.len();
         if bytes > limit || (!written && bytes == limit) {
             self.output_limited = true;
             (self.progress)(Progress::OutputLimit { id: self.id });
@@ -867,7 +1123,7 @@ impl Preparation<'_, '_> {
         if !written || bytes == 0 {
             return Ok(None);
         }
-        let candidate = match probe(&file, self.control) {
+        let candidate = match probe(file, self.directory, self.control) {
             Ok(candidate) => candidate,
             Err(TransferError::MalformedMedia | TransferError::UnsupportedMedia) => {
                 return Ok(None);
@@ -879,7 +1135,7 @@ impl Preparation<'_, '_> {
         {
             return Ok(None);
         }
-        Ok(Some((file, self.media.info(self.id, span, bytes, kind))))
+        Ok(Some((output, self.media.info(self.id, span, bytes, kind))))
     }
 }
 
@@ -964,7 +1220,7 @@ fn same_span(actual: Span, expected: Span, tolerance: i64) -> bool {
         && (actual.end - expected.end).abs() <= tolerance
 }
 
-fn media_command(program: &str, input: &File) -> Result<Command, TransferError> {
+fn media_command(program: &str, input: &File, directory: &File) -> Result<Command, TransferError> {
     let mut command = Command::new(program);
     command.env_clear().env("LC_ALL", "C");
     command.args([
@@ -993,7 +1249,22 @@ fn media_command(program: &str, input: &File) -> Result<Command, TransferError> 
         "2",
     ]);
     command.stdin(reopen(input).map_err(|_| TransferError::ToolIo)?);
+    inherit_workspace_lock(&mut command, directory);
     Ok(command)
+}
+
+fn inherit_workspace_lock(command: &mut Command, directory: &File) {
+    let fd = directory.as_raw_fd();
+    // SAFETY: fcntl is async-signal-safe and the caller keeps the locked
+    // directory open through spawn. Only the child's descriptor flags change.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 struct Running(Child);
@@ -1011,6 +1282,7 @@ fn run_tool(
     mut command: Command,
     control: &Control,
     mut line: Option<&mut ProbeLine<'_>>,
+    output: Option<&Candidate>,
 ) -> Result<bool, TransferError> {
     control.check()?;
     command.stderr(Stdio::piped());
@@ -1039,8 +1311,18 @@ fn run_tool(
     let mut buffer = [0; 8192];
     let mut pending = Vec::new();
     let mut diagnostics = false;
+    let mut next_observation = Instant::now();
     loop {
         control.check()?;
+        if let Some(output) = output
+            && let Some(placement) = &output.placement
+            && Instant::now() >= next_observation
+        {
+            if let Ok(metadata) = output.file.metadata() {
+                placement.observe(&metadata);
+            }
+            next_observation = Instant::now() + Duration::from_millis(50);
+        }
         let mut active = false;
         if let Some(pipe) = &mut stdout {
             match read_pipe(pipe, &mut buffer)? {
@@ -1102,9 +1384,9 @@ fn read_pipe(pipe: &mut impl Read, buffer: &mut [u8]) -> Result<Option<usize>, T
     }
 }
 
-fn probe(file: &File, control: &Control) -> Result<Media, TransferError> {
+fn probe(file: &File, directory: &File, control: &Control) -> Result<Media, TransferError> {
     inspect_container(file, control)?;
-    let mut command = media_command("ffprobe", file)?;
+    let mut command = media_command("ffprobe", file, directory)?;
     command.args([
         "-show_entries",
         "stream=codec_name,codec_type,start_time,duration,sample_rate,channels,width,height:stream_disposition=attached_pic:format_tags=major_brand",
@@ -1175,6 +1457,7 @@ fn probe(file: &File, control: &Control) -> Result<Media, TransferError> {
             }
             Ok(())
         }),
+        None,
     )?;
     if !success {
         return Err(TransferError::MalformedMedia);
@@ -1189,7 +1472,7 @@ fn probe(file: &File, control: &Control) -> Result<Media, TransferError> {
     if span.length() > SOURCE_LIMIT_US {
         return Err(TransferError::UnsupportedMedia);
     }
-    let frames = decode(file, control, &video, audio.as_mut())?;
+    let frames = decode(file, directory, control, &video, audio.as_mut())?;
     Ok(Media {
         span,
         video,
@@ -1200,11 +1483,12 @@ fn probe(file: &File, control: &Control) -> Result<Media, TransferError> {
 
 fn decode(
     file: &File,
+    directory: &File,
     control: &Control,
     video: &Stream,
     mut audio: Option<&mut AudioStream>,
 ) -> Result<Vec<VideoFrame>, TransferError> {
-    let mut command = media_command("ffprobe", file)?;
+    let mut command = media_command("ffprobe", file, directory)?;
     command.args([
         "-show_frames", "-show_entries",
         "frame=media_type,key_frame,best_effort_timestamp_time,pkt_duration_time,duration_time,nb_samples",
@@ -1269,6 +1553,7 @@ fn decode(
             }
             Ok(())
         }),
+        None,
     )?;
     if !success
         || frames.is_empty()
@@ -1521,7 +1806,83 @@ fn visit_boxes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::{MediaError, MediaStorage, StorageError, TransferLane};
     use std::{fs, os::unix::fs::DirBuilderExt, path::Path, sync::mpsc};
+
+    fn fixture_settings(path: &Path) -> Settings {
+        Settings::parse(
+            &include_str!("../config.example.toml")
+                .replace("/data/", &format!("{}/", path.display()))
+                .replace("control = []", "control = [{ actor = 1001, route = 2001 }]")
+                .replace("delivery_routes = []", "delivery_routes = [2001]")
+                .replace(
+                    "min_archive_free_bytes = 10000000000",
+                    "min_archive_free_bytes = 1",
+                ),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn transfer_spool_recovery_waits_for_child_with_candidate() {
+        use std::io::Write;
+
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let path = target.join(format!("transfer-child-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let settings = fixture_settings(&path);
+        drop(MediaStorage::open(&settings).unwrap());
+        let root = path.join("spool/transfer-workspaces");
+        let slot = root.join("slot-1");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&slot)
+            .unwrap();
+        let directory = lock_workspace(&File::open(&slot).unwrap()).unwrap();
+        let name = slot.join("candidate");
+        let output = File::create(&name).unwrap();
+        fs::remove_file(name).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "read -r line && printf '%s' \"$line\" >&1 && printf done >&2",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(output)
+            .stderr(Stdio::piped());
+        inherit_workspace_lock(&mut command, &directory);
+        let mut child = Running(command.spawn().unwrap());
+        drop((directory, command));
+
+        assert!(fs::read_dir(&slot).unwrap().next().is_none());
+        assert_eq!(
+            MediaStorage::open(&settings).err(),
+            Some(MediaError::State(StorageError::Busy))
+        );
+        assert!(slot.is_dir());
+        child
+            .0
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"write after reopen\n")
+            .unwrap();
+        assert!(child.0.wait().unwrap().success());
+        let mut confirmation = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut confirmation)
+            .unwrap();
+        assert_eq!(confirmation, "done");
+        drop(MediaStorage::open(&settings).unwrap());
+        assert!(!slot.exists());
+        fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn cancellation_and_expiry_wait_for_an_in_flight_read() {
@@ -1529,7 +1890,10 @@ mod tests {
         fs::create_dir_all(&target).unwrap();
         let path = target.join(format!("transfer-read-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        let directory = File::open(&path).unwrap();
+        let settings = fixture_settings(&path);
+        let storage = MediaStorage::open(&settings).unwrap();
+        let spool = storage.transfer_spool();
+        let slot = path.join("spool/transfer-workspaces/slot-0");
         let source = File::create(path.join("source")).unwrap();
         for error in [TransferError::Cancelled, TransferError::Expired] {
             let cancellation = Cancellation::default();
@@ -1539,8 +1903,11 @@ mod tests {
                 } else {
                     Duration::from_secs(5)
                 };
-            let locked = lock_workspace(&directory).unwrap();
-            let candidate = path.join("payload");
+            let workspace = spool
+                .reserve(TransferLane::Preview, expiry, cancellation.clone())
+                .unwrap();
+            let locked = lock_workspace(&workspace.directory).unwrap();
+            let candidate = slot.join("payload");
             let file = File::options()
                 .read(true)
                 .write(true)
@@ -1557,24 +1924,27 @@ mod tests {
                         end: Duration::from_secs(1),
                     },
                 },
+                source_end: Duration::from_secs(1),
                 bytes: 1,
                 audio: Audio::VideoOnly,
                 kind: PayloadKind::Reencoded,
             };
             let mut payload = Payload::new(
-                file,
-                locked,
+                OpenPayload {
+                    candidate: Candidate {
+                        file,
+                        placement: None,
+                    },
+                    _directory: locked,
+                    _charge: workspace.charge,
+                },
                 info,
                 AuthorizedSource::from_caller_lease(&source),
-                Workspace::new(
-                    directory.try_clone().unwrap(),
-                    1,
-                    1,
-                    expiry,
-                    cancellation.clone(),
-                ),
+                cancellation.clone(),
+                expiry,
             )
             .unwrap();
+            drop(workspace.directory);
 
             let state = Arc::clone(&payload.state);
             let mut queued = PayloadReader {
@@ -1605,8 +1975,14 @@ mod tests {
                 }
                 assert_eq!(queued.read_chunk(&mut [0]), Err(error));
                 assert_eq!(
-                    lock_workspace(&directory).err(),
+                    lock_workspace(&File::open(&slot).unwrap()).err(),
                     Some(TransferError::Workspace)
+                );
+                assert_eq!(
+                    spool
+                        .reserve(TransferLane::Preview, expiry, Cancellation::default())
+                        .err(),
+                    Some(MediaError::Pressure)
                 );
                 resume_tx.send(()).unwrap();
                 assert_eq!(active.join().unwrap(), Err(error));
@@ -1617,9 +1993,19 @@ mod tests {
                 assert!(Instant::now() < deadline);
                 thread::sleep(POLL);
             }
-            assert!(lock_workspace(&directory).is_ok());
+            assert!(!slot.exists());
+            drop(
+                spool
+                    .reserve(
+                        TransferLane::Preview,
+                        Instant::now() + Duration::from_secs(5),
+                        Cancellation::default(),
+                    )
+                    .unwrap(),
+            );
             assert_eq!(queued.read_chunk(&mut [0]), Err(error));
         }
+        drop((spool, storage));
         fs::remove_dir_all(path).unwrap();
     }
 }

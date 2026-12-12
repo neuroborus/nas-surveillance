@@ -1,29 +1,40 @@
 //! Nonblocking binding between verified Telegram actions and typed service control.
 
+mod manual;
+
+pub use manual::ManualShutdown;
+
 use std::{
     collections::VecDeque,
-    sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
+    io,
+    sync::{
+        Arc,
+        mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
+    },
     task::Poll,
     time::Instant,
 };
 
 use crate::{
     camera::{Source, TrackState},
+    delivery::Operation,
     orchestrator::{
         ActualState, Command, ControlOrigin, DesiredState, MediaFailure, RecordingWriteError,
         RouteId,
     },
     service::{
-        Admission, Control, EventCommand, EventError, EventMediaKind, EventReply, EventSummary,
-        ManualCommand, ManualError, ManualKind, ManualMedia, ManualReply, Notice, Pressure,
-        RecordingStatus, Reply, RequestTicket, ServiceStatus,
+        Admission, AutomaticNotice, Control, EventCommand, EventError, EventMediaKind, EventReply,
+        EventSummary, ManualCommand, ManualError, ManualKind, ManualMedia, ManualReply, Notice,
+        NoticeHandoff, Pressure, RecordingStatus, Reply, RequestTicket, ServiceStatus,
     },
-    storage::Incident,
+    storage::{Incident, PolicyObserver},
 };
 
 use super::{
-    Error, InlineButton,
+    BotClient, Error, Failure, InlineButton, Receipt,
     control::{Acknowledgement, Action, Dispatch, PollSession, PollSource, Step, buttons},
+    delivery_chat,
+    verification::NoticeScope,
 };
 
 pub const REQUESTER_CAPACITY: usize = 32;
@@ -34,11 +45,56 @@ pub struct Text {
     pub destination: RouteId,
     pub text: String,
     menu: bool,
+    origin: TextOrigin,
+}
+
+enum TextOrigin {
+    Requester(Control, ControlOrigin),
+    Automatic(NoticeScope, NoticeHandoff),
 }
 
 impl Text {
     pub fn keyboard(&self) -> Option<[InlineButton<'static>; 8]> {
         self.menu.then(buttons)
+    }
+
+    /// Send a requester reply, rechecking the original pair throughout the
+    /// exchange. Automatic notices use their separate delivery authorization.
+    fn send_requester(&self, client: &BotClient) -> Result<Receipt, Error> {
+        let TextOrigin::Requester(control, requester) = &self.origin else {
+            return Err(Error::NotStarted);
+        };
+        let chat = requester
+            .route
+            .filter(|&route| route == self.destination)
+            .and_then(delivery_chat)
+            .ok_or(Error::NotStarted)?;
+        let control = control.clone();
+        let requester = *requester;
+        let operation = Operation::watching(Instant::now() + client.send_timeout, move || {
+            control.is_shutting_down() || control.authorize_requester(requester).is_err()
+        });
+        let keyboard = self.keyboard();
+        match keyboard.as_ref() {
+            Some(buttons) => {
+                client.send_message_cancellable(chat, &self.text, &[buttons], &operation)
+            }
+            None => client.send_message_cancellable(chat, &self.text, &[], &operation),
+        }
+    }
+
+    fn for_requester(
+        control: &Control,
+        requester: ControlOrigin,
+        text: String,
+        menu: bool,
+    ) -> Option<Self> {
+        Some(Self {
+            destination: requester.route?,
+            text,
+            menu,
+            origin: TextOrigin::Requester(control.clone(), requester),
+        })
     }
 }
 
@@ -53,25 +109,58 @@ pub enum Outbound {
 }
 
 /// The caller schedules polling and drains outbound intents without waiting on
-/// any individual core ticket. Outbound calls belong to the consumer.
+/// any individual core ticket. The consumer schedules the text handoff.
 pub struct Adapter {
     control: Control,
+    client: Arc<BotClient>,
+    _notice_policy: Arc<PolicyObserver>,
     session: PollSession,
     requests: VecDeque<(ControlOrigin, Pending)>,
     ack_tx: SyncSender<Acknowledgement>,
     ack_rx: Receiver<Acknowledgement>,
+    manual: Option<manual::Worker>,
 }
 
 impl Adapter {
-    pub fn new(control: Control, offset: i64, username: Option<&str>) -> Result<Self, Error> {
+    pub fn new(
+        control: Control,
+        client: Arc<BotClient>,
+        offset: i64,
+        username: Option<&str>,
+    ) -> Result<Self, Error> {
+        let session = PollSession::new(offset, username)?;
+        let notice_policy = control.notice_policy_observer();
+        if !client.delivery_policy.observe_notices(&notice_policy) {
+            return Err(Error::Terminal(Failure::RequestSetup));
+        }
         let (ack_tx, ack_rx) = sync_channel(ACKNOWLEDGEMENT_CAPACITY);
         Ok(Self {
             control,
-            session: PollSession::new(offset, username)?,
+            client,
+            _notice_policy: notice_policy,
+            session,
             requests: VecDeque::with_capacity(REQUESTER_CAPACITY),
             ack_tx,
             ack_rx,
+            manual: None,
         })
+    }
+
+    /// Connect hosted photo and clip delivery to this binder. The caller
+    /// continues to poll and drain text and callback replies. Use
+    /// [Self::manual_shutdown] to stop the worker independently of polling.
+    pub fn with_manual_delivery(mut self) -> io::Result<Self> {
+        drop(self.manual.take());
+        self.manual = Some(manual::Worker::start(
+            self.control.clone(),
+            self.client.clone(),
+        )?);
+        Ok(self)
+    }
+
+    /// Forward withdrawal of private-chat verification for the exact pair.
+    pub fn revoke_requester(&self, requester: ControlOrigin) -> bool {
+        self.control.revoke_requester(requester)
     }
 
     pub fn offset(&self) -> i64 {
@@ -82,7 +171,16 @@ impl Adapter {
         self.session.dropped_acknowledgements()
     }
 
-    pub fn step(
+    /// Get the shared stop handle for hosted manual delivery.
+    pub fn manual_shutdown(&self) -> Option<ManualShutdown> {
+        self.manual.as_ref().map(|worker| worker.shutdown().clone())
+    }
+
+    pub fn step(&mut self, now: impl Fn() -> Instant, stopping: impl Fn() -> bool) -> Step {
+        self.step_with_source(&mut Arc::clone(&self.client), now, stopping)
+    }
+
+    pub(crate) fn step_with_source(
         &mut self,
         source: &mut impl PollSource,
         now: impl Fn() -> Instant,
@@ -93,13 +191,19 @@ impl Adapter {
             session,
             requests,
             ack_tx,
+            manual,
             ..
         } = self;
         requests.retain(|(origin, _)| control.authorize_requester(*origin).is_ok());
-        session.step(
+        let step = session.step(
             source,
             now,
-            stopping,
+            || {
+                stopping()
+                    || manual
+                        .as_ref()
+                        .is_some_and(|worker| worker.shutdown().is_requested())
+            },
             |origin, action| {
                 if control.authorize_requester(origin).is_err() {
                     return Dispatch::Refused;
@@ -119,7 +223,13 @@ impl Adapter {
                 }
             },
             ack_tx,
-        )
+        );
+        if step == Step::Stopped
+            && let Some(worker) = manual
+        {
+            worker.shutdown().request();
+        }
+        step
     }
 
     pub fn take_acknowledgement(&mut self) -> Option<Acknowledgement> {
@@ -129,17 +239,20 @@ impl Adapter {
     }
 
     #[cfg(test)]
-    pub(crate) fn has_ready_capture(&mut self, requester: ControlOrigin) -> bool {
-        self.requests.iter_mut().any(|(origin, pending)| {
-            *origin == requester
+    pub(crate) fn ready_capture(&mut self, requester: ControlOrigin) -> Option<ManualMedia> {
+        self.requests.iter_mut().find_map(|(origin, pending)| {
+            if *origin == requester
                 && pending.refresh(*origin)
-                && matches!(pending, Pending::Captured(_))
+                && let Pending::Captured(media) = pending
+            {
+                return Some(*media);
+            }
+            None
         })
     }
 
-    /// The caller supplies its currently verified private delivery routes on
-    /// each call. A notice uses only otherwise idle outbound capacity.
-    pub fn take_outbound(&mut self, verified_private: &[RouteId]) -> Option<Outbound> {
+    /// A notice uses spare outbound capacity and only currently verified routes.
+    pub fn take_outbound(&mut self) -> Option<Outbound> {
         for _ in 0..self.requests.len() {
             let (origin, mut pending) = self.requests.pop_front()?;
             if self.control.authorize_requester(origin).is_err() {
@@ -149,52 +262,110 @@ impl Adapter {
                 self.requests.push_back((origin, pending));
                 continue;
             }
-            let outbound = pending.take(origin);
+            let outbound = pending.take(&self.control, origin);
             if self.control.authorize_requester(origin).is_ok() {
                 if matches!(&pending, Pending::Text { pages, .. } if !pages.is_empty()) {
                     self.requests.push_back((origin, pending));
                 }
-                if outbound.is_some() {
-                    return outbound;
+                match (outbound, &self.manual) {
+                    (Some(Outbound::Manual { requester, media }), Some(worker)) => {
+                        if let Err(Admission::Busy) = worker.enqueue(requester, media) {
+                            return Text::for_requester(
+                                &self.control,
+                                requester,
+                                "Manual delivery is busy. Try again.".into(),
+                                false,
+                            )
+                            .map(Outbound::Text);
+                        }
+                    }
+                    (Some(outbound), _) => return Some(outbound),
+                    (None, _) => {}
+                }
+            }
+        }
+        if let Some(worker) = &self.manual {
+            while let Some((requester, notice)) = worker.take_notice() {
+                if !self.control.is_shutting_down()
+                    && self.control.authorize_requester(requester).is_ok()
+                {
+                    return Text::for_requester(&self.control, requester, notice.into(), false)
+                        .map(Outbound::Text);
                 }
             }
         }
         if self.requests.len() == REQUESTER_CAPACITY {
             return None;
         }
-        self.take_notice(verified_private).map(Outbound::Text)
+        self.take_notice(&self.client.verification.routes())
+            .map(Outbound::Text)
     }
 
     fn take_notice(&self, verified_private: &[RouteId]) -> Option<Text> {
-        if verified_private.is_empty() {
-            return None;
-        }
-        if let Some(notice) = self.control.take_verified_notification(verified_private) {
-            return Some(Text {
-                destination: notice.destination,
-                text: format!(
-                    "{} ({} occurrences)",
-                    notice_text(notice.notice),
-                    notice.occurrences
-                ),
-                menu: false,
-            });
-        }
-        verified_private.iter().copied().find_map(|route| {
-            let notice = self.control.take_event_notification(Some(route))?;
-            Some(Text {
-                destination: notice.destination,
-                text: format!(
-                    "{}\n{}",
-                    match notice.ready {
-                        EventMediaKind::Preview => "Event preview ready",
-                        EventMediaKind::Recording => "Event recording finalized",
-                    },
-                    event_row(&notice.event),
-                ),
-                menu: false,
-            })
+        let scopes = self.client.verification.notice_scopes(verified_private);
+        let routes: Vec<_> = scopes.iter().map(|scope| scope.route).collect();
+        let handoff = self.control.take_health_notice(&routes).or_else(|| {
+            routes
+                .into_iter()
+                .find_map(|route| self.control.take_event_notice(route))
+        })?;
+        let destination = handoff.notice.destination();
+        let scope = scopes
+            .into_iter()
+            .find(|scope| scope.route == destination)?;
+        let text = match &handoff.notice {
+            AutomaticNotice::Health(notice) => format!(
+                "{} ({} occurrences)",
+                notice_text(notice.notice),
+                notice.occurrences
+            ),
+            AutomaticNotice::Event(notice) => format!(
+                "{}\n{}",
+                match notice.ready {
+                    EventMediaKind::Preview => "Event preview ready",
+                    EventMediaKind::Recording => "Event recording finalized",
+                },
+                event_row(&notice.event),
+            ),
+        };
+        Some(Text {
+            destination,
+            text,
+            menu: false,
+            origin: TextOrigin::Automatic(scope, handoff),
         })
+    }
+
+    /// Send a dequeued text intent only while its original authorization holds.
+    pub fn send_text(&self, text: Text) -> Result<Receipt, Error> {
+        match text {
+            Text {
+                destination,
+                text,
+                origin: TextOrigin::Automatic(scope, handoff),
+                ..
+            } => {
+                let verification = self.client.verification.clone();
+                let selected = scope.clone();
+                let operation = Arc::new(Operation::watching(
+                    Instant::now() + self.client.send_timeout,
+                    move || !verification.notice_scope_current(&selected),
+                ));
+                let result = if scope.route == destination
+                    && self.client.verification.bind_notice(&scope, &operation)
+                {
+                    self.client
+                        .send_automatic_text(scope.route, &text, &operation)
+                } else {
+                    Err(Error::NotStarted)
+                };
+                if matches!(result, Err(Error::NotStarted)) {
+                    self.control.return_unstarted_notice(handoff);
+                }
+                result
+            }
+            text => text.send_requester(&self.client),
+        }
     }
 }
 
@@ -232,13 +403,12 @@ impl Pending {
         }
     }
 
-    fn take(&mut self, requester: ControlOrigin) -> Option<Outbound> {
+    fn take(&mut self, control: &Control, requester: ControlOrigin) -> Option<Outbound> {
         match self {
-            Self::Text { pages, menu } => Some(Outbound::Text(Text {
-                destination: requester.route?,
-                text: pages.pop_front()?,
-                menu: *menu,
-            })),
+            Self::Text { pages, menu } => {
+                Text::for_requester(control, requester, pages.pop_front()?, *menu)
+                    .map(Outbound::Text)
+            }
             Self::Captured(media) => Some(Outbound::Manual {
                 requester,
                 media: *media,

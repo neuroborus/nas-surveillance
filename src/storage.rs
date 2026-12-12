@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, DatabaseName, ErrorCode, OpenFlags, TransactionBehavior};
 
 use crate::{
     config::Settings,
@@ -18,20 +18,26 @@ use crate::{
     },
 };
 
+mod delivery_policy;
+pub(crate) use delivery_policy::{DeliveryRoutePolicy, PolicyObserver};
 mod media;
 mod preflight;
-pub(crate) use media::{AdmissionPass, FileCandidate, Maintenance, PendingSource};
+pub(crate) use media::{
+    AdmissionPass, FileCandidate, Maintenance, PendingSource, StartupAdmission, TransferCharge,
+    TransferPlacement,
+};
 pub use media::{
     ExpiryNotice, JournalWriter, MediaError, MediaId, MediaJobId, MediaProducer, MediaStorage,
-    MediaWriter, PreviewRecovery, RecordingAllocation, RecordingCheckpoint, RecordingGrant,
-    RecordingLimits, RecordingStart, RecordingState, RecoveryFailure, RecoveryTransition,
-    TransferReservation, TransferWriter, UploadLease, WriteGrant,
+    MediaWriter, PreparedMediaStorage, PreviewRecovery, RecordingAllocation, RecordingCheckpoint,
+    RecordingGrant, RecordingLimits, RecordingStart, RecordingState, RecoveryFailure,
+    RecoveryTransition, StartupProgress, StartupReplay, TransferLane, TransferReservation,
+    TransferSpool, TransferWriter, UploadLease, WriteGrant,
 };
-pub(crate) use media::{HandoffInputs, ValidatedOutput};
+pub(crate) use media::{Handoff, HandoffInputs, ReadyMedia, ValidatedOutput};
 pub use preflight::{PreflightError, PreflightFailure, StoragePreflight, StorageRole};
 
 const DATABASE_NAME: &std::ffi::CStr = c"surveillance.db";
-const LOCK_WAIT: Duration = Duration::from_millis(100);
+pub(crate) const LOCK_WAIT: Duration = Duration::from_millis(100);
 const PAGE_SIZE: i64 = 100;
 const APPLICATION_ID: i64 = 0x4E41_5356; // NASV
 const MIGRATIONS: &[&str] = &[
@@ -65,6 +71,8 @@ const MIGRATIONS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
     StatePath,
+    Preflight(PreflightError),
+    ReadOnly,
     IncompatibleDatabase,
     Busy,
     Constraint,
@@ -75,6 +83,8 @@ impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::StatePath => "cannot use the configured state directory or database path",
+            Self::Preflight(error) => return error.fmt(f),
+            Self::ReadOnly => "state database connection is read-only",
             Self::IncompatibleDatabase => "unrecognized or unsupported state database schema",
             Self::Busy => "state database is busy",
             Self::Constraint => "state database rejected a metadata constraint",
@@ -84,6 +94,12 @@ impl fmt::Display for StorageError {
 }
 
 impl Error for StorageError {}
+
+impl From<PreflightError> for StorageError {
+    fn from(error: PreflightError) -> Self {
+        Self::Preflight(error)
+    }
+}
 
 impl From<rusqlite::Error> for StorageError {
     fn from(error: rusqlite::Error) -> Self {
@@ -146,6 +162,19 @@ pub struct Storage {
 impl Storage {
     /// Open the database after configuration validation and before acquisition.
     pub fn open(settings: &Settings) -> Result<Self, StorageError> {
+        let directory = Self::provision_state(settings)?;
+        let db = Self::open_database(&directory.join(database_name()))?;
+        Ok(Self::with_connection(settings, db))
+    }
+
+    fn with_connection(settings: &Settings, db: Connection) -> Self {
+        Self {
+            db,
+            delivery_routes: settings.delivery_routes().to_vec(),
+        }
+    }
+
+    fn provision_state(settings: &Settings) -> Result<PathBuf, StorageError> {
         // A trailing slash or dot would make symlink_metadata follow the link.
         let directory: PathBuf = settings.storage().state_path.components().collect();
         fs::DirBuilder::new()
@@ -156,10 +185,7 @@ impl Storage {
         if !fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
             return Err(StorageError::StatePath);
         }
-        Ok(Self {
-            db: Self::open_database(&directory.join(database_name()))?,
-            delivery_routes: settings.delivery_routes().to_vec(),
-        })
+        Ok(directory)
     }
 
     fn open_database(path: &Path) -> Result<Connection, StorageError> {
@@ -172,11 +198,29 @@ impl Storage {
             path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        db.busy_timeout(LOCK_WAIT)?;
-        db.pragma_update(None, "foreign_keys", true)?;
-        db.pragma_update(None, "synchronous", "FULL")?;
+        configure_connection(&db)?;
         migrate(&mut db)?;
         Ok(db)
+    }
+
+    fn open_verified(
+        settings: &Settings,
+        binding: &preflight::StateDatabase<'_>,
+    ) -> Result<(Self, [Connection; 2]), StorageError> {
+        let path = binding.filename();
+        let connect = || {
+            binding.verify()?;
+            Ok::<_, StorageError>(Connection::open_with_flags(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?)
+        };
+        let mut primary = connect()?;
+        let writers = [connect()?, connect()?];
+        configure_verified(&mut primary, &writers, || binding.verify())?;
+        Ok((Self::with_connection(settings, primary), writers))
     }
 
     pub fn restore_orchestrator<'a>(
@@ -268,19 +312,25 @@ impl Storage {
     }
 
     /// Return up to 100 incidents, most recently allocated first.
+    /// Empty handoffs awaiting setup or retirement are omitted unless the
+    /// incident has other media.
     pub fn recent_incidents(&self) -> Result<Vec<Incident>, StorageError> {
-        self.incidents(PAGE_SIZE)
-    }
-
-    pub(crate) fn latest_incident(&self) -> Result<Option<Incident>, StorageError> {
-        Ok(self.incidents(1)?.pop())
-    }
-
-    fn incidents(&self, limit: i64) -> Result<Vec<Incident>, StorageError> {
-        let mut query = self
-            .db
-            .prepare("SELECT id, triggered_at_ms FROM incidents ORDER BY id DESC LIMIT ?")?;
-        let rows = query.query_map([limit], |row| {
+        let mut query = self.db.prepare(
+            "SELECT i.id, i.triggered_at_ms FROM incidents i
+                 WHERE EXISTS (
+                     SELECT 1 FROM media preview WHERE preview.spool_incident = i.id
+                       AND preview.phase != 'deleting' AND preview.preview_deleting = 0
+                 ) OR NOT EXISTS (
+                     SELECT 1 FROM event_parts p LEFT JOIN media m ON m.part = p.id
+                     WHERE p.incident_id = i.id GROUP BY p.incident_id
+                     HAVING min(CASE WHEN m.handoff = 1 AND m.closed_ms IS NULL AND (
+                         (m.phase = 'writing' AND m.replay_journal_bytes = 0)
+                         OR (m.phase = 'deleting' AND m.replay_source_bytes = 0)
+                     ) THEN 1 ELSE 0 END) = 1
+                 )
+                 ORDER BY i.id DESC LIMIT ?",
+        )?;
+        let rows = query.query_map([PAGE_SIZE], |row| {
             Ok(Incident {
                 id: IncidentId(row.get(0)?),
                 triggered_at_ms: row.get(1)?,
@@ -325,6 +375,32 @@ fn insert_part(
         id: EventPartId(tx.last_insert_rowid()),
         incident,
     })
+}
+
+fn configure_connection(db: &Connection) -> Result<(), StorageError> {
+    db.busy_timeout(LOCK_WAIT)?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    Ok(())
+}
+
+fn configure_verified(
+    primary: &mut Connection,
+    writers: &[Connection; 2],
+    verify: impl Fn() -> Result<(), PreflightError>,
+) -> Result<(), StorageError> {
+    let connections = [&*primary, &writers[0], &writers[1]];
+    for db in connections {
+        if db.is_readonly(DatabaseName::Main)? {
+            return Err(StorageError::ReadOnly);
+        }
+    }
+    for db in connections {
+        verify()?;
+        configure_connection(db)?;
+    }
+    verify()?;
+    migrate(primary)
 }
 
 fn migrate(db: &mut Connection) -> Result<(), StorageError> {
@@ -378,4 +454,30 @@ fn schema(db: &Connection) -> Result<Vec<SchemaObject>, StorageError> {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_setup_rejects_readonly_before_any_sql_or_migration() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join(format!("readonly-setup-{}.db", std::process::id()));
+        fs::File::create_new(&file).unwrap();
+        let mut primary = Connection::open(&file).unwrap();
+        let writes = [
+            Connection::open(&file).unwrap(),
+            Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap(),
+        ];
+        let result = configure_verified(&mut primary, &writes, || {
+            panic!("the writable-mode guard must precede connection setup");
+        });
+        drop((primary, writes));
+        let contents = fs::read(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        assert_eq!(result, Err(StorageError::ReadOnly));
+        assert!(contents.is_empty());
+    }
 }

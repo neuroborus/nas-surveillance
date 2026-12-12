@@ -1,7 +1,8 @@
 use super::{
-    FileIo, FileTransition, Media, MediaError, MediaId, MediaStorage, MediaWriter,
-    RecoveryTransition, SourceClaim, StorageError, USED_BYTES, Volume, WriteGrant, WriteSpace,
-    WriterBudget, WriterFile, check_output, grant_blocks, open_owned, require_absent, wall_time_ms,
+    FileCandidate, FileIo, FileTransition, Media, MediaError, MediaId, MediaStorage, MediaWriter,
+    RecoveryTransition, SourceClaim, StorageError, TransferBudget, USED_BYTES, Volume, WriteGrant,
+    WriteSpace, WriterBudget, WriterFile, check_output, grant_blocks, open_owned, require_absent,
+    wall_time_ms,
 };
 use crate::orchestrator::RouteId;
 use std::{
@@ -20,6 +21,15 @@ pub struct MediaProducer<'a> {
 impl<'a> MediaProducer<'a> {
     pub fn new(storage: &'a Mutex<MediaStorage>) -> Self {
         Self { storage }
+    }
+
+    pub(crate) fn run_maintenance_files(
+        &self,
+        files: Vec<FileCandidate>,
+        now: i64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), MediaError> {
+        Owner::Shared(self.storage).run_maintenance_files(files, now, &cancelled)
     }
 
     /// Extend or reopen a writer grant, as in [MediaStorage::grow].
@@ -195,8 +205,56 @@ impl Owner<'_> {
         Ok(true)
     }
 
+    pub(super) fn run_maintenance_files(
+        &mut self,
+        files: Vec<FileCandidate>,
+        now: i64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), MediaError> {
+        for candidate in files {
+            if cancelled() {
+                break;
+            }
+            if let FileCandidate::Writer(id) = candidate {
+                let Self::Shared(storage) = self else {
+                    unreachable!("archive writer maintenance requires shared storage")
+                };
+                MediaProducer::new(storage).recover_writer(id, now, cancelled)?;
+                continue;
+            }
+            let file = self.access(|store| {
+                if cancelled() {
+                    return Ok(None);
+                }
+                Ok(store.prepare_maintenance_file(candidate, now))
+            })?;
+            if let Some(file) = file {
+                let result = file.run_checked(&|| check_cancelled(cancelled));
+                // Settle a completed filesystem transition even if shutdown
+                // arrived during its last effect. Otherwise replay its intent.
+                if result.is_err() && cancelled() {
+                    break;
+                }
+                let cleanup =
+                    self.access(|store| Ok(store.finish_maintenance_file(&file, result)))?;
+                if let Some(cleanup) = cleanup {
+                    cleanup.run()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn run_file_transition(&mut self, file: FileTransition) -> Result<(), MediaError> {
-        let size = file.run()?;
+        self.run_file_transition_checked(file, &|| Ok(()))
+    }
+
+    pub(super) fn run_file_transition_checked(
+        &mut self,
+        file: FileTransition,
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        let size = file.run_checked(check)?;
         let cleanup = self.access(|store| store.finish_file_transition(&file, size))?;
         cleanup.run()
     }
@@ -210,6 +268,7 @@ struct Growth {
     source_bytes: u64,
     output_bytes: u64,
     added_bytes: u64,
+    transfer: TransferBudget,
     created: super::PendingClaims,
     operation: super::FileOperation,
 }
@@ -217,11 +276,15 @@ struct Growth {
 pub(super) struct PoolReservation {
     pub(super) space: Arc<Mutex<WriteSpace>>,
     bytes: u128,
+    spool_growth: Option<MediaId>,
+    transfer_bytes: u64,
+    capture_credit: (u64, u128),
 }
 
 impl PoolReservation {
     pub(super) fn commit(mut self) {
         self.bytes = 0;
+        self.capture_credit.1 = 0;
     }
 
     pub(super) fn reserve(
@@ -232,45 +295,76 @@ impl PoolReservation {
     ) -> Result<Self, MediaError> {
         let mut pool = space.lock().map_err(|_| MediaError::File)?;
         pool.settle(current)?;
-        if !pool.fits(budget, pool.reserved - pool.owned_placed() + bytes)? {
+        if !pool.fits(
+            budget,
+            pool.reserved - pool.owned_placed() + bytes + pool.capture_headroom(budget.unit)?,
+        )? {
             return Err(MediaError::Pressure);
         }
         pool.reserved += bytes;
         Ok(Self {
             space: Arc::clone(space),
             bytes,
+            spool_growth: None,
+            transfer_bytes: 0,
+            capture_credit: (0, 0),
+        })
+    }
+
+    pub(super) fn reserve_transfer(
+        space: &Arc<Mutex<WriteSpace>>,
+        budget: &WriterBudget,
+        transfer: TransferBudget,
+        bytes: u64,
+    ) -> Result<Self, MediaError> {
+        let blocks = u128::from(super::rounded(bytes, budget.unit)) + 2 * u128::from(budget.unit);
+        let mut pool = space.lock().map_err(|_| MediaError::File)?;
+        let protection =
+            transfer.admit_spool(&pool, pool.transfer_slots, bytes, Some(0), budget.unit)?;
+        pool.settle(None)?;
+        if !pool.fits(
+            budget,
+            pool.reserved - pool.owned_placed() + blocks + protection.remaining,
+        )? {
+            return Err(MediaError::Pressure);
+        }
+        pool.reserved += blocks;
+        pool.anonymous_transfer_bytes += bytes;
+        Ok(Self {
+            space: Arc::clone(space),
+            bytes: blocks,
+            spool_growth: None,
+            transfer_bytes: bytes,
+            capture_credit: (0, 0),
         })
     }
 }
 
 impl Drop for PoolReservation {
     fn drop(&mut self) {
-        if self.bytes != 0
+        if (self.bytes != 0 || self.spool_growth.is_some())
             && let Ok(mut space) = self.space.lock()
         {
             space.reserved -= self.bytes;
+            space.anonymous_transfer_bytes -= self.transfer_bytes;
+            if let Some(id) = self.spool_growth {
+                space.pending_spool_growth.remove(&id);
+                if space.capture_epoch == self.capture_credit.0 {
+                    space.protected_capture += self.capture_credit.1;
+                }
+            }
         }
     }
 }
 
 impl MediaStorage {
-    pub(super) fn check_growth_cap(
-        &self,
-        volume: Volume,
-        added_bytes: u64,
-    ) -> Result<(), MediaError> {
+    pub(super) fn check_archive_growth_cap(&self, added_bytes: u64) -> Result<(), MediaError> {
         if added_bytes != 0 {
-            let used: u64 =
-                self.storage
-                    .db
-                    .query_row(USED_BYTES, [volume == Volume::Spool], |row| row.get(0))?;
-            let transfers = if volume == Volume::Spool {
-                self.transfer_bytes.load(super::Ordering::Relaxed)
-            } else {
-                0
-            };
-            let cap = self.budget(volume).cap.unwrap_or(i64::MAX as u64);
-            if used.saturating_add(transfers).saturating_add(added_bytes) > cap {
+            let used: u64 = self
+                .storage
+                .db
+                .query_row(USED_BYTES, [false], |row| row.get(0))?;
+            if used.saturating_add(added_bytes) > self.archive.cap.unwrap_or(i64::MAX as u64) {
                 return Err(MediaError::Pressure);
             }
         }
@@ -303,7 +397,9 @@ impl MediaStorage {
         {
             return Err(MediaError::Unavailable);
         }
-        self.check_growth_cap(media.volume(), source + output)?;
+        if media.volume() == Volume::Archive {
+            self.check_archive_growth_cap(source + output)?;
+        }
         let budget = self.writer_budget(media.volume());
         Ok(Growth {
             io: self.file_io(&media),
@@ -313,6 +409,7 @@ impl MediaStorage {
             source_bytes,
             output_bytes,
             added_bytes: source + output,
+            transfer: self.transfer_budget,
             created: Default::default(),
             operation: self.start_file_operation(id),
         })
@@ -356,7 +453,9 @@ impl MediaStorage {
         let id = growth.media.id;
         // Another media ID may have committed against this volume while the
         // pool reservation and staging opens ran.
-        self.check_growth_cap(growth.media.volume(), growth.added_bytes)?;
+        if growth.media.volume() == Volume::Archive {
+            self.check_archive_growth_cap(growth.added_bytes)?;
+        }
         let updated = self.storage.db.execute(
             "UPDATE media SET source_bytes = ?1, output_bytes = ?2
              WHERE id = ?3 AND phase = 'writing' AND source_bytes = ?4 AND output_bytes = ?5",
@@ -388,7 +487,7 @@ struct StagingFiles {
     journal: Option<File>,
 }
 
-fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), MediaError> {
+pub(super) fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), MediaError> {
     if cancelled() {
         return Err(MediaError::Unavailable);
     }
@@ -404,12 +503,69 @@ impl Growth {
                 0,
                 self.budget.unit,
             );
-        if self.added_bytes != 0 {
+        if self.added_bytes == 0 {
+            return Ok(PoolReservation {
+                space: Arc::clone(&self.space),
+                bytes: 0,
+                spool_growth: None,
+                transfer_bytes: 0,
+                capture_credit: (0, 0),
+            });
+        }
+        if self.media.volume() == Volume::Archive {
             return PoolReservation::reserve(&self.space, &self.budget, extra, Some(self.media.id));
         }
+        let mut pool = self.space.lock().map_err(|_| MediaError::File)?;
+        let preview_growth = if self.media.automatic_preview {
+            self.added_bytes
+        } else {
+            0
+        };
+        let unit = self.budget.unit;
+        let protection = self.transfer.admit_spool(
+            &pool,
+            pool.transfer_slots,
+            self.added_bytes,
+            Some(preview_growth),
+            unit,
+        )?;
+        pool.settle(Some(self.media.id))?;
+        let protected_preview = self.media.automatic_preview && pool.transfer_slots & !1 != 0;
+        let fits = if protected_preview
+            && extra <= protection.consumed
+            && protection.consumed <= pool.protected_capture
+        {
+            // Convert already protected capture blocks into a writer grant.
+            let placed = pool
+                .files
+                .get(&(self.media.id, WriterFile::Source))
+                .map_or(0, |file| u128::from(file.placed));
+            let needed = grant_blocks(self.source_bytes, 0, 0, unit) - placed;
+            pool.fits_preview_capture(
+                &self.budget,
+                needed + protection.remaining,
+                self.transfer.blocks(unit),
+            )?
+        } else {
+            pool.fits(
+                &self.budget,
+                pool.reserved - pool.owned_placed() + extra + protection.remaining,
+            )?
+        };
+        if !fits {
+            return Err(MediaError::Pressure);
+        }
+        pool.reserved += extra;
+        let consumed = pool.protected_capture.min(protection.consumed);
+        pool.protected_capture -= consumed;
+        pool.pending_spool_growth
+            .insert(self.media.id, self.source_bytes);
         Ok(PoolReservation {
             space: Arc::clone(&self.space),
-            bytes: 0,
+            bytes: extra,
+            spool_growth: Some(self.media.id),
+            transfer_bytes: 0,
+            capture_credit: (pool.capture_epoch, consumed),
         })
     }
 
@@ -501,6 +657,10 @@ impl Growth {
                     WriterFile::Journal => self.media.replay_journal_bytes.unwrap_or(0),
                     WriterFile::Output => 0,
                 },
+                preview_transfer_blocks: self
+                    .media
+                    .automatic_preview
+                    .then(|| self.transfer.blocks(self.budget.unit)),
                 invalidate_output: exclusive
                     && kind == WriterFile::Output
                     && !self.media.output_dirty,

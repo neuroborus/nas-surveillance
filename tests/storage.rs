@@ -1,7 +1,9 @@
 use std::{
-    fs,
-    os::unix::fs::symlink,
+    fs::{self, File},
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
+    process::{self, Command as ProcessCommand, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -12,7 +14,10 @@ use nas_surveillance::{
         ActorId, Command, ControlOrigin, ControlResult, DesiredState, IntentCompletion,
         IntentWrite, MediaEffect, Orchestrator, RouteId,
     },
-    storage::{Storage, StorageError},
+    storage::{
+        MediaError, MediaStorage, PreflightError, PreflightFailure, Storage, StorageError,
+        StoragePreflight, StorageRole,
+    },
 };
 use rusqlite::Connection;
 
@@ -48,10 +53,28 @@ impl Fixture {
                 "min_archive_free_bytes = 10000000000",
                 "min_archive_free_bytes = 1",
             )
+            .replace("/run/surveillance/scratch", "/data/scratch")
             .replace("/data/state", &format!("/data/state{suffix}"))
             .replace("/data/", &format!("{}/", root.display()));
         let settings = Settings::parse(&example).unwrap();
         Self { root, settings }
+    }
+
+    fn provision_media_roles(&self) {
+        for path in [
+            &self.settings.storage().archive_path,
+            &self.settings.storage().state_path,
+            &self.settings.storage().spool_path,
+            &self.settings.storage().scratch_path,
+        ] {
+            fs::create_dir_all(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    fn prepare(&self) -> Result<(MediaStorage, DesiredState), MediaError> {
+        let checked = StoragePreflight::check(&self.settings).unwrap();
+        Ok(MediaStorage::prepare(&self.settings, checked)?.into_parts())
     }
 
     fn open(&self) -> Storage {
@@ -540,4 +563,219 @@ fn storage_migration_recovers_owned_grants_and_publications() {
         assert!(store.delivery_status(job).unwrap().retry_at_ms.is_some());
         assert_eq!(store.notices_after(RouteId(2001), None).unwrap().len(), 1);
     }
+}
+
+#[test]
+fn validated_store_creates_private_state_and_reopens_canonical_v9() {
+    let f = Fixture::new();
+    f.provision_media_roles();
+    let (mut store, intent) = f.prepare().unwrap();
+    assert_eq!(intent, DesiredState::Disarmed);
+    assert_eq!(
+        fs::metadata(f.root.join("state/surveillance.db"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let part = store.start_incident(25).unwrap();
+    drop(store);
+
+    let (store, _) = f.prepare().unwrap();
+    assert_eq!(
+        store.storage().recent_incidents().unwrap()[0].id,
+        part.incident
+    );
+    assert_eq!(
+        f.connect()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap(),
+        9
+    );
+}
+
+#[test]
+fn validated_store_migrates_old_state_and_refuses_incompatible_schema() {
+    for version in [3, 4] {
+        let f = Fixture::new();
+        // Both have v3 tables. Version 4 advertises an incompatible shape.
+        drop(historical_storage(&f, version, &[]));
+        f.provision_media_roles();
+        if version == 4 {
+            let path = f.root.join("state/surveillance.db");
+            let before = fs::read(&path).unwrap();
+            assert_eq!(
+                f.prepare().err(),
+                Some(MediaError::State(StorageError::IncompatibleDatabase))
+            );
+            assert_eq!(fs::read(path).unwrap(), before);
+            assert_eq!(fs::read_dir(f.root.join("state")).unwrap().count(), 1);
+            continue;
+        }
+
+        for _ in 0..2 {
+            let (store, intent) = f.prepare().unwrap();
+            assert_eq!(intent, DesiredState::Armed);
+            let incident = store.storage().recent_incidents().unwrap()[0];
+            assert_eq!((incident.id.get(), incident.triggered_at_ms), (7, 9));
+            assert_eq!(
+                store.storage().parts_after(incident.id, None).unwrap()[0].archive_name(),
+                Path::new("part-11.mp4")
+            );
+            let connection = f.connect();
+            assert_eq!(
+                connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                    .unwrap(),
+                9
+            );
+            assert_eq!(
+                connection
+                    .query_row("SELECT id FROM media_jobs", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                31
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_preflight_preserves_absent_or_unmigrated_database() {
+    for existing in [false, true] {
+        let f = Fixture::new();
+        if existing {
+            drop(historical_storage(&f, 3, &[]));
+        }
+        f.provision_media_roles();
+        let checked = StoragePreflight::check(&f.settings).unwrap();
+        let state = f.root.join("state");
+        let database = state.join("surveillance.db");
+        let before = existing.then(|| fs::read(&database).unwrap());
+
+        fs::rename(f.root.join("spool"), f.root.join("old-spool")).unwrap();
+        symlink("old-spool", f.root.join("spool")).unwrap();
+        let error = PreflightError::Directory {
+            role: StorageRole::Spool,
+            kind: PreflightFailure::InvalidType,
+        };
+        assert_eq!(StoragePreflight::check(&f.settings).err(), Some(error));
+        assert_eq!(
+            MediaStorage::prepare(&f.settings, checked).err(),
+            Some(MediaError::State(StorageError::Preflight(error)))
+        );
+        assert_eq!(fs::read_dir(state).unwrap().count(), usize::from(existing));
+        match before {
+            Some(bytes) => assert_eq!(fs::read(database).unwrap(), bytes),
+            None => assert_eq!(
+                fs::read(database).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            ),
+        }
+    }
+}
+
+#[test]
+fn media_openers_refuse_competing_process_before_creation_or_migration() {
+    const CHILD_STATE: &str = "NAS_SURVEILLANCE_TEST_LOCKED_STATE";
+    if let Some(path) = std::env::var_os(CHILD_STATE) {
+        let state = File::open(path).unwrap();
+        state.try_lock().unwrap();
+        println!("state locked");
+        std::io::stdout().flush().unwrap();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        assert_eq!(line, "release\n");
+        return;
+    }
+
+    for existing in [false, true] {
+        let f = Fixture::new();
+        if existing {
+            drop(historical_storage(&f, 3, &[]));
+        }
+        f.provision_media_roles();
+        let state = f.root.join("state");
+        let db = state.join("surveillance.db");
+        let before = existing.then(|| fs::read(&db).unwrap());
+        let mut child = ProcessCommand::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "media_openers_refuse_competing_process_before_creation_or_migration",
+                "--nocapture",
+            ])
+            .env(CHILD_STATE, &state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        assert!(
+            (&mut output)
+                .lines()
+                .map(Result::unwrap)
+                .any(|line| line == "state locked")
+        );
+        let standalone = MediaStorage::open(&f.settings).err();
+        let validated = f.prepare().err();
+        let contents = fs::read(&db);
+        let entries = fs::read_dir(&state).unwrap().count();
+        input.write_all(b"release\n").unwrap();
+        assert!(child.wait().unwrap().success());
+
+        for error in [standalone, validated] {
+            assert_eq!(error, Some(MediaError::State(StorageError::Busy)));
+        }
+        assert_eq!(entries, usize::from(existing));
+        match before {
+            Some(bytes) => assert_eq!(contents.unwrap(), bytes),
+            None => assert_eq!(contents.unwrap_err().kind(), std::io::ErrorKind::NotFound),
+        }
+        assert!(f.prepare().is_ok());
+    }
+}
+
+#[test]
+fn validated_store_recovers_committed_wal_after_process_exit() {
+    const CHILD_DB: &str = "NAS_SURVEILLANCE_TEST_CRASH_WAL";
+    if let Some(path) = std::env::var_os(CHILD_DB) {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             BEGIN;
+             UPDATE intent SET armed = 1;
+             INSERT INTO incidents VALUES (7, 25);
+             COMMIT;",
+        )
+        .unwrap();
+        // Simulate process loss without SQLite's last-connection checkpoint.
+        process::exit(0);
+    }
+
+    let f = Fixture::new();
+    f.provision_media_roles();
+    drop(f.open());
+    let state = f.root.join("state");
+    let status = ProcessCommand::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "validated_store_recovers_committed_wal_after_process_exit",
+        ])
+        .env(CHILD_DB, state.join("surveillance.db"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(state.join("surveillance.db-wal").metadata().unwrap().len() > 0);
+    assert!(state.join("surveillance.db-shm").exists());
+
+    let (store, intent) = f.prepare().unwrap();
+    assert_eq!(intent, DesiredState::Armed);
+    assert_eq!(
+        store.storage().recent_incidents().unwrap()[0].triggered_at_ms,
+        25
+    );
+    drop(store);
+    assert_eq!(f.prepare().unwrap().1, DesiredState::Armed);
 }

@@ -483,6 +483,9 @@ pub struct SyntheticInput {
     pub audio: SyntheticTrack,
     pub vaapi: SyntheticVaapi,
     pub audio_clock_ppm: i32,
+    /// Offset alternate flash and tone onsets for the hosted A/V fixture.
+    #[cfg(test)]
+    pub(crate) staggered_markers: bool,
     /// Use a sustained flash followed by a static scene for stop tests.
     pub single_video_flash: bool,
     /// Start a second flash 550 ms long in the single-flash fixture.
@@ -491,15 +494,36 @@ pub struct SyntheticInput {
     pub video_cuts: SyntheticVideoCuts,
 }
 
+fn marker_gate(input: SyntheticInput, clock: &str) -> String {
+    #[cfg(not(test))]
+    let _ = input;
+    #[cfg(test)]
+    if input.staggered_markers {
+        return format!(
+            "between(mod({clock},1),0.38*mod(floor({clock}),2),0.24+0.38*mod(floor({clock}),2))"
+        );
+    }
+    format!("lt(mod({clock},1),0.24)")
+}
+
 pub struct Capture<'a> {
     settings: &'a Settings,
+    checked: Option<&'a crate::storage::StoragePreflight>,
     active: Weak<Scratch>,
 }
 
 impl<'a> Capture<'a> {
     pub fn new(settings: &'a Settings) -> Self {
+        Self::with_checked_storage(settings, None)
+    }
+
+    pub(crate) fn with_checked_storage(
+        settings: &'a Settings,
+        checked: Option<&'a crate::storage::StoragePreflight>,
+    ) -> Self {
         Self {
             settings,
+            checked,
             active: Weak::new(),
         }
     }
@@ -604,7 +628,11 @@ impl<'a> Capture<'a> {
         let root = synthetic
             .is_none()
             .then_some(storage.scratch_path.as_path());
-        let scratch = Arc::new(Scratch::new(root, storage.scratch_bytes)?);
+        let scratch = Arc::new(Scratch::with_checked_storage(
+            root,
+            storage.scratch_bytes,
+            self.checked,
+        )?);
         self.active = Arc::downgrade(&scratch);
         let encoder = selected_encoder(&recording.encoder, recording.render_device.is_some());
 
@@ -756,7 +784,7 @@ impl CaptureSession {
     #[cfg(test)]
     pub(crate) fn publish_fixture(&self, info: UnitInfo, bytes: &[u8]) -> MediaLease {
         let scratch = Arc::clone(self.shared.lock().scratch.as_ref().unwrap());
-        let mut draft = scratch.draft(1024).unwrap();
+        let mut draft = scratch.draft(bytes.len() as u64).unwrap();
         draft.append(bytes).unwrap();
         let source = info.codec.source();
         self.shared.publish(source, info.timing, info.codec, draft);
@@ -1203,9 +1231,18 @@ struct Scratch {
 }
 
 impl Scratch {
+    #[cfg(test)]
     fn new(root: Option<&Path>, limit: u64) -> Result<Self, CaptureError> {
+        Self::with_checked_storage(root, limit, None)
+    }
+
+    fn with_checked_storage(
+        root: Option<&Path>,
+        limit: u64,
+        checked: Option<&crate::storage::StoragePreflight>,
+    ) -> Result<Self, CaptureError> {
         let root = root
-            .map(open_scratch)
+            .map(|path| open_scratch(path, checked))
             .transpose()
             .map_err(|_| CaptureError::ScratchUnavailable)?;
         // SAFETY: sysconf has no pointer arguments.
@@ -1279,11 +1316,20 @@ impl Scratch {
     }
 }
 
-fn open_scratch(path: &Path) -> io::Result<File> {
+fn open_scratch(
+    path: &Path,
+    checked: Option<&crate::storage::StoragePreflight>,
+) -> io::Result<File> {
     let root = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(path)?;
+    if let Some(checked) = checked {
+        use std::os::fd::AsFd;
+        checked
+            .verify_reopened(crate::storage::StorageRole::Scratch, root.as_fd())
+            .map_err(io::Error::other)?;
+    }
     let metadata = root.metadata()?;
     // SAFETY: geteuid has no pointer arguments. fstatfs initializes the
     // provided statfs on success. flock borrows the live directory fd.
@@ -1936,7 +1982,7 @@ impl<'a> Attempt<'a> {
             } else if input.single_video_flash {
                 "between(t,1,1.55)".to_owned()
             } else {
-                format!("lt(mod(t+{:.9},1),0.24)", start.as_secs_f64())
+                marker_gate(input, &format!("t+{:.9}", start.as_secs_f64()))
             };
             let mut graph = format!(
                 "color=c=black:s={}x{}:r={},drawbox=color=white:t=fill:enable='{flash}'",
@@ -2082,9 +2128,9 @@ impl<'a> Attempt<'a> {
             };
             let drift = input.audio_clock_ppm;
             let scale = 1.0 + f64::from(drift) / 1_000_000.0;
+            let gate = marker_gate(input, &format!("t*{scale:.6}+{:.9}", start.as_secs_f64()));
             let mut graph = format!(
-                "aevalsrc='if(lt(mod(t*{scale:.6}+{:.9},1),0.24),0.7*sin(2*PI*1000*t),0)':s={rate}:n={}",
-                start.as_secs_f64(),
+                "aevalsrc='if({gate},0.7*sin(2*PI*1000*t),0)':s={rate}:n={}",
                 rate / 50
             );
             if self.generation == 1
