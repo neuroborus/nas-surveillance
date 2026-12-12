@@ -41,7 +41,7 @@ pub struct OwnedPreviewRequest {
 
 impl OwnedPreviewRequest {
     #[cfg(test)]
-    fn live(
+    pub(super) fn live(
         settings: &Settings,
         epoch: SessionId,
         generation: u64,

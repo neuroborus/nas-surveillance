@@ -181,6 +181,7 @@ impl MediaStorage {
                      SELECT 1 FROM event_parts p JOIN archive_preview_holds r ON r.incident = p.incident_id
                      WHERE p.id = media.part
                        AND media.handoff = 1 AND media.replay_source_bytes > 0
+                     UNION ALL SELECT 1 FROM live_preview_ranges l WHERE l.media = media.id
                  ) AND (
                  (phase = 'writing' AND NOT EXISTS (
                      SELECT 1 FROM recording_rollovers r WHERE r.parent = media.id AND r.pinned = 1

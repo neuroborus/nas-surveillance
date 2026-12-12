@@ -758,11 +758,11 @@ Scheduler and delivery worker panics under the store mutex stay primary over rep
 #### Interrupted archive writers
 
 The v11 fixtures cover fixed cuts, link and seal faults, one-slot pressure and
-pinned expiry. Marked recovery compares complete A/V gaps with the capture
-journal and muxed packets. Reopen covers busy stop writes, foreign installs,
-predecessor damage and retry on the same store after verified headroom recovery.
-Focused tests cover upgrades, capture pressure, claim retry, microphone return and early delivery failure.
-Marked AAC survived journal pressure and a one-slot wait past history expiry.
+pinned expiry. Marked recovery compares A/V gaps with the journal and muxed packets.
+Reopen covers busy stops, foreign installs, predecessor damage and headroom recovery.
+Live batches reject edits during sync or commit contention. Clean loss reaches
+the collector, and rollback seals at exact headroom without a prefix scan.
+Successor allowances survive retirement. Marked AAC survived pressure and slot waits.
 
 #### Checked interface lifecycle
 

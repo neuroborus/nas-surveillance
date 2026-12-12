@@ -1615,6 +1615,7 @@ const FIELDS: &str = "id, part, source_bytes, output_bytes, source_identity, out
     part IS NOT NULL AND handoff = 1 AND replay_source_bytes > 0 AND EXISTS (
         SELECT 1 FROM event_parts p JOIN archive_preview_holds r ON r.incident = p.incident_id
         WHERE p.id = media.part
+        UNION ALL SELECT 1 FROM live_preview_ranges l WHERE l.media = media.id
     ), archive_preview_pinned, preview_final_attempt,
     (SELECT source_limit FROM recording_rollovers r WHERE r.parent = media.id AND r.pinned = 1)";
 

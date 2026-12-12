@@ -24,7 +24,7 @@ use crate::{
     orchestrator::RecordingId,
     storage::{
         ArchiveParent, JournalWriter, MediaError, MediaProducer, MediaStorage, MediaWriter,
-        RecordingAllocation, RecordingGrant, RecordingLimits, RecordingStart,
+        PreviewCustody, RecordingAllocation, RecordingGrant, RecordingLimits, RecordingStart,
     },
 };
 
@@ -132,6 +132,7 @@ pub(crate) struct ArchiveClosure {
 enum ArchiveIntake {
     Cancelled,
     Failed(StageError),
+    Loss(StageLoss),
 }
 
 struct ArchiveSeal {
@@ -416,14 +417,16 @@ impl PartStager {
         if !eligible() {
             return Err(MediaError::Unavailable.into());
         }
-        let ticket = MediaProducer::new(&storage).reserve_successor_writer(allocation.media)?;
+        let producer = MediaProducer::new(&storage);
+        let live_preview = producer.has_live_preview(allocation.part.incident)?;
+        let ticket = producer.reserve_successor_writer(allocation.media)?;
         Self::spawn_archive(
             recording,
             floor..floor,
             true,
             monitor.history.audio,
             request,
-            (allocation, None),
+            (allocation, None, live_preview),
             move |header| {
                 let grant = MediaProducer::new(&storage).open_successor_writer(
                     allocation.media,
@@ -482,13 +485,15 @@ impl PartStager {
         );
         let grant =
             Self::initialize_archive(producer.open_handoff_writer(allocation.media)?, &header)?;
+        let live_preview = matches!(request.start, RecordingStart::OwnedPreview(request)
+            if matches!(request.custody, PreviewCustody::Live { .. }));
         Self::spawn_archive(
             recording,
             window,
             strict_start,
             monitor.history.audio,
             request,
-            (allocation, producer.diagnostic_trace()),
+            (allocation, producer.diagnostic_trace(), live_preview),
             move |_| Ok(grant),
         )
     }
@@ -510,7 +515,11 @@ impl PartStager {
         strict_start: bool,
         audio: bool,
         request: ArchiveStageRequest,
-        (allocation, diagnostic): (RecordingAllocation, Option<Arc<crate::diagnostics::Trace>>),
+        (allocation, diagnostic, live_preview): (
+            RecordingAllocation,
+            Option<Arc<crate::diagnostics::Trace>>,
+            bool,
+        ),
         initialize: impl FnOnce(&str) -> Result<RecordingGrant, (ArchiveIntake, Arc<()>)>
         + Send
         + 'static,
@@ -535,16 +544,23 @@ impl PartStager {
                         let error = match outcome {
                             ArchiveIntake::Cancelled => None,
                             ArchiveIntake::Failed(error) => Some(error),
+                            ArchiveIntake::Loss(_) => unreachable!("initialization has no media"),
                         };
                         (None, Some(ticket), error)
                     }
                 };
                 let loss = if let Some(grant) = &mut grant {
-                    let result = write_archive_fragments(receiver, grant, |info, coverage| {
-                        if let Some(trace) = &diagnostic {
-                            trace.committed(allocation, info, coverage);
-                        }
-                    });
+                    let result = write_archive_fragments(
+                        receiver,
+                        grant,
+                        live_preview,
+                        &writer_stopped,
+                        |info, coverage| {
+                            if let Some(trace) = &diagnostic {
+                                trace.committed(allocation, info, coverage);
+                            }
+                        },
+                    );
                     writer_committed.store(grant.has_committed_source(), Ordering::Release);
                     result?
                 } else {
@@ -649,6 +665,10 @@ impl PartStager {
         match stopped {
             ArchiveIntake::Cancelled => Ok(None),
             ArchiveIntake::Failed(error) => Err(error),
+            ArchiveIntake::Loss(loss) => {
+                self.loss = Some(loss);
+                Ok(Some(loss))
+            }
         }
     }
 
@@ -751,6 +771,9 @@ impl PartStager {
                     self.journal_used += journal_bytes;
                 }
                 Err(TrySendError::Full(_)) => {
+                    if let Some(stopped) = self.archive_intake() {
+                        return self.stopped_collection(stopped);
+                    }
                     let loss = StageLoss {
                         unit: info,
                         reason: StageLossReason::QueueFull,
@@ -774,6 +797,9 @@ impl PartStager {
                     break;
                 }
             }
+        }
+        if let Some(stopped) = self.archive_intake() {
+            return self.stopped_collection(stopped);
         }
         if !monitor.capture.leases_revoked() {
             self.collected_through_ns = through;
@@ -1198,10 +1224,14 @@ pub(super) fn write_fragment<J: StageFile, S: StageFile>(
 fn write_archive_fragments(
     receiver: Receiver<StageInput>,
     grant: &mut RecordingGrant,
+    live_preview: bool,
+    stopped: &OnceLock<ArchiveIntake>,
     committed: impl Fn(UnitInfo, std::ops::Range<i64>),
 ) -> WriterResult {
     let mut buffer = [0; 64 * 1024];
-    for input in receiver {
+    let mut pending = None;
+    let mut writer_loss = None;
+    while let Ok(input) = pending.take().map_or_else(|| receiver.recv(), Ok) {
         let fragment = match input {
             StageInput::Media(fragment) => fragment,
             StageInput::Link(request) => {
@@ -1209,6 +1239,53 @@ fn write_archive_fragments(
                 continue;
             }
         };
+        if writer_loss.is_some() {
+            // Drop queued media after a clean loss, but keep accepting links
+            // until the collector closes the part at its chosen cut.
+            continue;
+        }
+        if live_preview {
+            // Keep link effects ordered with the checkpoint that precedes
+            // them. One append guard can settle a bounded group of packets.
+            const LIVE_BATCH: usize = 8;
+            let mut fragments = Vec::with_capacity(LIVE_BATCH);
+            fragments.push(fragment);
+            for _ in 1..LIVE_BATCH {
+                match receiver.try_recv() {
+                    Ok(StageInput::Media(fragment)) => fragments.push(fragment),
+                    Ok(link) => {
+                        pending = Some(link);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let loss = grant
+                .append_live_fragments(fragments.iter().map(|fragment| {
+                    (
+                        fragment.lease.info().bytes,
+                        fragment.intent.as_bytes(),
+                        fragment.commit.as_bytes(),
+                        |offset: u64, bytes: &mut [u8]| fragment.lease.read_at(offset, bytes),
+                    )
+                }))
+                .map_err(|_| StageError::UncertainCommit)?;
+            if let Some(reason) = loss {
+                // A failed batch leaves every fragment in it uncommitted.
+                let loss = StageLoss {
+                    unit: fragments[0].lease.info(),
+                    reason,
+                };
+                let _ = stopped.set(ArchiveIntake::Loss(loss));
+                writer_loss = Some(loss);
+                continue;
+            }
+            for fragment in fragments {
+                committed(fragment.lease.info(), fragment.coverage);
+            }
+            continue;
+        }
+
         let info = fragment.lease.info();
         let (source, _, journal) = grant.files();
         let loss = write_fragment(
@@ -1231,7 +1308,7 @@ fn write_archive_fragments(
             .map_err(|_| StageError::UncertainCommit)?;
         committed(info, fragment.coverage);
     }
-    Ok(None)
+    Ok(writer_loss)
 }
 
 fn copy_media(
@@ -1279,6 +1356,151 @@ mod tests {
             ));
         fs::create_dir_all(&directory).unwrap();
         directory
+    }
+
+    fn recording_id() -> RecordingId {
+        use crate::orchestrator::{
+            DesiredState, EffectOutcome, MediaCompletion, MediaEffect, Orchestrator,
+        };
+
+        let (mut core, Some(MediaEffect::Acquire(session))) =
+            Orchestrator::new(DesiredState::Armed, &[])
+        else {
+            panic!("expected acquisition");
+        };
+        core.complete_media(MediaCompletion::Acquisition(
+            session,
+            EffectOutcome::Succeeded,
+        ));
+        let Some(MediaEffect::StartRecording(recording)) = core.start_recording() else {
+            panic!("expected start");
+        };
+        recording
+    }
+
+    #[test]
+    fn live_batch_reservation_loss_seals_with_the_requested_stop() {
+        let directory = test_directory();
+        let settings = crate::config::Settings::parse(
+            &include_str!("../../config.example.toml")
+                .replace("/data/", &format!("{}/", directory.display()))
+                .replace(
+                    "min_archive_free_bytes = 10000000000",
+                    "min_archive_free_bytes = 1",
+                )
+                .replace("control = []", "control = [{ actor = 1001, route = 2001 }]")
+                .replace("delivery_routes = []", "delivery_routes = [2001]"),
+        )
+        .unwrap();
+        let storage = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+        let producer = MediaProducer::new(&storage);
+        let request = ArchiveStageRequest {
+            start: RecordingStart::Incident { triggered_at_ms: 1 },
+            limits: RecordingLimits {
+                source: 4096,
+                output: 4096,
+                journal_fragments: 512,
+                journal_terminal: SEAL_ALLOWANCE,
+            },
+            now_ms: 1,
+            queue_slots: 1,
+        };
+        let allocation = producer
+            .reserve_handoff(request.start, request.limits, 1)
+            .unwrap();
+        let grant = producer.open_handoff_writer(allocation.media).unwrap();
+        let limits = request.limits;
+        let recording = recording_id();
+        let monitor = RecordingMonitor::for_ingress(recording.session(), &settings, Duration::ZERO);
+        let mut stage = PartStager::spawn_archive(
+            recording,
+            0..0,
+            false,
+            true,
+            request,
+            (allocation, None, true),
+            move |header| Ok(PartStager::initialize_archive(grant, header).unwrap()),
+        )
+        .unwrap();
+        assert!(
+            stage
+                .sender
+                .as_ref()
+                .unwrap()
+                .send(StageInput::Media(Fragment {
+                    lease: Arc::new(MediaLease::empty_fixture()),
+                    coverage: 0..0,
+                    intent: "x".repeat(513),
+                    commit: "commit 0\n".into(),
+                }))
+                .is_ok()
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let loss = loop {
+            if let Some(loss) = stage.collect(&monitor, Duration::from_nanos(100)).unwrap() {
+                break loss;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer did not report loss"
+            );
+            thread::yield_now();
+        };
+        assert_eq!(
+            loss,
+            StageLoss {
+                unit: MediaLease::empty_fixture().info(),
+                reason: StageLossReason::ReservationFull,
+            }
+        );
+        assert!(stage.ready_to_seal());
+        let cut = stage.pressure_cut(loss.unit.timing.presentation_ns);
+        let link = stage
+            .prepare_rollover(
+                Arc::clone(&storage),
+                ArchiveParent { allocation, cut },
+                2,
+                limits,
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            link.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Ok(_) | Err(MediaError::Pressure)
+        ));
+        assert_eq!(
+            producer.rollover(allocation.media).unwrap().unwrap().cut,
+            cut
+        );
+        stage
+            .close_archive(
+                100,
+                Some(ArchiveClosure {
+                    storage: Arc::clone(&storage),
+                    cap_ns: 1000,
+                    closed_ms: 2,
+                    requested_stop: Some(100),
+                }),
+            )
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        assert_eq!(
+            producer.requested_recording_stop(allocation.media).unwrap(),
+            Some(100)
+        );
+        let handoff = producer.begin_handoff(allocation.media).unwrap();
+        let inputs = handoff.inputs().unwrap().unwrap();
+        assert_eq!(inputs.source_end, 0);
+        assert_eq!(
+            inputs.seal.as_deref(),
+            Some("end 100\nloss reservation-full audio 0 0\n")
+        );
+        drop(handoff);
+        drop(storage);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1330,10 +1552,6 @@ mod tests {
     }
     #[test]
     fn visible_commit_with_failed_sync_leaves_the_part_unsealed() {
-        use crate::orchestrator::{
-            DesiredState, EffectOutcome, MediaCompletion, MediaEffect, Orchestrator,
-        };
-
         let directory = test_directory();
         let stage_directory = directory.join("stage");
         fs::create_dir(&stage_directory).unwrap();
@@ -1358,18 +1576,7 @@ mod tests {
             Ok(None)
         });
 
-        let (mut core, Some(MediaEffect::Acquire(session))) =
-            Orchestrator::new(DesiredState::Armed, &[])
-        else {
-            panic!("expected acquisition");
-        };
-        core.complete_media(MediaCompletion::Acquisition(
-            session,
-            EffectOutcome::Succeeded,
-        ));
-        let Some(MediaEffect::StartRecording(recording)) = core.start_recording() else {
-            panic!("expected start");
-        };
+        let recording = recording_id();
         let mut stage = PartStager {
             archive: None,
             reservation: Some(PartReservation {

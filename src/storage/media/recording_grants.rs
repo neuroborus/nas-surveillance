@@ -5,11 +5,14 @@ use super::{
     MediaProducer, MediaStorage, MediaWriter, OptionalExtension, OwnedPreviewRequest,
     RecoveryTransition, SourceClaim, Storage, Volume, WriteSpace, WriterBudget, WriterFile,
     descriptor_path, filesystem_pool, grant_blocks, observed_blocks,
-    producer::{Owner, PoolReservation, check_cancelled},
+    producer::{Owner, PoolReservation, PreviewReservation, check_cancelled},
     retention::{CleanupCursors, RetirementPage},
     rounded, writeback_unverified,
 };
-use crate::storage::{EventPartId, Incident, StorageError, insert_part};
+use crate::{
+    recording::StageLossReason,
+    storage::{EventPartId, Incident, StorageError, insert_part},
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -282,6 +285,14 @@ pub struct RecordingGrant {
     prefixes: Option<Prefixes>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BETWEEN_LIVE_SYNCS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_LIVE_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl RecordingGrant {
     pub(crate) fn has_committed_source(&self) -> bool {
         self.prefixes
@@ -371,6 +382,18 @@ impl Write for JournalWriter {
     fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
     }
+}
+
+#[derive(Clone, Copy)]
+struct PreviewHandoffBudget {
+    funded: bool,
+    charge: u64,
+    source: u64,
+}
+
+struct PreviewHandoff {
+    budget: PreviewHandoffBudget,
+    reservation: Option<PoolReservation>,
 }
 
 #[derive(Clone, Copy)]
@@ -590,9 +613,9 @@ impl MediaStorage {
         limits: RecordingLimits,
         total: u64,
         reservation: RecordingReservation,
-        parent: Option<(ArchiveParent, BoundPrefix)>,
+        parent: Option<(ArchiveParent, BoundPrefix, Option<PreviewHandoffBudget>)>,
         eligible: impl Fn() -> bool,
-    ) -> Result<RecordingAllocation, MediaError> {
+    ) -> Result<(RecordingAllocation, bool), MediaError> {
         // Both limits can change while the pool lock is being acquired.
         self.check_recording_capacity(total)?;
         let tx = self
@@ -637,7 +660,7 @@ impl MediaStorage {
             ),
         )?;
         let media = MediaId(tx.last_insert_rowid());
-        if let Some((parent, proof)) = &parent {
+        if let Some((parent, proof, _)) = &parent {
             let linked = tx.execute(
                 "UPDATE recording_rollovers SET successor = ?2
                  WHERE parent = ?1 AND successor IS NULL AND pinned = 1 AND cut_ns = ?5
@@ -657,6 +680,28 @@ impl MediaStorage {
                 return Err(MediaError::Unavailable);
             }
         }
+        let funded = if let Some((
+            _,
+            _,
+            Some(PreviewHandoffBudget {
+                charge,
+                source,
+                funded,
+            }),
+        )) = parent.as_ref()
+        {
+            let changed = tx.execute(
+                "INSERT INTO live_preview_handoffs(media, incident, pair_limit, source_credit, funded)
+                 SELECT ?1, incident, ?3, ?4, ?5 FROM owned_preview_requests
+                 WHERE incident = ?2 AND custody_acquired = 0 AND terminal = 0
+                   AND NOT EXISTS (SELECT 1 FROM live_preview_reservations WHERE incident = ?2)
+                 ON CONFLICT(incident) DO NOTHING",
+                (media.0, part.incident.0, charge, source, funded),
+            )?;
+            changed == 1 && *funded
+        } else {
+            false
+        };
         if matches!(reservation, RecordingReservation::Rollover) {
             tx.execute(
                 "UPDATE media SET rollover_layout_bytes = ?2 WHERE id = ?1",
@@ -669,11 +714,11 @@ impl MediaStorage {
         if !eligible() {
             return Err(MediaError::Unavailable);
         }
-        if let Some((_, proof)) = &parent {
+        if let Some((_, proof, _)) = &parent {
             proof.check_paths()?;
         }
         tx.commit()?;
-        Ok(RecordingAllocation { part, media })
+        Ok((RecordingAllocation { part, media }, funded))
     }
 }
 
@@ -796,11 +841,70 @@ impl Owner<'_> {
                 Ok::<_, MediaError>((parent, proof))
             })
             .transpose()?;
-        let allocation = self.access(|store| {
+        let handoff = parent
+            .as_ref()
+            .map(|(parent, _)| self.reserve_preview_handoff(parent.allocation.part.incident))
+            .transpose()?
+            .flatten();
+        let (allocation, funded) = self.access(|store| {
+            let parent =
+                parent.map(|(parent, proof)| (parent, proof, handoff.as_ref().map(|h| h.budget)));
             store.allocate_recording(start, limits, total, reservation, parent, eligible)
         })?;
+        if funded && let Some(reservation) = handoff.and_then(|handoff| handoff.reservation) {
+            reservation.commit();
+        }
         pool.commit();
         Ok(allocation)
+    }
+
+    fn reserve_preview_handoff(
+        &mut self,
+        incident: IncidentId,
+    ) -> Result<Option<PreviewHandoff>, MediaError> {
+        let terms = self.access(|store| {
+            let limits_saved = store.storage.db.query_row(
+                "SELECT source_limit, journal_limit FROM owned_preview_requests r
+                 WHERE incident = ?1 AND capture_generation IS NOT NULL AND terminal = 0 AND custody_acquired = 0
+                   AND NOT EXISTS (SELECT 1 FROM live_preview_handoffs h WHERE h.incident = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM live_preview_reservations s WHERE s.incident = ?1)",
+                [incident.0], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+            ).optional()?;
+            let budget = store.writer_budget(Volume::Spool);
+            let space = Arc::clone(&store.spaces[budget.pool]);
+            limits_saved.map(|(source, journal)| {
+                let charge = u64::try_from(super::owned_preview::live_pair_charge(
+                    source, journal, budget.unit,
+                ))
+                .map_err(|_| MediaError::Pressure)?;
+                Ok((budget, space, store.transfer_budget, source, charge))
+            }).transpose()
+        })?;
+        terms
+            .map(|(budget, space, transfer, source, charge)| {
+                let reservation = match PoolReservation::reserve_owned_preview(
+                    &space,
+                    &budget,
+                    transfer,
+                    incident,
+                    charge,
+                    source,
+                    PreviewReservation::Handoff,
+                ) {
+                    Ok(reservation) => Some(reservation),
+                    Err(MediaError::Pressure) => None,
+                    Err(error) => return Err(error),
+                };
+                Ok(PreviewHandoff {
+                    budget: PreviewHandoffBudget {
+                        charge,
+                        source,
+                        funded: reservation.is_some(),
+                    },
+                    reservation,
+                })
+            })
+            .transpose()
     }
 
     fn reclaim_for_recording(&mut self, now_ms: i64) -> Result<(), MediaError> {
@@ -1307,6 +1411,22 @@ impl WriteSpace {
         self.finish_handoff_sync(key, file, claim, Ok(()))
     }
 
+    fn sync_live_append(&mut self, key: (MediaId, WriterFile), file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_next_handoff_sync
+            .is_some_and(|(kind, _)| kind == key.1)
+        {
+            let (_, errno) = self.fail_next_handoff_sync.take().unwrap();
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        self.files
+            .get_mut(&key)
+            .ok_or(io::ErrorKind::Other)?
+            .check_sync()?;
+        file.sync_all()
+    }
+
     fn finish_handoff_sync(
         &mut self,
         key: (MediaId, WriterFile),
@@ -1370,6 +1490,196 @@ impl RecordingGrant {
         self.journal.writer.protected_prefix = ends.1;
         self.prefixes = Some(prefixes);
         Ok(())
+    }
+
+    /// Advance the live staging checkpoint under one durable append guard.
+    /// The reader sees the previous offsets until both files have synced.
+    pub(crate) fn append_live_fragments<'a, R>(
+        &mut self,
+        fragments: impl Iterator<Item = (u64, &'a [u8], &'a [u8], R)>,
+    ) -> Result<Option<StageLossReason>, MediaError>
+    where
+        R: FnMut(u64, &mut [u8]) -> io::Result<usize>,
+    {
+        let mut prefixes = self.prefixes.clone().ok_or(MediaError::Unavailable)?;
+        let source = &self.source;
+        let journal = &self.journal.writer;
+        let mut ends = (prefixes.source_end, prefixes.journal_end);
+        let previous_digest = prefixes.digest();
+        let source_claim = source
+            .handoff_claim
+            .as_ref()
+            .ok_or(MediaError::Unavailable)?;
+        let journal_claim = journal
+            .handoff_claim
+            .as_ref()
+            .ok_or(MediaError::Unavailable)?;
+        let mut space = source.space.lock().map_err(|_| MediaError::File)?;
+        space.verify_handoff(source.key, &source.file, source_claim, &|| false)?;
+        space.verify_handoff(journal.key, &journal.file, journal_claim, &|| false)?;
+        if source.file.metadata()?.len() != ends.0 || journal.file.metadata()?.len() != ends.1 {
+            return Err(MediaError::File);
+        }
+        // A partial tail block may need a COW replacement even during an append.
+        // Each grant already carries one replacement block per file.
+        let unit = source.budget.unit;
+        if !prefixes.source_end.is_multiple_of(unit) || !prefixes.journal_end.is_multiple_of(unit) {
+            space.settle(Some(source.key.0))?;
+            let needed = space.reserved - space.placed() + space.capture_headroom(unit)?;
+            if !space.fits(&source.budget, needed)? {
+                return Ok(Some(StageLossReason::ReservationFull));
+            }
+        }
+        space.guard_handoff(journal.key)?;
+        for key in [source.key, journal.key] {
+            let tracked = space.files.get_mut(&key).expect("guarded live descriptor");
+            tracked.placed = 0;
+            tracked.dirty = true;
+        }
+        let loss = 'append: {
+            let mut buffer = [0; 64 * 1024];
+            for (bytes, intent, commit, mut read) in fragments {
+                let Some(source_end) = ends.0.checked_add(bytes).filter(|end| *end <= source.limit)
+                else {
+                    break 'append Some(StageLossReason::ReservationFull);
+                };
+                let Some(journal_end) = ends
+                    .1
+                    .checked_add((intent.len() + commit.len()) as u64)
+                    .filter(|end| *end <= self.journal.fragment_limit)
+                else {
+                    break 'append Some(StageLossReason::ReservationFull);
+                };
+                journal.file.write_all_at(intent, ends.1)?;
+                let mut offset = 0;
+                while offset < bytes {
+                    let limit = (bytes - offset).min(buffer.len() as u64) as usize;
+                    let count = match read(offset, &mut buffer[..limit]) {
+                        Ok(count) if (1..=limit).contains(&count) => count,
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                            break 'append Some(StageLossReason::Revoked);
+                        }
+                        _ => break 'append Some(StageLossReason::Read),
+                    };
+                    source
+                        .file
+                        .write_all_at(&buffer[..count], ends.0 + offset)?;
+                    prefixes.source.update(&buffer[..count]);
+                    offset += count as u64;
+                }
+                journal
+                    .file
+                    .write_all_at(commit, ends.1 + intent.len() as u64)?;
+                prefixes.journal.update(intent);
+                prefixes.journal.update(commit);
+                ends = (source_end, journal_end);
+            }
+            None
+        };
+        let saved_ends = (prefixes.source_end, prefixes.journal_end);
+        if loss.is_some() {
+            // Clean failures wrote only at or beyond the saved ends.
+            for (claim, file, end) in [
+                (source_claim, &source.file, saved_ends.0),
+                (journal_claim, &journal.file, saved_ends.1),
+            ] {
+                same_entry(claim, file)?;
+                if file.metadata()?.len() < end {
+                    return Err(MediaError::File);
+                }
+                file.set_len(end)?;
+            }
+        }
+        let versions = [
+            FileVersion::read(&source.file)?,
+            FileVersion::read(&journal.file)?,
+        ];
+        let synced_ends = if loss.is_some() { saved_ends } else { ends };
+        if (versions[0].length, versions[1].length) != synced_ends {
+            return Err(MediaError::File);
+        }
+        space.sync_live_append(source.key, &source.file)?;
+        #[cfg(test)]
+        if let Some(between_syncs) = BETWEEN_LIVE_SYNCS.take() {
+            between_syncs();
+        }
+        space.sync_live_append(journal.key, &journal.file)?;
+        let check_versions = || {
+            for ((claim, file), version) in
+                [(source_claim, &source.file), (journal_claim, &journal.file)]
+                    .into_iter()
+                    .zip(versions)
+            {
+                same_entry(claim, file)?;
+                if FileVersion::read(file)? != version {
+                    return Err(MediaError::File);
+                }
+            }
+            Ok(())
+        };
+        check_versions()?;
+        let source_placed = observed_blocks(&source.file, unit, rounded(source.limit, unit))?;
+        let journal_placed = observed_blocks(&journal.file, unit, rounded(journal.limit, unit))?;
+        if loss.is_some() {
+            space.finish_handoff(journal.key, Ok(()), |_| None)?;
+        } else {
+            #[cfg(test)]
+            if let Some(after_sync) = AFTER_LIVE_SYNC.take() {
+                after_sync();
+            }
+            // A synced suffix remains beyond the saved checkpoint until this guarded
+            // commit succeeds. On persistent contention replay still has the old
+            // bounds and digest, and never credits the uncommitted suffix.
+            let retry_until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let digest = prefixes.digest();
+            loop {
+                let result = (|| -> Result<(), MediaError> {
+                    let tx = space
+                        .failure_db
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let changed = tx.execute(
+                "UPDATE media SET replay_source_bytes = ?2, replay_journal_bytes = ?3, prefix_digest = ?4,
+                                  handoff_pending = 0, handoff_guard_generation = NULL
+                 WHERE id = ?1 AND phase = 'writing' AND handoff = 1 AND seal_bytes = 0
+                   AND handoff_pending = ?5 AND handoff_guard_generation = output_generation
+                   AND handoff_failed = 0 AND replay_source_bytes = ?6 AND replay_journal_bytes = ?7
+                   AND prefix_digest = ?8 AND source_identity = ?9 AND journal_identity = ?10",
+                rusqlite::params![source.key.0.0, ends.0, ends.1, digest.as_slice(),
+                    journal.key.1.code(), prefixes.source_end, prefixes.journal_end,
+                    previous_digest.as_slice(), &source_claim.identity, &journal_claim.identity],
+                )?;
+                    if changed != 1 {
+                        return Err(MediaError::Unavailable);
+                    }
+                    check_versions()?;
+                    tx.commit()?;
+                    Ok(())
+                })();
+                match result {
+                    Err(MediaError::State(StorageError::Busy))
+                        if std::time::Instant::now() < retry_until =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    result => break result?,
+                }
+            }
+        }
+        for (key, placed) in [(source.key, source_placed), (journal.key, journal_placed)] {
+            let tracked = space.files.get_mut(&key).expect("guarded live descriptor");
+            tracked.placed = placed;
+            tracked.dirty = false;
+        }
+        drop(space);
+        if loss.is_some() {
+            return Ok(loss);
+        }
+        prefixes.source_end = ends.0;
+        prefixes.journal_end = ends.1;
+        self.source.protected_prefix = ends.0;
+        self.journal.writer.protected_prefix = ends.1;
+        self.prefixes = Some(prefixes);
+        Ok(None)
     }
 
     pub(super) fn resume_prefix(
@@ -2221,6 +2531,17 @@ impl<'a> MediaProducer<'a> {
         )
     }
 
+    pub(crate) fn has_live_preview(&self, incident: IncidentId) -> Result<bool, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            Ok(store.storage.db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM owned_preview_requests WHERE incident = ?
+                 AND capture_generation IS NOT NULL AND terminal = 0 AND custody_acquired = 0)",
+                [incident.0],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub(crate) fn open_handoff_writer(&self, media: MediaId) -> Result<RecordingGrant, MediaError> {
         Owner::Shared(self.storage).open_recording(media, || false, true)
     }
@@ -2270,6 +2591,25 @@ impl<'a> MediaProducer<'a> {
         }
         check_cancelled(&cancelled)?;
         owner.open_recording_with_ticket(media, cancelled, true, Some(ticket))
+    }
+
+    pub(crate) fn reconcile_live_preview_writer(
+        &self,
+        id: MediaId,
+        checked_input: bool,
+    ) -> Result<(), MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            store.storage.db.execute(
+                "UPDATE media SET live_preview_reconciled = ?2
+                 WHERE id = ?1 AND handoff = 1 AND phase = 'writing'
+                   AND EXISTS (SELECT 1 FROM event_parts p JOIN owned_preview_requests r
+                                ON r.incident = p.incident_id
+                               WHERE p.id = media.part AND r.capture_generation IS NOT NULL
+                                 AND r.terminal = 0 AND r.custody_acquired = 0)",
+                (id.0, checked_input),
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn persist_handoff_stop(&self, id: MediaId, stop: i64) -> Result<(), MediaError> {
@@ -3881,6 +4221,459 @@ pub(super) mod tests {
         journal_fragments: 512,
         journal_terminal: 256,
     };
+
+    #[test]
+    fn synced_live_batch_retries_the_checkpoint_without_rewriting() {
+        check_live_batch_contention(false);
+    }
+
+    #[test]
+    fn synced_live_batch_reopen_uses_the_old_prefix_after_the_retry_budget() {
+        check_live_batch_contention(true);
+    }
+
+    #[test]
+    fn synced_live_batch_cannot_advance_a_replaced_claim() {
+        check_live_batch_changed_during_lock_wait(true);
+    }
+
+    #[test]
+    fn synced_live_batch_cannot_advance_an_edited_suffix() {
+        check_live_batch_changed_during_lock_wait(false);
+    }
+
+    fn check_live_batch_changed_during_lock_wait(replace: bool) {
+        thread_local! {
+            static ON_BUSY: Cell<Option<std::sync::mpsc::Sender<()>>> = const { Cell::new(None) };
+        }
+
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let (id, mut grant) = open_live_append_fixture(&producer);
+        let path = grant.source.handoff_claim.as_ref().unwrap().path.clone();
+        let db_path = fixture.0.join("state/surveillance.db");
+        let (synced, wait) = std::sync::mpsc::channel();
+        let (locked, lock_ready) = std::sync::mpsc::channel();
+        let (busy, waiting) = std::sync::mpsc::channel();
+        let locker = thread::spawn(move || {
+            let db = rusqlite::Connection::open(db_path).unwrap();
+            wait.recv().unwrap();
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked.send(()).unwrap();
+            waiting.recv().unwrap();
+            if replace {
+                fs::rename(&path, path.with_extension("prior")).unwrap();
+                fs::write(&path, b"foreign").unwrap();
+            } else {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all_at(b"x", 8)
+                    .unwrap();
+            }
+            db.execute_batch("ROLLBACK").unwrap();
+        });
+        grant
+            .source
+            .space
+            .lock()
+            .unwrap()
+            .failure_db
+            .busy_handler(Some(|_| {
+                if let Some(busy) = ON_BUSY.take() {
+                    let _ = busy.send(());
+                }
+                false
+            }))
+            .unwrap();
+        AFTER_LIVE_SYNC.set(Some(Box::new(move || {
+            synced.send(()).unwrap();
+            lock_ready.recv().unwrap();
+            ON_BUSY.set(Some(busy));
+        })));
+        let read = |_: u64, buf: &mut [u8]| {
+            buf[0] = 7;
+            Ok(1)
+        };
+        let result =
+            grant.append_live_fragments(std::iter::once((1, &b"intent"[..], &b"commit"[..], read)));
+        locker.join().unwrap();
+        assert_eq!(result, Err(MediaError::File));
+        drop(grant);
+        let saved = storage
+            .lock()
+            .unwrap()
+            .recording_state(id)
+            .unwrap()
+            .unwrap();
+        let checkpoint = saved.checkpoint.unwrap();
+        assert_eq!((checkpoint.source_bytes, checkpoint.journal_bytes), (8, 12));
+        let handoff = producer.select_service_handoff(id, &|| false).unwrap();
+        let input = handoff.inputs().unwrap();
+        if replace {
+            assert!(input.is_none());
+        } else {
+            let input = input.unwrap();
+            assert_eq!((input.source_end, input.journal_end), (8, 12));
+            assert_eq!(input.source.metadata().unwrap().len(), 9);
+        }
+    }
+
+    #[test]
+    fn synced_live_batch_rejects_source_edit_between_file_syncs() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let (id, mut grant) = open_live_append_fixture(&producer);
+        let writer = grant.source.file.try_clone().unwrap();
+        BETWEEN_LIVE_SYNCS.set(Some(Box::new(move || {
+            writer.write_all_at(b"x", 8).unwrap();
+        })));
+        let read = |_: u64, buf: &mut [u8]| {
+            buf[0] = 7;
+            Ok(1)
+        };
+        assert_eq!(
+            grant.append_live_fragments(std::iter::once((1, &b"intent"[..], &b"commit"[..], read))),
+            Err(MediaError::File)
+        );
+        drop(grant);
+        let handoff = producer.select_service_handoff(id, &|| false).unwrap();
+        let inputs = handoff.inputs().unwrap().unwrap();
+        assert_eq!((inputs.source_end, inputs.journal_end), (8, 12));
+        let mut suffix = [0];
+        inputs.source.read_exact_at(&mut suffix, 8).unwrap();
+        assert_eq!(&suffix, b"x");
+    }
+
+    fn open_live_append_fixture(producer: &MediaProducer<'_>) -> (MediaId, RecordingGrant) {
+        let id = producer
+            .reserve_handoff(FIRST, PRODUCTION_LIMITS, 1)
+            .unwrap()
+            .media;
+        let mut grant = producer.open_handoff_writer(id).unwrap();
+        let (source, _, journal) = grant.files();
+        source.write_all(b"verified").unwrap();
+        journal.write_all(b"intentcommit").unwrap();
+        source.sync_all().unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        (id, grant)
+    }
+
+    fn check_live_batch_contention(hold_past_retry: bool) {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let (id, mut grant) = open_live_append_fixture(&producer);
+        let db_path = fixture.0.join("state/surveillance.db");
+        let (synced, wait) = std::sync::mpsc::channel();
+        let (locked, lock_ready) = std::sync::mpsc::channel();
+        let (settled, wait_settlement) = std::sync::mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            wait.recv().unwrap();
+            db.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked.send(()).unwrap();
+            if hold_past_retry {
+                wait_settlement.recv().unwrap();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            db.execute_batch("ROLLBACK").unwrap();
+        });
+        AFTER_LIVE_SYNC.set(Some(Box::new(move || {
+            synced.send(()).unwrap();
+            lock_ready.recv().unwrap();
+        })));
+        let copies = std::cell::Cell::new(0);
+        let read = |_: u64, buf: &mut [u8]| {
+            copies.set(copies.get() + 1);
+            buf[0] = 7;
+            Ok(1)
+        };
+        let result =
+            grant.append_live_fragments(std::iter::once((1, &b"intent"[..], &b"commit"[..], read)));
+        if hold_past_retry {
+            settled.send(()).unwrap();
+        }
+        locker.join().unwrap();
+        assert_eq!(copies.get(), 1);
+        let expected = if hold_past_retry {
+            assert_eq!(result, Err(MediaError::State(StorageError::Busy)));
+            (8, 12, WriterFile::Journal.code())
+        } else {
+            assert_eq!(result, Ok(None));
+            (9, 24, 0)
+        };
+        drop(grant);
+        drop(storage);
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        assert_eq!(storage.lock().unwrap().storage.db.query_row(
+            "SELECT replay_source_bytes, replay_journal_bytes, handoff_pending FROM media WHERE id = ?",
+            [id.0], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?, row.get::<_, i64>(2)?)),
+        ).unwrap(), expected);
+        let handoff = producer.select_service_handoff(id, &|| false).unwrap();
+        let mut budget = 1024;
+        let input = handoff
+            .checked_inputs(false, &mut HandoffVerification::default(), &mut budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (input.source_end, input.journal_end),
+            (expected.0, expected.1)
+        );
+        assert_eq!(input.source.metadata().unwrap().len(), 9);
+        assert_eq!(input.journal.metadata().unwrap().len(), 24);
+    }
+
+    #[test]
+    fn live_batch_refuses_partial_block_pressure_and_invalidates_failed_sync_credit() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let id = producer
+            .reserve_handoff(FIRST, PRODUCTION_LIMITS, 1)
+            .unwrap()
+            .media;
+        let mut grant = producer.open_handoff_writer(id).unwrap();
+        let (source, _, journal) = grant.files();
+        source.write_all(b"old").unwrap();
+        journal.write_all(b"old").unwrap();
+        source.sync_all().unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        let before = storage
+            .lock()
+            .unwrap()
+            .recording_state(id)
+            .unwrap()
+            .unwrap()
+            .checkpoint;
+        let append = |grant: &mut RecordingGrant| {
+            let read = |_: u64, buf: &mut [u8]| {
+                buf[0] = 7;
+                Ok(1)
+            };
+            grant.append_live_fragments(std::iter::once((1, &b"intent"[..], &b"commit"[..], read)))
+        };
+        let pool = Arc::clone(&grant.source.space);
+        pool.lock().unwrap().available_override = Some(0);
+        assert_eq!(
+            append(&mut grant),
+            Ok(Some(StageLossReason::ReservationFull))
+        );
+        assert_eq!(
+            storage
+                .lock()
+                .unwrap()
+                .recording_state(id)
+                .unwrap()
+                .unwrap()
+                .checkpoint,
+            before
+        );
+        {
+            let mut space = pool.lock().unwrap();
+            space.available_override = None;
+            space.fail_next_handoff_sync = Some((WriterFile::Source, libc::EIO));
+        }
+        assert_eq!(append(&mut grant), Err(MediaError::File));
+        assert_eq!(
+            storage
+                .lock()
+                .unwrap()
+                .recording_state(id)
+                .unwrap()
+                .unwrap()
+                .checkpoint,
+            before
+        );
+        let saved = storage.lock().unwrap();
+        let guard: i64 = saved
+            .storage
+            .db
+            .query_row(
+                "SELECT handoff_pending FROM media WHERE id = ?",
+                [id.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(guard, WriterFile::Journal.code());
+        drop(saved);
+        let space = pool.lock().unwrap();
+        for kind in [WriterFile::Source, WriterFile::Journal] {
+            assert_eq!(space.files[&(id, kind)].placed, 0);
+        }
+        drop(space);
+        drop(grant);
+        let handoff = producer.select_service_handoff(id, &|| false).unwrap();
+        let mut verification = HandoffVerification::default();
+        assert!(matches!(
+            handoff.checked_inputs(false, &mut verification, &mut 1),
+            Err(MediaError::State(StorageError::Busy))
+        ));
+        let inputs = handoff
+            .checked_inputs(false, &mut verification, &mut 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!((inputs.source_end, inputs.journal_end), (3, 3));
+    }
+
+    #[test]
+    fn late_live_batch_revocation_rolls_back_without_scanning_the_prefix() {
+        const PREFIX: u64 = 128 * 1024;
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let id = producer
+            .reserve_handoff(
+                FIRST,
+                RecordingLimits {
+                    source: PREFIX + 16,
+                    ..PRODUCTION_LIMITS
+                },
+                1,
+            )
+            .unwrap()
+            .media;
+        let mut grant = producer.open_handoff_writer(id).unwrap();
+        let (source, _, journal) = grant.files();
+        source.write_all(&vec![1; PREFIX as usize]).unwrap();
+        journal.write_all(b"old").unwrap();
+        source.sync_all().unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        HASH_READ_ERROR.set(Some(io::ErrorKind::Other));
+        let fragments = [false, true].into_iter().map(|revoked| {
+            (
+                1,
+                &b"intent"[..],
+                &b"commit"[..],
+                move |_, buf: &mut [u8]| {
+                    if revoked {
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    }
+                    buf[0] = 7;
+                    Ok(1)
+                },
+            )
+        });
+        let result = grant.append_live_fragments(fragments);
+        assert_eq!(HASH_READ_ERROR.take(), Some(io::ErrorKind::Other));
+        assert_eq!(result, Ok(Some(StageLossReason::Revoked)));
+        {
+            let budget = &grant.source.budget;
+            let mut space = grant.source.space.lock().unwrap();
+            let source = &space.files[&grant.source.key];
+            let journal = &space.files[&grant.journal.writer.key];
+            assert!(!source.dirty && !journal.dirty);
+            assert!(source.placed > 0 && journal.placed > 0);
+            let source_credit = u128::from(source.placed);
+            let needed =
+                space.reserved - space.placed() + space.capture_headroom(budget.unit).unwrap();
+            space.available_override =
+                Some(u64::try_from(u128::from(budget.floor) + needed).unwrap());
+            assert!(space.fits(budget, needed).unwrap());
+            assert!(!space.fits(budget, needed + source_credit).unwrap());
+        }
+        grant.seal_handoff(b"end 100\n").unwrap();
+        drop(grant);
+        let handoff = producer.select_service_handoff(id, &|| false).unwrap();
+        let input = handoff.inputs().unwrap().unwrap();
+        assert_eq!((input.source_end, input.journal_end), (PREFIX, 3));
+        assert_eq!(input.source.metadata().unwrap().len(), PREFIX);
+        assert_eq!(input.seal.as_deref(), Some("end 100\n"));
+    }
+
+    #[test]
+    fn live_successor_saves_one_allowance_across_writer_retirement() {
+        for funded in [true, false] {
+            let fixture = Fixture::new();
+            let settings = fixture.settings("delivery_routes = [2001]");
+            let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+            let producer = MediaProducer::new(&storage);
+            let request = OwnedPreviewRequest::live(
+                &settings,
+                crate::orchestrator::SessionId::restore(9),
+                1,
+                0,
+                5_000_000_000,
+                1,
+            );
+            let allocation =
+                production_prefix_for(&producer, RecordingStart::OwnedPreview(request));
+            let parent = ArchiveParent {
+                allocation,
+                cut: 100,
+            };
+            producer.prepare_rollover(parent).unwrap();
+            if !funded {
+                storage.lock().unwrap().transfer_budget.cap = 0;
+            }
+            let next = producer
+                .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+                .unwrap();
+            assert_eq!(
+                producer.reserve_rollover(parent, ROLLOVER_LIMITS, 2),
+                Ok(next)
+            );
+            {
+                let store = storage.lock().unwrap();
+                let (media, bytes, saved_funding) = store
+                    .storage
+                    .db
+                    .query_row(
+                        "SELECT media, pair_limit, funded FROM live_preview_handoffs",
+                        [],
+                        |row| {
+                            Ok((
+                                MediaId(row.get(0)?),
+                                row.get::<_, u64>(1)?,
+                                row.get::<_, bool>(2)?,
+                            ))
+                        },
+                    )
+                    .unwrap();
+                assert_eq!((media, saved_funding), (next.media, funded));
+                assert_eq!(usage(&store, true), if funded { bytes } else { 0 });
+                assert_ledger(&store);
+            }
+            producer
+                .reconcile_live_preview_writer(allocation.media, true)
+                .unwrap();
+            producer
+                .rollover_outcome(allocation.media, 100, true)
+                .unwrap();
+            producer
+                .rollover_transferred(allocation.media, None, None)
+                .unwrap();
+            assert_eq!(
+                producer.finish_rollover(allocation.media, 2),
+                Err(MediaError::Unavailable)
+            );
+            producer.retire_at(next.media, 2).unwrap();
+            drop(storage);
+            let store = MediaStorage::open(&settings).unwrap();
+            let (allowances, charge) = store
+                .storage
+                .db
+                .query_row(
+                    "SELECT count(*), coalesce(sum(pair_limit * funded), 0)
+                 FROM live_preview_handoffs WHERE media = ? AND incident = ?",
+                    (next.media.0, allocation.part.incident.0),
+                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+                )
+                .unwrap();
+            assert_eq!(allowances, 1);
+            assert_eq!(usage(&store, true), charge);
+            assert_eq!(charge != 0, funded);
+            assert_ledger(&store);
+        }
+    }
 
     #[test]
     fn pending_rollover_stop_fences_replay_until_saved() {

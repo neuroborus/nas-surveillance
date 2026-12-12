@@ -1292,6 +1292,7 @@ fn publish_archive_part(
             media,
             closed_ms,
             rollover.map(|r| r.cut),
+            false,
             cancelled,
         )?;
         return Ok(ArchiveServicePublication::NoPlayablePrefix);
@@ -1393,6 +1394,7 @@ fn publish_archive_part(
                 media,
                 closed_ms,
                 rollover.map(|r| r.cut),
+                false,
                 cancelled,
             )?;
             return Ok(ArchiveServicePublication::NoPlayablePrefix);
@@ -1680,6 +1682,7 @@ fn publish_archive_part(
         media,
         closed_ms,
         rollover.map(|r| r.cut),
+        true,
         cancelled,
     )?;
     Ok(ArchiveServicePublication::NoPrefix {
@@ -1692,9 +1695,11 @@ fn retire_invalid_stage(
     media: MediaId,
     closed_ms: i64,
     cut: Option<i64>,
+    checked_input: bool,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(), MediaError> {
     check_replay(cancelled)?;
+    producer.reconcile_live_preview_writer(media, checked_input)?;
     if let Some(cut) = cut {
         producer.rollover_outcome(media, cut, true)?;
         producer.rollover_transferred_checked(media, None, None, cancelled)?;

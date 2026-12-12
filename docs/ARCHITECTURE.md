@@ -291,15 +291,14 @@ filesystem ID. Volumes require birth times and readable Btrfs subvolume IDs.
 Eligible retention precedes owned recording admission. Storage reserves a
 writer slot and the complete source, output and journal grant. One transaction
 commits the grant with the incident and its first part and preview intents,
-or with the successor part. Pressure preserves existing grants and unexpired
-originals and leaves no partial incident or successor. Slots stay charged
-through descriptor cleanup and pool settlement. The archive and spool caps
-count committed and granted bytes. Pool charges round each file ceiling to
-its allocation unit and include partial-tail headroom and, for owned recording
-files, a metadata block. Btrfs subvolumes on the same filesystem share pool
-charges and the archive free-space floor. Preview and transfer reservations
-count against their spool pool. Transfers can sync an append-only anonymous
-payload or attach a completed one, keeping its descriptor through cleanup.
+or with the successor part. A live preview's first successor link saves a spool
+allowance through writer retirement, funded when capacity permits. Archive
+pressure preserves existing grants and unexpired originals and creates no
+partial incident or successor. Slots stay charged through cleanup and pool
+settlement. Pool charges round ceilings and include tail headroom and metadata
+for owned files. Btrfs subvolumes share charges and the archive free-space floor
+on the same filesystem. Preview and transfer reservations use the spool pool.
+Transfers can sync or attach anonymous payloads and keep custody through cleanup.
 
 Bounded writers forbid holes. Rewrite headroom covers copy-on-write, including
 the conservative legacy source budget and extra blocks for multi-block output
@@ -325,12 +324,12 @@ and output generation. Standalone grants reopen through their original APIs.
 V9 stamps production rows at admission and saves the source and journal
 offsets with a streaming digest after fragment synchronization. A missing
 or torn seal leaves an interrupted prefix. Recovery verifies exact input
-claims and the digest with read-only descriptors. Confirmed input writeback
-failure or definitive verification failure retires the grant. Read errors
-leave the prefix available to retry. Capacity errors fence the generation
-and recovery checks headroom before selecting replacement names.
-Reset keeps the output ceiling and copy-on-write reservation. Interrupted
-writeback and output failures fence the generation. Recovery records an
+claims and the digest with read-only descriptors. Live writer batches advance
+both offsets after checking file versions across sync and under the SQLite
+write lock. A clean loss reaches the collector for rollover or seal. Rollback
+restores prefix placement credit. Uncertain writes keep the guard for replay.
+Reset keeps the output ceiling and copy-on-write reservation. Capacity errors,
+interrupted writeback and output failures fence the generation. Recovery records an
 output-only replacement intent and syncs removal of the old claim before
 registering a fresh claim. A durable attempt limit bounds collisions, and
 retirement preserves foreign entries and surviving route work.
@@ -793,10 +792,11 @@ names. The descriptor preview engine uses the same checked owner and one
 spool grant for staged inputs, output and transient work. Synced staging
 cleanup and pool settlement precede ready offers. When a preview requires
 archive coverage, archive publication releases the writer slot while the
-contributing files stay charged until checked custody or durable disposition.
+files stay charged until checked custody or durable disposition. Exact live
+range pins also protect staging from retirement.
 
-The recorder cuts at verified closed GOPs, assigns whole AAC packets and caps
-the span from earliest media to latest track end. The fixed stop survives seal and retry.
+The recorder cuts at verified closed GOPs, assigns whole AAC packets and caps the
+full A/V span. The fixed stop survives seal and retry.
 One cut interval stays in byte-bounded history through a deferred slot wait
 and successor claim retries. The successor resumes the incident at the committed
 floor. Publication frees the writer slot and retains the prefix charge through
