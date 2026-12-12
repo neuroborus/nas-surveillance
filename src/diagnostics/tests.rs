@@ -114,7 +114,7 @@ fn symlink_destination_is_rejected_without_writing() {
 #[ignore = "requires FFmpeg and FFprobe"]
 fn precursor_decodes_the_closed_original_before_preview_readiness_times_out() {
     let fixture = Fixture::new();
-    let trace = Arc::<Trace>::default();
+    let trace = Arc::new(Trace::with_preview_withheld());
     let result = run(
         &fixture.0,
         Instant::now() + Duration::from_secs(45),
@@ -128,6 +128,7 @@ fn precursor_decodes_the_closed_original_before_preview_readiness_times_out() {
         "{error}"
     );
     assert!(trace.decoded());
+    assert!(trace.preview_withheld());
     assert_eq!(trace.acknowledgements(), 0);
     fixture.assert_empty();
 }

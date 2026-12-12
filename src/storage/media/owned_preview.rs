@@ -42,7 +42,6 @@ pub struct OwnedPreviewRequest {
 }
 
 impl OwnedPreviewRequest {
-    #[cfg(test)]
     pub(crate) fn live(
         settings: &Settings,
         epoch: SessionId,
@@ -594,6 +593,23 @@ impl MediaProducer<'_> {
     }
 }
 
+impl MediaStorage {
+    fn finish_produced_preview<'a>(
+        &mut self,
+        file: &'a FileTransition,
+        size: u64,
+        deadline: Instant,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<FileCleanup<'a>, MediaError> {
+        if self.owner.admission.is_closed() {
+            return Err(MediaError::Unavailable);
+        }
+        let check = || check_progress(deadline, cancel);
+        check()?;
+        self.finish_file_transition_checked(file, size, &check)
+    }
+}
+
 impl Owner<'_> {
     fn produce_preview(
         &mut self,
@@ -788,10 +804,14 @@ impl Owner<'_> {
         let size = turn
             .file
             .run_checked(&|| check_progress(deadline, &cancelled))?;
+        #[cfg(test)]
+        if let Some(stall) =
+            self.access(|store| Ok(store.stall_preview_ready.lock().unwrap().take()))?
+        {
+            stall(cancel);
+        }
         let cleanup = self.access(|store| {
-            store.eligible_owned_preview(incident, clock.now())?;
-            check_progress(deadline, &cancelled)?;
-            store.finish_file_transition(&turn.file, size)
+            store.finish_produced_preview(&turn.file, size, deadline, &cancelled)
         })?;
         cleanup.run()?;
         if turn.file.preview_recovery.get().is_some() {
@@ -3886,17 +3906,47 @@ pub(super) mod tests {
 
     #[test]
     fn owned_preview_expiry_while_waiting_for_sqlite_preserves_archive_custody() {
+        check_owned_preview_ready_lock_wait(ReadyLockWait::Expiry);
+    }
+
+    #[test]
+    fn owned_preview_shutdown_while_waiting_for_sqlite_preserves_archive_custody() {
+        check_owned_preview_ready_lock_wait(ReadyLockWait::ProducerShutdown);
+    }
+
+    #[test]
+    fn owned_preview_maintenance_shutdown_while_waiting_for_sqlite_preserves_archive_custody() {
+        check_owned_preview_ready_lock_wait(ReadyLockWait::MaintenanceShutdown);
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReadyLockWait {
+        Expiry,
+        ProducerShutdown,
+        MaintenanceShutdown,
+    }
+
+    fn check_owned_preview_ready_lock_wait(case: ReadyLockWait) {
         use std::{sync::mpsc, thread};
 
         type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
-        static BUSY_GATE: Mutex<Option<Gate>> = Mutex::new(None);
+        thread_local! {
+            static BUSY_GATE: std::cell::RefCell<Option<Gate>> = const { std::cell::RefCell::new(None) };
+        }
         let fixture = Fixture::new();
         let (settings, store) = open_at_minimum(&fixture);
         let store = Mutex::new(store);
         let producer = MediaProducer::new(&store);
+        let shutdown = !matches!(case, ReadyLockWait::Expiry);
+        let clock_ms = if shutdown {
+            wall_time_ms().unwrap()
+        } else {
+            request().clock_ms
+        };
         let archive = producer
             .reserve_handoff(
                 RecordingStart::OwnedPreview(OwnedPreviewRequest {
+                    clock_ms,
                     custody: PreviewCustody::RetainArchivePrefix,
                     ..request()
                 }),
@@ -3924,35 +3974,66 @@ pub(super) mod tests {
         store
             .close_owned_preview(part.incident, epoch(), request().end_ns)
             .unwrap();
-        let expires = 15_137 + store.retention_ms;
+        let expires = clock_ms + 5_137 + store.retention_ms;
         let mut file = accept_fixture_preview(&mut store, part, expires - 60_000);
+        if matches!(case, ReadyLockWait::MaintenanceShutdown) {
+            let id = file.media.id;
+            drop(file);
+            file = store
+                .prepare_maintenance_file(FileCandidate::Publication(id), expires - 60_000)
+                .unwrap();
+        }
         let size = file.run().unwrap();
         let external =
             Connection::open(settings.storage().state_path.join("surveillance.db")).unwrap();
         external.execute_batch("BEGIN IMMEDIATE").unwrap();
         let (entered, wait) = mpsc::channel();
         let (release, stalled) = mpsc::channel();
-        *BUSY_GATE.lock().unwrap() = Some((entered, stalled));
-        store.set_test_busy_handler(|_| {
-            let Some((entered, stalled)) = BUSY_GATE.lock().unwrap().take() else {
-                return false;
-            };
-            entered.send(()).unwrap();
-            stalled.recv_timeout(Duration::from_secs(8)).unwrap();
-            true
-        });
-        let clock = PreviewClock::new(expires - 1_000);
+        let clock = PreviewClock::new(expires - if shutdown { 60_000 } else { 1_000 });
         file.preview_clock = Some(clock);
+        let admission = store.owner.admission.clone();
+        let cancelled = AtomicBool::new(false);
         thread::scope(|scope| {
-            let finishing = scope.spawn(|| {
-                assert!(matches!(
-                    store.finish_file_transition(&file, size),
-                    Err(MediaError::Unavailable)
-                ));
+            let store = &mut store;
+            let file = &file;
+            let cancelled = &cancelled;
+            let finishing = scope.spawn(move || {
+                BUSY_GATE.set(Some((entered, stalled)));
+                store.set_test_busy_handler(|_| {
+                    let Some((entered, stalled)) = BUSY_GATE.take() else {
+                        return false;
+                    };
+                    entered.send(()).unwrap();
+                    stalled.recv_timeout(Duration::from_secs(8)).unwrap();
+                    true
+                });
+                match case {
+                    ReadyLockWait::MaintenanceShutdown => {
+                        assert!(store.finish_maintenance_file(file, Ok(size)).is_none());
+                        assert!(store.recovery_failures.iter().any(|failure| {
+                            failure.media == file.media.id
+                                && failure.error == MediaError::Unavailable
+                        }));
+                    }
+                    ReadyLockWait::Expiry | ReadyLockWait::ProducerShutdown => {
+                        let deadline = Instant::now() + Duration::from_secs(16);
+                        assert!(matches!(
+                            store.finish_produced_preview(file, size, deadline, &|| {
+                                cancelled.load(Ordering::Acquire)
+                            }),
+                            Err(MediaError::Unavailable)
+                        ));
+                    }
+                }
             });
             wait.recv_timeout(Duration::from_secs(8)).unwrap();
-            while clock.now() < expires {
-                thread::sleep(Duration::from_millis(5));
+            if shutdown {
+                admission.close();
+                cancelled.store(true, Ordering::Release);
+            } else {
+                while clock.now() < expires {
+                    thread::sleep(Duration::from_millis(5));
+                }
             }
             external.execute_batch("ROLLBACK").unwrap();
             release.send(()).unwrap();
@@ -3970,6 +4051,19 @@ pub(super) mod tests {
             .unwrap();
         assert!(!custody);
         assert!(store.archive_holds_preview_prefix(part.incident).unwrap());
+        if shutdown {
+            let id = file.media.id;
+            assert!(
+                store
+                    .automatic_jobs_after_at(id, None, clock.now())
+                    .unwrap()
+                    .is_empty()
+            );
+            drop(file);
+            drop(store);
+            let reopened = MediaStorage::open(&settings).unwrap();
+            assert!(reopened.get(id, "ready").is_ok());
+        }
     }
 
     #[test]

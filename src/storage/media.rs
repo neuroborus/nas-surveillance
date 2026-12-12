@@ -1696,6 +1696,9 @@ impl PreparedMediaStorage {
     }
 }
 
+#[cfg(test)]
+type PreviewReadyGate = Box<dyn FnOnce(&AtomicBool) + Send>;
+
 /// The synchronous owner issues file handles for workers outside SQLite.
 pub struct MediaStorage {
     pub(crate) diagnostic_trace: std::sync::OnceLock<Arc<crate::diagnostics::Trace>>,
@@ -1749,6 +1752,8 @@ pub struct MediaStorage {
     owner: Arc<StoreOwner>,
     #[cfg(test)]
     stall_mux: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    stall_preview_ready: Mutex<Option<PreviewReadyGate>>,
     #[cfg(test)]
     stall_successor_init: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
@@ -2129,6 +2134,8 @@ impl MediaStorage {
             #[cfg(test)]
             stall_mux: None,
             #[cfg(test)]
+            stall_preview_ready: Mutex::default(),
+            #[cfg(test)]
             stall_successor_init: None,
             #[cfg(test)]
             force_earlier_archive_cut: false,
@@ -2488,6 +2495,14 @@ impl MediaStorage {
     #[cfg(test)]
     pub(crate) fn stall_next_mux(&mut self, stall: impl FnOnce() + Send + 'static) {
         self.stall_mux = Some(Box::new(stall));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_next_preview_ready(
+        &self,
+        stall: impl FnOnce(&AtomicBool) + Send + 'static,
+    ) {
+        *self.stall_preview_ready.lock().unwrap() = Some(Box::new(stall));
     }
 
     pub(crate) fn startup_admission(&self) -> Option<StartupAdmission> {
@@ -2991,12 +3006,12 @@ impl MediaStorage {
 
     fn commit_publication(
         &mut self,
-        media: &Media,
+        file: &FileTransition,
         size: u64,
-        ready: Option<&ReadyFile>,
-        preview_clock: Option<owned_preview::PreviewClock>,
-        retained: Option<(u64, u64)>,
+        check: &impl Fn() -> Result<(), MediaError>,
     ) -> Result<(), MediaError> {
+        let media = &file.media;
+        let retained = file.retained.get().copied();
         let published_ms = (media.journal_bytes() != 0)
             .then(wall_time_ms)
             .transpose()?;
@@ -3004,9 +3019,14 @@ impl MediaStorage {
             .storage
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        check()?;
         if media.owned_preview {
+            // Shutdown can close admission while SQLite waits for the writer.
+            if self.owner.admission.is_closed() {
+                return Err(MediaError::Unavailable);
+            }
             let incident = IncidentId(media.spool_incident.ok_or(MediaError::File)?);
-            let now = preview_clock.ok_or(MediaError::File)?.now();
+            let now = file.preview_clock.ok_or(MediaError::File)?.now();
             if !Self::preview_eligible(&tx, incident, now)? {
                 return Err(MediaError::Unavailable);
             }
@@ -3064,7 +3084,7 @@ impl MediaStorage {
             }
         }
         if media.handoff || media.owned_preview {
-            let ready = ready.ok_or(MediaError::File)?;
+            let ready = file.ready.get().ok_or(MediaError::File)?;
             if media.validated_bytes != Some(size) || !ready.has_length_and_unchanged_entry(size)? {
                 return Err(MediaError::File);
             }
@@ -3471,6 +3491,15 @@ impl MediaStorage {
         file: &'a FileTransition,
         size: u64,
     ) -> Result<FileCleanup<'a>, MediaError> {
+        self.finish_file_transition_checked(file, size, &|| Ok(()))
+    }
+
+    fn finish_file_transition_checked<'a>(
+        &mut self,
+        file: &'a FileTransition,
+        size: u64,
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> Result<FileCleanup<'a>, MediaError> {
         let media = &file.media;
         if media.owned_preview && file.transition == RecoveryTransition::Publication {
             let clock = file.preview_clock.ok_or(MediaError::File)?;
@@ -3491,13 +3520,7 @@ impl MediaStorage {
         }
         match file.transition {
             RecoveryTransition::Publication => {
-                self.commit_publication(
-                    media,
-                    size,
-                    file.ready.get(),
-                    file.preview_clock,
-                    file.retained.get().copied(),
-                )?;
+                self.commit_publication(file, size, check)?;
                 if media.owned_preview
                     && let Some(trace) = self.diagnostic_trace.get()
                 {

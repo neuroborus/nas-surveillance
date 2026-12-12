@@ -792,10 +792,6 @@ pub(in crate::storage::media) fn reconcile_page(
 impl MediaProducer<'_> {
     /// One cancellable preview turn. Deferred work stays under its original
     /// request identity and cannot monopolize the worker on retry.
-    #[allow(
-        dead_code,
-        reason = "The supervised runtime starts this worker after integration"
-    )]
     pub(crate) fn advance_live_preview(&self, cancel: &AtomicBool) -> Result<bool, MediaError> {
         if cancel.load(Ordering::Acquire) {
             return Ok(false);

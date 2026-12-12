@@ -8,8 +8,8 @@ tests use generated media and fake HTTP. The amd64 package pins the Rust builder
 and Ubuntu runtime with non-root Compose and scoped mounts.
 The synthetic driver is callable in process. The executable and HOST acceptance are pending.
 Schema v12 adds live-preview metadata after v11 production rollover.
-Hosted transfer workspaces share the checked spool budget. The checked runtime
-owns capture and rollover. Startup reconciles live preview inputs before worker activation.
+Hosted transfer workspaces share the checked spool budget. The checked runtime owns
+capture, rollover and live preview production after input reconciliation.
 [Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
@@ -368,9 +368,9 @@ Shutdown stops new lookups and retains live proofs through receipt settlement.
 Before `Complete`, startup replays writers through the prepare-time cutoff, then
 closes interrupted live preview windows and checks saved pairs in bounded pages.
 Verified pairs restore placement credit against existing spool charges. Partial
-pairs keep custody and defer retry. At `Complete`, surveillance follows saved intent.
-Surveillance, snapshots and clips verify scratch before device access. Maintenance retries
-deferred writers in bounded pages. Fresh writers recheck admission under the SQLite write lock.
+pairs keep custody and defer retry. At `Complete`, surveillance follows saved
+intent and the supervised preview worker starts processing. Capture verifies scratch before device access.
+Maintenance retries deferred writers in pages. Fresh writer admission and every owned-preview ready commit recheck shutdown under the SQLite write lock.
 Rollback, cancellation and fatal failure fence effects before joining workers and
 releasing custody. Accepted writes settle and saved intent survives. Terminal
 polling loss marks transport unavailable and leaves capture and delivery active.
@@ -792,8 +792,8 @@ names. The descriptor preview engine uses the same checked owner. One spool
 grant covers staged inputs, output and transient work through synced cleanup and
 settlement before ready offers. Archive publication frees the writer slot. Preview
 pins keep staging charged until checked custody or durable disposition.
-The live worker assembles a verified source and journal pair on spool, credits
-any funded successor allowance, and converts its producer grant once.
+The live worker assembles a verified spool pair, credits funded successor allowance
+and converts its producer grant once.
 
 The recorder cuts at verified closed GOPs, assigns whole AAC packets and caps the full A/V span.
 A preview window stays with its incident through rollover. Disjoint windows share one history byte cap.
@@ -802,7 +802,7 @@ Quiet tails close on their capture clock after disarm, camera loss during reopen
 Original sealing precedes missing-link recovery. Cancellable verification rechecks prefix paths under the SQLite write lock.
 Publication resumes service writers after startup, frees writer slots and retains prefix charges through disposition.
 Pair descriptors close before unlink, sync and charge release. Shutdown retries pending stops and closures within bounds.
-Live request selection and the supervised preview worker are pending.
+Checked admission declares a five-second preview that can become ready while its original is still open.
 [Publication coverage](TESTING.md#synthetic-media-gate) ·
 [Owned preview fixtures and source receipts](TESTING.md#bounded-startup-replay)
 
@@ -898,10 +898,10 @@ The verifier revokes scopes after the scheduler settles shutdown receipts. [Host
 ## Hosted video preparation
 
 Hosted preparation verifies H.264 with AAC or video-only MP4 below both upload
-ceilings. Archive splits verify independent decoding and source-relative A/V
-coverage. Preparation tries keyframe copy, then bounded encoding with fresh
-AAC priming at interior cuts and silence across audio gaps. Previews and manual
-clips fit one payload. The archive original stays intact.
+ceilings. Archive splits preserve originals and verify decoding and source A/V
+coverage. Preparation tries keyframe copy, then bounded encoding with fresh AAC
+priming at cuts and silence across gaps. Previews and manual clips fit one payload.
+Raw packet timing verifies the video tail when FFprobe shortens an edited last frame.
 
 FFmpeg and FFprobe use descriptors and reject fragmented or external media
 references. A locked workspace holds one unnamed candidate via `O_TMPFILE`,

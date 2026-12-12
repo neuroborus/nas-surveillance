@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     camera::{MediaLease, queue_limits},
-    config::Settings,
+    config::{PREVIEW_SECONDS, Settings},
     encoding::AAC_SAMPLES,
     orchestrator::{EffectOutcome, RecordingId, RecordingWriteError, SessionId},
     recording::{
@@ -23,8 +23,8 @@ use crate::{
     },
     storage::{
         ArchiveParent, EventPartId, Incident, IncidentId, MediaError, MediaId, MediaProducer,
-        MediaStorage, PreviewCustody, ReadyMedia, RecordingAllocation, RecordingLimits,
-        RecordingStart, RecoveryTransition,
+        MediaStorage, OwnedPreviewRequest, PreviewCustody, ReadyMedia, RecordingAllocation,
+        RecordingLimits, RecordingStart, RecoveryTransition,
     },
 };
 
@@ -37,6 +37,7 @@ use super::{
 pub(super) fn ports(
     settings: Arc<Settings>,
     store: Arc<Mutex<MediaStorage>>,
+    live_preview: bool,
 ) -> (ArchiveRecorder, ArchivePublisher) {
     // The recorder is the only service admission owner. Fence discovery from
     // allocation through writer registration, when no writer claim exists yet.
@@ -49,6 +50,7 @@ pub(super) fn ports(
             settings: Arc::clone(&settings),
             store: Arc::clone(&store),
             admitting: Arc::clone(&admitting),
+            live_preview,
             preview_windows: Vec::new(),
             session: None,
             active: None,
@@ -276,6 +278,7 @@ struct PreviewTail {
 }
 
 pub(super) struct ArchiveRecorder {
+    live_preview: bool,
     preview_windows: Vec<PreviewWindow>,
     settings: Arc<Settings>,
     store: Arc<Mutex<MediaStorage>>,
@@ -319,12 +322,11 @@ impl ArchiveRecorder {
         }
     }
 
-    pub(super) fn start_recording(
+    fn start_recording(
         &mut self,
         id: RecordingId,
         trigger: Duration,
         cancelled: &AtomicBool,
-        preview: Option<crate::storage::OwnedPreviewRequest>,
     ) -> RecorderStart {
         let Some(session) = self
             .session
@@ -344,6 +346,16 @@ impl ArchiveRecorder {
         self.admitting.store(true, Ordering::Release);
         let producer = MediaProducer::new(&self.store);
         let generation = session.selection.generation.load(Ordering::Acquire);
+        let preview = self.live_preview.then(|| {
+            OwnedPreviewRequest::live(
+                &self.settings,
+                id.session(),
+                generation,
+                capture_ns(trigger),
+                capture_ns(trigger + Duration::from_secs(PREVIEW_SECONDS.into())),
+                triggered_at_ms,
+            )
+        });
         let start = preview.map_or(
             RecordingStart::Incident { triggered_at_ms },
             RecordingStart::OwnedPreview,
@@ -1130,7 +1142,7 @@ impl Recorder for ArchiveRecorder {
         trigger: Duration,
         cancelled: &AtomicBool,
     ) -> RecorderStart {
-        self.start_recording(id, trigger, cancelled, None)
+        self.start_recording(id, trigger, cancelled)
     }
 
     fn start_successor(
@@ -1765,5 +1777,118 @@ impl Publication for ArchivePublisher {
                 shutdown,
             )
             .map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        orchestrator::{DesiredState, MediaCompletion, MediaEffect, Orchestrator},
+        service::tests::Fixture,
+    };
+    #[test]
+    fn deferred_preview_successor_keeps_history_beyond_the_first_gop() {
+        let fixture = Fixture::new();
+        let settings = Arc::new(fixture.archive_settings_with_bounds(false, 5, 2));
+        let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+        let (mut recorder, _) = ports(Arc::clone(&settings), Arc::clone(&store), true);
+        let (mut core, Some(MediaEffect::Acquire(session))) =
+            Orchestrator::new(DesiredState::Armed, &[])
+        else {
+            panic!("expected acquisition");
+        };
+        core.complete_media(MediaCompletion::Acquisition(
+            session,
+            EffectOutcome::Succeeded,
+        ));
+        let Some(MediaEffect::StartRecording(id)) = core.start_recording() else {
+            panic!("expected recording");
+        };
+        let sec = Duration::from_secs;
+        let selection = Arc::new(SelectionClock::default());
+        selection.generation.store(1, Ordering::Release);
+        selection.active.store(true, Ordering::Release);
+        selection.advance(sec(6));
+        recorder.begin_session(
+            session,
+            CaptureEpoch::sample(sec(12)),
+            Duration::ZERO,
+            Arc::clone(&selection),
+        );
+
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            recorder.start_recording(id, sec(1), &cancelled),
+            RecorderStart::Started
+        );
+        let outgoing = recorder.active.take().unwrap();
+        let allocation = outgoing.stage.archive_allocation().unwrap();
+        let cut = sec(2);
+        let parent = ArchiveParent {
+            allocation,
+            cut: capture_ns(cut),
+        };
+        let producer = MediaProducer::new(&store);
+        recorder.defer_preview_tail(&outgoing, cut);
+        recorder
+            .close(
+                outgoing.stage,
+                cut,
+                recorder.session.as_ref().unwrap().epoch,
+                None,
+                false,
+            )
+            .unwrap()
+            .wait()
+            .unwrap();
+        producer.prepare_rollover(parent).unwrap();
+        producer
+            .reserve_rollover(parent, recorder.limits, unix_ms(SystemTime::now()).unwrap())
+            .unwrap();
+        producer
+            .rollover_outcome(allocation.media, parent.cut, true)
+            .unwrap();
+        *recorder.continuation.lock().unwrap() = Some(LiveContinuation {
+            parent,
+            capture: Arc::downgrade(&selection),
+            generation: 1,
+            activity: 0,
+            rollover_boundary: Some(capture_ns(cut)..capture_ns(sec(3))),
+            preview: None,
+        });
+
+        let history = &mut recorder.session.as_mut().unwrap().history;
+        for at in [sec(2), sec(4), sec(5)] {
+            history.retain_ingress(MediaLease::history_fixture(at), at);
+        }
+        let pending = recorder.history_boundaries();
+        recorder
+            .session
+            .as_mut()
+            .unwrap()
+            .history
+            .settle_ingress(sec(12), false, &pending);
+        let retained = |history: &RecordingMonitor| {
+            history
+                .units()
+                .map(|unit| unit.info().timing.presentation_ns)
+                .collect::<Vec<_>>()
+        };
+        let expected = [capture_ns(sec(2)), capture_ns(sec(4)), capture_ns(sec(5))];
+        assert_eq!(
+            retained(&recorder.session.as_ref().unwrap().history),
+            expected
+        );
+        assert_eq!(
+            recorder.start_successor(id, sec(1), allocation, cut, &cancelled),
+            RecorderStart::Started
+        );
+        let resumed = recorder.history_boundaries();
+        let history = &mut recorder.session.as_mut().unwrap().history;
+        history.settle_ingress(sec(12), false, &resumed);
+        assert_eq!(retained(history), expected);
+        assert_eq!(recorder.active.as_ref().unwrap().floor, cut);
+        recorder.poll().unwrap();
     }
 }

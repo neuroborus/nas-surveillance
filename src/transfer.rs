@@ -1723,7 +1723,6 @@ fn decode(
     )?;
     if !success
         || frames.is_empty()
-        || (video_end - video.span.end).abs() > CLOCK_TOLERANCE_US
         || audio.is_some_and(
             |audio| match (audio.coverage.first(), audio.coverage.last()) {
                 (Some(first), Some(last)) => {
@@ -1736,7 +1735,63 @@ fn decode(
     {
         return Err(malformed);
     }
+    // FFprobe can subtract an empty leading edit from the last packet
+    // duration a second time. Check the underlying packet duration
+    // before accepting an otherwise verified edited stream.
+    if (video_end - video.span.end).abs() > CLOCK_TOLERANCE_US
+        && (video.span.start <= 0
+            || (video_end - video.span.length()).abs() > CLOCK_TOLERANCE_US
+            || !raw_video_tail_matches(file, directory, control, video.span, &frames)?)
+    {
+        return Err(malformed);
+    }
     Ok(frames)
+}
+
+fn raw_video_tail_matches(
+    file: &File,
+    directory: Option<&File>,
+    control: &Control,
+    span: Span,
+    frames: &[VideoFrame],
+) -> Result<bool, TransferError> {
+    let mut command = media_command("ffprobe", file, directory)?;
+    command.args([
+        "-ignore_editlist",
+        "1",
+        "-select_streams",
+        "v:0",
+        "-show_packets",
+        "-show_entries",
+        "packet=pts_time,duration_time",
+        "-of",
+        "compact",
+        "fd:",
+    ]);
+    let mut tail: Option<(i64, i64)> = None;
+    let success = run_tool(
+        command,
+        control,
+        Some(&mut |line| {
+            if line.starts_with("packet|") {
+                let at = timestamp(probe_field(line, "pts_time"))?;
+                let duration = timestamp(probe_field(line, "duration_time"))?;
+                if duration <= 0 {
+                    return Err(TransferError::MalformedMedia);
+                }
+                if tail.is_none_or(|(last, _)| at > last) {
+                    tail = Some((at, at + duration));
+                }
+            }
+            Ok(())
+        }),
+        None,
+    )?;
+    Ok(success
+        && tail.zip(frames.last()).is_some_and(|((at, end), last)| {
+            (at + span.start - last.pts).abs() <= CLOCK_TOLERANCE_US
+                && (end - span.length()).abs() <= CLOCK_TOLERANCE_US
+        }))
 }
 
 fn probe_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {

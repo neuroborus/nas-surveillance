@@ -741,16 +741,16 @@ and twelve normal-launch cases on Rust 1.96 and FFmpeg 6.1.1.
 
 Focused development covered preflight, export custody, source markers, exact
 crops, held decode, playback leases, preview retries and rebuilds, signals and teardown.
-Real-time service fixtures share one capture guard. On v11,
-the original decoded before the 45-second work deadline expired with zero
-acknowledgements or retained exports. The scheduler fixture used `fail_preview`.
+The v11 precursor decoded the original before timeout. On v12 the fixture holds preview readiness
+and verifies the same 45-second timeout after original decode, with zero acknowledgements and
+an empty output directory after joined cleanup (Rust 1.100.1, FFmpeg and FFprobe 6.1.1).
 The operator owns v12 paired exports and receipts, repeat decoding against
 fixed HOST schedules, executable signals and reaping, and package/trace proofs.
 
 ### Bounded startup replay
 
-Startup fixtures cover recovery, replay pages, stable IDs and delivery panic precedence.
-At full spool, v10 replay dispatches ready work and keeps blocked output charged.
+Startup tests cover replay paging, stable IDs and delivery panic precedence. At full
+spool, v10 replay dispatches ready work and keeps blocked output charged.
 Live preview fixtures cover skipped pages, owner-lock cancellation, writer fencing,
 no-prefix disposition, expiry and placement credit. They cover partial pairs below the
 admission floor, detached audio drain, saved cuts, claim changes and successor allowances.
@@ -761,16 +761,16 @@ The v11 fixtures cover fixed cuts, link and seal faults, slot pressure, pinned e
 Marked recovery checks journal and muxed A/V gaps and AAC during slot waits. Successor allowances survive retirement.
 Live batches reject edits during contention, report clean loss and seal at exact headroom without a prefix scan.
 Focused tests covered cut-limited collection, successor discard before confirmation and sealed-prefix verification under SQLite contention.
-Quiet tails preserved the stop and closure through release, same-generation reopen and failed marking. Cancelled intake released the writer during live capture.
-FFmpeg fixtures passed for live successor capture during stalled seal, reopen from a committed IDR and signal during a busy stop.
+Quiet tails preserve stop and closure through release, reopen, marking failure and cancelled intake. FFmpeg fixtures cover a stalled seal, IDR reopen and a busy stop.
+The r500 fixture verified leases at 2, 4 and 5 seconds before and after deferred successor admission.
 
 #### Checked interface lifecycle
 
-The typed substitute decodes generated A/V, denies unauthorized control, settles a
-receipt and skips revoked routes. Startup covers rollback, notice proof withdrawal,
-terminal polling loss, scratch rejection in all three roles and spool revocation.
-Capture-only checks source-open protection, the first live writer and maintenance
-without outbound attempts. Shutdown fixtures fence fresh admission and manual handoff.
+The typed substitute decodes generated A/V, denies unauthorized control, settles a receipt and skips revoked routes.
+The hosted fake received and independently decoded a five-second preview while its original was open and an older archive mux was stalled.
+The matched attempt settled its receipt on FFmpeg and FFprobe 6.1.1. Under SQLite lock contention, shutdown left both producer and maintenance retries in `publishing` until reopen.
+Startup covers rollback, notice proof withdrawal, polling loss, scratch rejection and spool revocation. Capture-only checks cover source protection, first writer and maintenance.
+Shutdown fixtures fence fresh admission and manual handoff.
 The initial import passed 36 focused development tests. Combined Native FINALIZE
 passed 389 workspace and 62 media tests on Rust 1.100.1 and FFmpeg 6.1.1-3ubuntu5.
 

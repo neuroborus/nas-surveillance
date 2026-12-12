@@ -73,6 +73,10 @@ struct Observations {
     #[cfg(test)]
     original_decoded: bool,
     #[cfg(test)]
+    withhold_preview: bool,
+    #[cfg(test)]
+    preview_withheld: bool,
+    #[cfg(test)]
     acknowledgements: usize,
 }
 
@@ -293,6 +297,29 @@ impl Trace {
         }
         verify_preview_crop(recording.trigger.at, &crop.crop)?;
         marker_schedule(&crop.crop, "preview crop")
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_preview_withheld() -> Self {
+        Self(Mutex::new(Observations {
+            withhold_preview: true,
+            ..Observations::default()
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn withholds_preview(&self) -> bool {
+        self.0.lock().unwrap().withhold_preview
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_preview_withheld(&self) {
+        self.0.lock().unwrap().preview_withheld = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn preview_withheld(&self) -> bool {
+        self.0.lock().unwrap().preview_withheld
     }
 
     #[cfg(test)]

@@ -186,7 +186,6 @@ fn checked_runtime_records_and_revalidates_the_alternate_adapter() {
     let replay = MediaStorage::prepare(&settings, preflight)
         .unwrap()
         .startup_replay();
-    let store = replay.shared_storage();
     let runtime = ArchiveRuntime::start_replay(
         settings,
         replay,
@@ -248,19 +247,6 @@ fn checked_runtime_records_and_revalidates_the_alternate_adapter() {
         )
         .ok()
     });
-    // The preview producer arrives in a later lane. Release this fixture's
-    // hold through the canonical store before exercising archive delivery.
-    {
-        let mut store = store.lock().unwrap();
-        let [incident] = store
-            .storage()
-            .recent_incidents()
-            .unwrap()
-            .try_into()
-            .unwrap();
-        store.fail_preview(incident.id).unwrap();
-    }
-    drop(store);
     assert_eq!(
         part,
         eventually_within(ARCHIVE_WAIT, || {
@@ -288,7 +274,7 @@ fn checked_runtime_records_and_revalidates_the_alternate_adapter() {
         )
         .ok()
     });
-    assert_eq!(effects.count("send"), 1);
+    assert_eq!(effects.count("send"), 2);
     archived_file(&fixture, part, true);
     runtime.shutdown().unwrap();
     assert_eq!(

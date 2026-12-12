@@ -6,8 +6,8 @@ use crate::{
     config::Settings,
     delivery::{CheckedDeliveryAdapter, DeliveryHandle, DeliveryLoop},
     storage::{
-        MediaError, MediaStorage, StartupAdmission, StartupProgress, StartupReplay,
-        StoragePreflight, TransferSpool,
+        MediaError, MediaProducer, MediaStorage, StartupAdmission, StartupProgress, StartupReplay,
+        StorageError, StoragePreflight, TransferSpool,
     },
 };
 use std::{
@@ -34,6 +34,7 @@ pub enum RuntimeError {
     Prepare(MediaError),
     Coordinator(StartError),
     Replay(MediaError),
+    Preview(MediaError),
     Interface(InterfaceError),
     Delivery(MediaError),
     Cancelled,
@@ -51,6 +52,7 @@ impl fmt::Display for RuntimeError {
             Self::Prepare(error) => write!(f, "storage preparation failed ({error})"),
             Self::Coordinator(error) => error.fmt(f),
             Self::Replay(error) => write!(f, "startup replay failed ({error})"),
+            Self::Preview(error) => write!(f, "preview producer failed ({error})"),
             Self::Interface(error) => write!(f, "archive interface failed ({error})"),
             Self::Delivery(error) => write!(f, "delivery failed ({error})"),
             Self::Cancelled => f.write_str("archive startup was cancelled or already used"),
@@ -64,7 +66,10 @@ impl fmt::Display for RuntimeError {
 impl Error for RuntimeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Prepare(error) | Self::Replay(error) | Self::Delivery(error) => Some(error),
+            Self::Prepare(error)
+            | Self::Replay(error)
+            | Self::Preview(error)
+            | Self::Delivery(error) => Some(error),
             Self::Coordinator(error) => Some(error),
             Self::Interface(error) => Some(error.as_ref()),
             Self::Teardown { primary, .. } => Some(primary),
@@ -300,6 +305,16 @@ impl ArchiveRuntime<()> {
                 super::open_synthetic_source(capture, mode, cancelled, input)
             },
             move |_, _, store| {
+                #[cfg(test)]
+                if trace.withholds_preview() {
+                    let trace = Arc::clone(&trace);
+                    store.stall_next_preview_ready(move |stop| {
+                        trace.mark_preview_withheld();
+                        while !stop.load(Ordering::Acquire) {
+                            thread::park_timeout(POLL);
+                        }
+                    });
+                }
                 let _ = store.diagnostic_trace.set(trace);
                 Ok(BoundInterface::default().with_delivery(adapter))
             },
@@ -406,6 +421,7 @@ impl<H> ArchiveRuntime<H> {
             startup,
             admission,
             replay: None,
+            preview: None,
             delivery: None,
             session: None,
         };
@@ -505,6 +521,7 @@ struct Supervisor {
     startup: StartupCancellation,
     admission: StartupAdmission,
     replay: Option<Lane>,
+    preview: Option<Lane>,
     delivery: Option<Lane>,
     session: Option<Lane>,
 }
@@ -518,10 +535,10 @@ impl Supervisor {
     ) -> Result<(), RuntimeError> {
         let has_delivery = interface.delivery.is_some();
         let (handle, run): (_, RunDelivery) = if let Some(attach) = interface.delivery {
-            attach(storage).map_err(RuntimeError::Delivery)?
+            attach(Arc::clone(&storage)).map_err(RuntimeError::Delivery)?
         } else {
-            let scheduler =
-                DeliveryLoop::maintenance_only(storage).map_err(RuntimeError::Delivery)?;
+            let scheduler = DeliveryLoop::maintenance_only(Arc::clone(&storage))
+                .map_err(RuntimeError::Delivery)?;
             (
                 scheduler.handle(),
                 Box::new(move |stop| scheduler.run_maintenance(stop)),
@@ -542,6 +559,22 @@ impl Supervisor {
                 run(control, delivery).map_err(RuntimeError::Interface)
             })?);
         }
+        let stop = self.control.clone();
+        let admission = self.admission.clone();
+        self.preview = Some(self.spawn("archive-preview", false, move || {
+            let producer = MediaProducer::new(&storage);
+            while !stop.is_shutting_down() {
+                if admission.complete() {
+                    match producer.advance_live_preview(&stop.signals.shutdown) {
+                        Ok(true) => continue,
+                        Ok(false) | Err(MediaError::State(StorageError::Busy)) => {}
+                        Err(error) => return Err(RuntimeError::Preview(error)),
+                    }
+                }
+                thread::park_timeout(POLL);
+            }
+            Ok(())
+        })?);
         let stop = self.control.clone();
         self.replay = Some(self.spawn("startup-replay", false, move || {
             loop {
@@ -609,6 +642,12 @@ impl Supervisor {
                 self.control.signals.fail_coordinator();
                 return Ok(());
             }
+            if finished(&self.preview) {
+                join_lane("preview", self.preview.take().unwrap())?;
+                if !self.control.is_shutting_down() {
+                    return Err(RuntimeError::WorkerStopped("preview"));
+                }
+            }
             if finished(&self.delivery) {
                 join_lane("delivery", self.delivery.take().unwrap())?;
                 if !self.control.is_shutting_down() {
@@ -628,6 +667,7 @@ impl Supervisor {
         self.startup.cancel();
         for (name, lane) in [
             ("startup replay", self.replay.take()),
+            ("preview", self.preview.take()),
             ("delivery", self.delivery.take()),
             ("interface", self.session.take()),
         ] {

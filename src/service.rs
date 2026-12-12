@@ -1028,7 +1028,8 @@ impl Service {
         {
             return Err(StartError::Storage(StorageError::Constraint));
         }
-        let (recorder, publication) = recording::ports(Arc::clone(&settings), Arc::clone(&archive));
+        let (recorder, publication) =
+            recording::ports(Arc::clone(&settings), Arc::clone(&archive), fenced);
         let builder = manual::Ffmpeg {
             bitrate_kbps: settings.recording().bitrate_kbps,
         };
