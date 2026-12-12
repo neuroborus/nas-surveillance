@@ -2174,7 +2174,6 @@ impl<'a> MediaProducer<'a> {
         self.prepare_rollover_bound(parent, |prefix| prefix.bind_entries(checked), &|| Ok(()))
     }
 
-    #[cfg(test)]
     pub(crate) fn prepare_rollover_turn(
         &self,
         parent: ArchiveParent,
@@ -2385,6 +2384,23 @@ impl<'a> MediaProducer<'a> {
             Some((parent, prefix)),
             eligible,
         )
+    }
+
+    pub(crate) fn preview_continuation_finished(&self, id: MediaId) -> Result<bool, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            Ok(store
+                .storage
+                .db
+                .query_row(
+                    "SELECT coalesce(r.transferred OR NOT r.pinned,
+                                 m.phase != 'writing' OR m.live_preview_reconciled IS NOT NULL)
+                 FROM media m LEFT JOIN recording_rollovers r ON r.parent = m.id WHERE m.id = ?",
+                    [id.0],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(true))
+        })
     }
 
     pub(crate) fn rollover_admission(
@@ -5413,6 +5429,7 @@ pub(super) mod tests {
         journal.write_all(b"checkpoint").unwrap();
         journal.sync_all().unwrap();
         grant.commit_prefixes().unwrap();
+        grant.seal_handoff(b"end 900000000\n").unwrap();
         drop(grant);
 
         let parent = ArchiveParent {

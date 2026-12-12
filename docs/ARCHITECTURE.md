@@ -796,13 +796,13 @@ The live worker assembles a verified source and journal pair on spool, credits
 any funded successor allowance, and converts its producer grant once.
 
 The recorder cuts at verified closed GOPs, assigns whole AAC packets and caps the full A/V span.
-The fixed stop survives seal and retry. History expiration preserves disjoint cut intervals under one
-byte cap. Service ingress passes one cut interval through slot and claim retries. Successors resume
-at the committed floor. Handoff preparation rechecks cancellation and prefix paths after acquiring the SQLite write lock.
-Publication frees the writer slot and retains prefix charges through expiry until disposition.
-The publisher resumes service writers after startup. Pair descriptors close before unlink, sync
-and charge release. Shutdown preserves guarded checkpoints and retries pending stop writes
-within a bounded window on SQLite contention.
+A preview window stays with its incident through rollover. Disjoint windows share one history byte cap.
+Successors resume at committed floors. Preview custody survives a superseded start so quiet tails can finish after the fixed stop.
+Quiet tails close on their capture clock after disarm, camera loss during reopen or cancelled writer intake.
+Original sealing precedes missing-link recovery. Cancellable verification rechecks prefix paths under the SQLite write lock.
+Publication resumes service writers after startup, frees writer slots and retains prefix charges through disposition.
+Pair descriptors close before unlink, sync and charge release. Shutdown retries pending stops and closures within bounds.
+Live request selection and the supervised preview worker are pending.
 [Publication coverage](TESTING.md#synthetic-media-gate) ·
 [Owned preview fixtures and source receipts](TESTING.md#bounded-startup-replay)
 

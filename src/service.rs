@@ -52,7 +52,7 @@ use std::{
 use crate::{
     camera::{
         Capture, CaptureError, CaptureStatus, EventKind, Gap, LeaseDrain, MediaLease, Source,
-        SourceFailure, TrackState,
+        SourceFailure, TrackState, TrackStatus,
     },
     config::Settings,
     delivery::DeliveryHandle,
@@ -122,6 +122,8 @@ fn unix_ms(time: SystemTime) -> Option<i64> {
 pub struct SelectionClock {
     through: AtomicU64,
     generation: AtomicU64,
+    audio_running: AtomicBool,
+    camera_loss: Mutex<Option<(u64, Duration)>>,
     active: AtomicBool,
     activity: AtomicU64,
     deferred_parent: Mutex<Option<DeferredRollover>>,
@@ -137,6 +139,44 @@ struct DeferredRollover {
 impl SelectionClock {
     pub fn through(&self) -> Duration {
         Duration::from_nanos(self.through.load(Ordering::Acquire))
+    }
+
+    fn camera_lost(&self, generation: u64, at: Duration) {
+        let mut loss = self.camera_loss.lock().expect("camera loss");
+        if loss.is_none_or(|(previous, saved)| {
+            generation > previous || (generation == previous && at < saved)
+        }) {
+            *loss = Some((generation, at));
+        }
+    }
+
+    fn observe_camera(
+        &self,
+        previous: Option<TrackStatus>,
+        camera: TrackStatus,
+        elapsed: impl FnOnce() -> Duration,
+    ) {
+        if matches!(
+            camera.state,
+            TrackState::Reopening | TrackState::Exhausted | TrackState::Stopped
+        ) && previous.is_some_and(|previous| {
+            previous.generation == camera.generation && previous.state == TrackState::Running
+        }) {
+            self.camera_lost(camera.generation, elapsed());
+        }
+    }
+
+    fn camera_loss_at(&self, generation: u64) -> Option<Duration> {
+        self.camera_loss
+            .lock()
+            .expect("camera loss")
+            .filter(|(lost, _)| *lost == generation)
+            .map(|(_, at)| at)
+    }
+
+    fn camera_current(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Acquire) == generation
+            && self.camera_loss_at(generation).is_none()
     }
 
     fn advance(&self, through: Duration) {
@@ -1443,6 +1483,15 @@ impl Coordinator<'_> {
                         io::Error::other(format!("could not save the recording stop: {error}"))
                     })?;
                 }
+                if let Some(archive) = &self.archive
+                    && archive
+                        .lock()
+                        .is_ok_and(|store| store.has_pending_preview_closures())
+                {
+                    flush_preview_closures(archive).map_err(|error| {
+                        io::Error::other(format!("could not save the preview closure: {error}"))
+                    })?;
+                }
                 return Ok(());
             }
             if self
@@ -2141,6 +2190,9 @@ impl Coordinator<'_> {
             let Some(event) = source.take_event() else {
                 break;
             };
+            if event.source == Source::Camera && matches!(event.kind, EventKind::Lost(_)) {
+                media.selection.camera_lost(event.generation, event.at);
+            }
             let notice = match event.kind {
                 EventKind::Started | EventKind::Reopening { .. } | EventKind::RetryExhausted => {
                     continue;
@@ -2158,8 +2210,17 @@ impl Coordinator<'_> {
         }
 
         let tracks = source.status();
-        media.tracks = Some(tracks);
+        let previous_tracks = media.tracks.replace(tracks);
+        media.selection.audio_running.store(
+            tracks.microphone.state == TrackState::Running,
+            Ordering::Release,
+        );
         let camera = tracks.camera;
+        media
+            .selection
+            .observe_camera(previous_tracks.map(|tracks| tracks.camera), camera, || {
+                source.elapsed()
+            });
         let id = media.id;
         self.manual.camera_state(id, camera);
         if matches!(camera.state, TrackState::Exhausted | TrackState::Stopped) {
@@ -2460,6 +2521,26 @@ fn flush_rollover_stops(archive: &Mutex<MediaStorage>) -> Result<(), MediaError>
     let deadline = Instant::now() + STOP_FLUSH_RETRY_WINDOW;
     loop {
         match persist_next_rollover_stop(archive) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(MediaError::State(StorageError::Busy))
+                if Instant::now() + WORKER_RETRY < deadline =>
+            {
+                thread::sleep(WORKER_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn flush_preview_closures(archive: &Mutex<MediaStorage>) -> Result<(), MediaError> {
+    let deadline = Instant::now() + STOP_FLUSH_RETRY_WINDOW;
+    loop {
+        let result = archive
+            .lock()
+            .map_err(|_| MediaError::File)?
+            .persist_next_preview_closure();
+        match result {
             Ok(false) => return Ok(()),
             Ok(true) => {}
             Err(MediaError::State(StorageError::Busy))

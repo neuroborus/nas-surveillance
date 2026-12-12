@@ -757,12 +757,12 @@ admission floor, detached audio drain, saved cuts, claim changes and successor a
 
 #### Interrupted archive writers
 
-The v11 fixtures cover fixed cuts, link and seal faults, one-slot pressure, pinned expiry, busy stops,
-foreign installs, predecessor damage and headroom recovery. Marked recovery compares journal and muxed
-A/V gaps. Marked AAC survived pressure and slot waits. Live batches reject edits during contention.
-Clean loss reaches the collector. Rollback seals at exact headroom without a prefix scan.
-Successor allowances survive retirement. Focused regressions passed for disjoint history under byte
-pressure. Incremental prefix verification rejected cancellation and a journal link change during a SQLite write-lock wait.
+The v11 fixtures cover fixed cuts, link and seal faults, slot pressure, pinned expiry, busy stops, foreign installs and predecessor damage.
+Marked recovery checks journal and muxed A/V gaps and AAC during slot waits. Successor allowances survive retirement.
+Live batches reject edits during contention, report clean loss and seal at exact headroom without a prefix scan.
+Focused tests covered cut-limited collection, successor discard before confirmation and sealed-prefix verification under SQLite contention.
+Quiet tails preserved the stop and closure through release, same-generation reopen and failed marking. Cancelled intake released the writer during live capture.
+FFmpeg fixtures passed for live successor capture during stalled seal, reopen from a committed IDR and signal during a busy stop.
 
 #### Checked interface lifecycle
 

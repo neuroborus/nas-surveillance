@@ -27,10 +27,10 @@ mod staging;
 pub(crate) use publication::publish_rollover;
 pub(crate) use publication::{
     ArchiveCoverage, ArchiveServicePublication, HandoffProgress, RolloverReplay,
-    publish_archive_service_turn, publish_rollover_turn,
+    prepare_preview_rollover_turn, publish_archive_service_turn, publish_rollover_turn,
 };
 pub(crate) use rollover::CutPlanner;
-pub(crate) use staging::{ArchiveClosure, ArchiveLinkReply, PendingArchiveSeal};
+pub(crate) use staging::{ArchiveClosure, ArchiveLinkReply, PendingArchiveSeal, PreviewCollection};
 pub use staging::{
     ArchiveStageError, ArchiveStageRequest, PartReservation, PartStager, SealedPart, StageError,
     StageLoss, StageLossReason,
@@ -140,13 +140,12 @@ impl RecordingMonitor {
         &mut self,
         now: Duration,
         interrupted: bool,
-        rollover_boundary: Option<&Range<i64>>,
+        rollover_boundaries: &[Range<i64>],
     ) {
         let now = ns(now);
         if !interrupted {
-            let boundaries = rollover_boundary.map_or(&[][..], std::slice::from_ref);
             self.history
-                .expire_with_boundaries(now, boundaries, &mut Vec::new());
+                .expire_with_boundaries(now, rollover_boundaries, &mut Vec::new());
         }
         self.history.advance(now, interrupted);
     }

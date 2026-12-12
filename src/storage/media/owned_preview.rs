@@ -43,7 +43,7 @@ pub struct OwnedPreviewRequest {
 
 impl OwnedPreviewRequest {
     #[cfg(test)]
-    pub(super) fn live(
+    pub(crate) fn live(
         settings: &Settings,
         epoch: SessionId,
         generation: u64,
@@ -202,7 +202,6 @@ pub(super) fn live_pair_charge(source: u64, journal: u64, unit: u64) -> u128 {
     grant_blocks(source, 0, journal, unit)
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) struct WindowClosure {
     epoch: SessionId,
@@ -263,8 +262,18 @@ impl MediaStorage {
         self.close_preview_window(incident, epoch, closed_ns, false, None)
     }
 
-    #[cfg(test)]
-    fn queue_preview_closure(
+    pub(crate) fn mark_live_preview_tail(&self, media: MediaId) -> Result<(), MediaError> {
+        let changed = self.storage.db.execute(
+            "UPDATE media SET live_preview_tail = 1 WHERE id = ? AND phase = 'writing'",
+            [media.0],
+        )?;
+        if changed != 1 {
+            return Err(MediaError::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queue_preview_closure(
         &mut self,
         incident: IncidentId,
         epoch: SessionId,
@@ -282,8 +291,7 @@ impl MediaStorage {
             });
     }
 
-    #[cfg(test)]
-    fn persist_next_preview_closure(&mut self) -> Result<bool, MediaError> {
+    pub(crate) fn persist_next_preview_closure(&mut self) -> Result<bool, MediaError> {
         if let Some((&incident, &closure)) = self.pending_preview_closures.first_key_value() {
             self.close_preview_window(
                 IncidentId(incident),
@@ -297,8 +305,7 @@ impl MediaStorage {
         Ok(self.has_pending_preview_closures())
     }
 
-    #[cfg(test)]
-    fn has_pending_preview_closures(&self) -> bool {
+    pub(crate) fn has_pending_preview_closures(&self) -> bool {
         !self.pending_preview_closures.is_empty()
     }
 

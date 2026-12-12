@@ -6020,6 +6020,17 @@ fn automatic_rollover_keeps_capture_and_manual_requests_live_during_seal() {
         let deadline = Instant::now() + ARCHIVE_WAIT;
         while !successor_committed && Instant::now() < deadline {
             thread::sleep(POLL);
+            // A successor can open after the count-based stimulus is done.
+            // Advance selection through newly observed GOPs while it drains.
+            let through = detector.state.lock().unwrap().latest_video_end_ns;
+            if let Some(through) = through
+                && let Ok(ms) = u64::try_from(through / 1_000_000)
+                && ms > last_sample
+            {
+                detector.gray(ms, 1, 200, true);
+                last_sample = ms + 400;
+                detector.gray(last_sample, 1, 40, true);
+            }
             successor_committed = successor_has_expected_media();
         }
         assert!(
@@ -7202,6 +7213,146 @@ fn sealed_rollover_with_pending_stop(
 }
 
 #[test]
+fn quiet_preview_tail_keeps_the_original_stop_when_capture_is_released() {
+    check_quiet_preview_tail(false, false);
+}
+
+#[test]
+fn quiet_preview_tail_closes_during_same_generation_camera_reopening() {
+    check_quiet_preview_tail(true, false);
+}
+
+#[test]
+fn quiet_preview_tail_seals_after_permanent_mark_failure() {
+    check_quiet_preview_tail(false, true);
+}
+
+fn check_quiet_preview_tail(reopening: bool, refuse_mark: bool) {
+    use crate::{config::PREVIEW_SECONDS, storage::OwnedPreviewRequest};
+
+    let fixture = Fixture::new();
+    let settings = Arc::new(fixture.archive_settings_with_bounds(false, 5, 1));
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let (mut recorder, publisher) = recording::ports(Arc::clone(&settings), Arc::clone(&store));
+    let (mut core, Some(MediaEffect::Acquire(session))) =
+        Orchestrator::new(DesiredState::Armed, &[])
+    else {
+        panic!("expected acquisition");
+    };
+    core.complete_media(MediaCompletion::Acquisition(
+        session,
+        EffectOutcome::Succeeded,
+    ));
+    let Some(MediaEffect::StartRecording(id)) = core.start_recording() else {
+        panic!("expected recording");
+    };
+
+    let trigger = Duration::from_secs(1);
+    let quiet = Duration::from_secs(2);
+    let end = trigger + Duration::from_secs(PREVIEW_SECONDS.into());
+    let epoch = CaptureEpoch::sample(if reopening {
+        end + Duration::from_secs(1)
+    } else {
+        quiet
+    });
+    let selection = Arc::new(SelectionClock::default());
+    selection.generation.store(1, Ordering::Release);
+    selection.advance(quiet);
+    recorder.begin_session(session, epoch, Duration::ZERO, Arc::clone(&selection));
+    let preview = OwnedPreviewRequest::live(
+        &settings,
+        session,
+        1,
+        recording::capture_ns(trigger),
+        recording::capture_ns(end),
+        epoch.unix_ms(trigger).unwrap(),
+    );
+    let shutdown = AtomicBool::new(false);
+    assert_eq!(
+        recorder.start_recording(id, trigger, &shutdown, Some(preview)),
+        RecorderStart::Started
+    );
+
+    recorder.prepare_seal(quiet, false);
+    assert_eq!(recorder.finalize(id), EffectOutcome::Succeeded);
+    let db = fixture.connect();
+    if refuse_mark {
+        db.execute_batch(
+            "CREATE TRIGGER reject_tail BEFORE UPDATE OF live_preview_tail ON media
+             BEGIN SELECT RAISE(FAIL, 'refuse detached mark'); END;",
+        )
+        .unwrap();
+    }
+    let lost_at = quiet + Duration::from_millis(100);
+    if reopening {
+        selection.observe_camera(
+            Some(track(TrackState::Running, 1)),
+            track(TrackState::Reopening, 1),
+            || lost_at,
+        );
+        assert_eq!(selection.generation.load(Ordering::Acquire), 1);
+    }
+    recorder.poll().unwrap();
+    let archived = || -> (bool, i64, Option<i64>) {
+        db.query_row(
+            "SELECT live_preview_tail, recording_stop_ns, seal_bytes FROM media",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    };
+    let shutdown_at = recording::capture_ns(epoch.elapsed());
+    if !reopening && !refuse_mark {
+        assert_eq!(archived(), (true, recording::capture_ns(quiet), Some(0)));
+        recorder.release(session);
+    }
+    let (sealed_id, _, outcome) = eventually(|| recorder.take_seal_settlement());
+    assert_eq!(sealed_id, id);
+    if refuse_mark {
+        assert_eq!(outcome, EffectOutcome::Failed);
+    } else {
+        assert_eq!(outcome, EffectOutcome::Succeeded);
+    }
+    flush_preview_closures(&store).unwrap();
+    let (closed, interrupted, audio_at_close): (i64, bool, bool) = db
+        .query_row(
+            "SELECT closed_ns, interrupted, audio_at_close FROM owned_preview_requests",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    if reopening {
+        assert_eq!(closed, recording::capture_ns(lost_at));
+    } else if refuse_mark {
+        assert_eq!(closed, recording::capture_ns(quiet));
+    } else {
+        assert!(closed >= shutdown_at && closed < recording::capture_ns(end));
+    }
+    assert!(interrupted);
+    assert!(!audio_at_close);
+    let (detached, stop, seal) = archived();
+    assert_eq!(detached, !reopening && !refuse_mark);
+    assert!(seal.is_some_and(|bytes| bytes > 0));
+    assert_eq!(stop, recording::capture_ns(quiet));
+
+    if refuse_mark {
+        db.execute_batch("DROP TRIGGER reject_tail").unwrap();
+    }
+    drop(db);
+    drop(recorder);
+    drop(publisher);
+    drop(store);
+    let _reopened = MediaStorage::open(&settings).unwrap();
+    let saved: i64 = fixture
+        .connect()
+        .query_row("SELECT closed_ns FROM owned_preview_requests", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(saved, closed);
+}
+
+#[test]
 fn shutdown_retries_busy_rollover_stop_and_preserves_endpoint_on_reopen() {
     use crate::storage::MediaProducer;
 
@@ -8126,22 +8277,27 @@ fn stage_interrupted_archive(
     transport.actual(ActualState::Recording);
     let db = fixture.connect();
     let (media, part) = eventually_within(ARCHIVE_WAIT, || {
-        db.query_row(
-            "SELECT id, part FROM media WHERE handoff = 1 AND replay_source_bytes > 0",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .ok()
+        let (media, part) = db
+            .query_row(
+                "SELECT id, part FROM media WHERE handoff = 1 AND replay_source_bytes > 0",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .ok()?;
+        archive_checkpoint_journal(fixture, &db, part)?
+            .contains("h264-idr")
+            .then_some((media, part))
     });
-    let incident = store
-        .lock()
-        .unwrap()
-        .storage()
-        .recent_incidents()
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
+    let incident = eventually(|| {
+        store
+            .lock()
+            .unwrap()
+            .storage()
+            .recent_incidents()
+            .ok()?
+            .into_iter()
+            .next()
+    });
     service.shutdown().unwrap();
     drop(store);
 

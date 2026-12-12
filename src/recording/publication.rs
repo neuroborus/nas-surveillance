@@ -1814,6 +1814,37 @@ pub(crate) fn publish_rollover(
     )
 }
 
+pub(crate) fn prepare_preview_rollover_turn(
+    producer: &MediaProducer<'_>,
+    parent: ArchiveParent,
+    cancelled: &impl Fn() -> bool,
+    progress: &mut RolloverReplay,
+) -> Result<HandoffProgress, MediaError> {
+    let id = parent.allocation.media;
+    if progress.id != Some(id) {
+        if progress.pending_scan {
+            return Ok(HandoffProgress::WaitingForSuccessor);
+        }
+        *progress = RolloverReplay {
+            id: Some(id),
+            ..Default::default()
+        };
+    }
+    progress.pending_scan = false;
+    let mut budget = REPLAY_TURN_BYTES;
+    match producer.prepare_rollover_turn(parent, &mut progress.parent, &mut budget, &|| {
+        check_replay(cancelled)
+    }) {
+        Ok(()) => Ok(HandoffProgress::More),
+        Err(MediaError::State(crate::storage::StorageError::Busy)) => {
+            progress.pending_scan = true;
+            Ok(HandoffProgress::More)
+        }
+        Err(MediaError::Unavailable | MediaError::File) => Ok(HandoffProgress::PublishOriginal),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn publish_rollover_turn(
     producer: &MediaProducer<'_>,
     id: MediaId,

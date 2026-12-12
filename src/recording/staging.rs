@@ -121,11 +121,19 @@ struct ArchiveStage {
     result: Receiver<Result<(), ArchiveStageError>>,
 }
 
+pub(crate) enum PreviewCollection {
+    Pending,
+    Complete,
+    Cancelled,
+    Full(i64),
+}
+
 pub(crate) struct ArchiveClosure {
     pub storage: Arc<Mutex<MediaStorage>>,
     pub cap_ns: i64,
     pub closed_ms: i64,
     pub requested_stop: Option<i64>,
+    pub preview_mark_failed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -375,16 +383,25 @@ impl PartStager {
         producer: &MediaProducer<'_>,
         request: ArchiveStageRequest,
     ) -> Result<Self, ArchiveStageError> {
-        Self::start_archive_with_rollover(recording, monitor, trigger, producer, request, false)
+        Self::start_archive_observed(
+            recording,
+            monitor,
+            trigger,
+            producer,
+            request,
+            false,
+            |_| {},
+        )
     }
 
-    pub(crate) fn start_archive_with_rollover(
+    pub(crate) fn start_archive_observed(
         recording: RecordingId,
         monitor: &RecordingMonitor,
         trigger: Duration,
         producer: &MediaProducer<'_>,
         request: ArchiveStageRequest,
         rollover: bool,
+        admitted: impl FnOnce(RecordingAllocation),
     ) -> Result<Self, ArchiveStageError> {
         let start = monitor.pre_roll_window(trigger).start;
         Self::validate_archive_start(recording, monitor, start, ns(trigger), &request)?;
@@ -393,6 +410,7 @@ impl PartStager {
         } else {
             producer.reserve_handoff(request.start, request.limits, request.now_ms)?
         };
+        admitted(allocation);
         Self::open_archive(
             recording,
             monitor,
@@ -410,7 +428,7 @@ impl PartStager {
         floor: i64,
         storage: Arc<Mutex<MediaStorage>>,
         request: ArchiveStageRequest,
-        allocation: RecordingAllocation,
+        (allocation, confirmed): (RecordingAllocation, Option<Receiver<()>>),
         eligible: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, ArchiveStageError> {
         Self::validate_archive_start(recording, monitor, floor, floor, &request)?;
@@ -428,6 +446,9 @@ impl PartStager {
             request,
             (allocation, None, live_preview),
             move |header| {
+                if confirmed.is_some_and(|gate| gate.recv().is_err()) {
+                    return Err((ArchiveIntake::Cancelled, ticket));
+                }
                 let grant = MediaProducer::new(&storage).open_successor_writer(
                     allocation.media,
                     &ticket,
@@ -569,8 +590,13 @@ impl PartStager {
                 };
                 if let Ok(seal) = sealing.recv() {
                     let sealed = (|| {
+                        let preview_mark_failed = seal
+                            .closure
+                            .as_ref()
+                            .is_some_and(|closure| closure.preview_mark_failed);
                         if let Some(closure) = seal.closure {
-                            MediaProducer::new(&closure.storage).set_handoff_closure(
+                            let producer = MediaProducer::new(&closure.storage);
+                            producer.set_handoff_closure(
                                 allocation.media,
                                 closure.cap_ns,
                                 closure.closed_ms,
@@ -580,6 +606,9 @@ impl PartStager {
                         if let Some(grant) = &mut grant {
                             let record = seal_record(seal.end, loss.or(seal.loss));
                             grant.seal_handoff(record.as_bytes())?;
+                        }
+                        if preview_mark_failed {
+                            return Err(MediaError::File.into());
                         }
                         init_error.map_or(Ok(()), |error| Err(error.into()))
                     })();
@@ -801,10 +830,39 @@ impl PartStager {
         if let Some(stopped) = self.archive_intake() {
             return self.stopped_collection(stopped);
         }
-        if !monitor.capture.leases_revoked() {
-            self.collected_through_ns = through;
+        if self.loss.is_none() && !monitor.capture.leases_revoked() {
+            self.collected_through_ns = through.min(before);
         }
         Ok(self.loss)
+    }
+
+    pub(crate) fn reservation_full(&self) -> bool {
+        self.loss
+            .is_some_and(|loss| loss.reason == StageLossReason::ReservationFull)
+    }
+
+    /// Keep a quiet archive's guarded writer feeding the preview window.
+    /// The caller still seals the original at its fixed archive endpoint.
+    pub(crate) fn collect_preview_window(
+        &mut self,
+        monitor: &RecordingMonitor,
+        through: Duration,
+        stopped: bool,
+    ) -> Result<PreviewCollection, StageError> {
+        let target = ns(through).max(self.through_ns);
+        let through = Duration::from_nanos(target as u64);
+        let loss = self.collect_before(monitor, through, i64::MAX, !stopped)?;
+        match loss {
+            _ if self.archive_intake_cancelled() => Ok(PreviewCollection::Cancelled),
+            Some(loss) if !stopped && loss.reason == StageLossReason::ReservationFull => Ok(
+                PreviewCollection::Full(self.pressure_cut(loss.unit.timing.presentation_ns)),
+            ),
+            Some(loss) if stopped || loss.reason != StageLossReason::QueueFull => {
+                Err(StageError::InvalidWindow)
+            }
+            _ if self.collected_through(target) => Ok(PreviewCollection::Complete),
+            _ => Ok(PreviewCollection::Pending),
+        }
     }
 
     pub(crate) fn prepare_rollover(
@@ -846,7 +904,9 @@ impl PartStager {
     }
 
     pub(crate) fn collected_through(&self, end_ns: i64) -> bool {
-        self.collected_through_ns >= end_ns
+        self.loss.is_none()
+            && self.archive_intake().is_none()
+            && self.collected_through_ns >= end_ns
     }
 
     /// Seal the last collected selection after normal-stop readiness.
@@ -1394,8 +1454,8 @@ mod tests {
         .unwrap();
         let storage = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
         let producer = MediaProducer::new(&storage);
-        let request = ArchiveStageRequest {
-            start: RecordingStart::Incident { triggered_at_ms: 1 },
+        let request = |start| ArchiveStageRequest {
+            start,
             limits: RecordingLimits {
                 source: 4096,
                 output: 4096,
@@ -1405,23 +1465,31 @@ mod tests {
             now_ms: 1,
             queue_slots: 1,
         };
+        let first = request(RecordingStart::Incident { triggered_at_ms: 1 });
         let allocation = producer
-            .reserve_handoff(request.start, request.limits, 1)
+            .reserve_handoff(first.start, first.limits, 1)
             .unwrap();
         let grant = producer.open_handoff_writer(allocation.media).unwrap();
-        let limits = request.limits;
+        let limits = first.limits;
         let recording = recording_id();
-        let monitor = RecordingMonitor::for_ingress(recording.session(), &settings, Duration::ZERO);
+        let mut monitor =
+            RecordingMonitor::for_ingress(recording.session(), &settings, Duration::ZERO);
         let mut stage = PartStager::spawn_archive(
             recording,
             0..0,
             false,
             true,
-            request,
+            first,
             (allocation, None, true),
             move |header| Ok(PartStager::initialize_archive(grant, header).unwrap()),
         )
         .unwrap();
+        monitor.history.settled_through_ns = 100;
+        stage
+            .collect_before(&monitor, Duration::from_nanos(100), 50, true)
+            .unwrap();
+        assert!(stage.collected_through(50));
+        assert!(!stage.collected_through(100));
         assert!(
             stage
                 .sender
@@ -1454,6 +1522,7 @@ mod tests {
             }
         );
         assert!(stage.ready_to_seal());
+        assert!(!stage.collected_through(100));
         let cut = stage.pressure_cut(loss.unit.timing.presentation_ns);
         let link = stage
             .prepare_rollover(
@@ -1481,6 +1550,7 @@ mod tests {
                     cap_ns: 1000,
                     closed_ms: 2,
                     requested_stop: Some(100),
+                    preview_mark_failed: false,
                 }),
             )
             .unwrap()
@@ -1499,6 +1569,52 @@ mod tests {
             Some("end 100\nloss reservation-full audio 0 0\n")
         );
         drop(handoff);
+        producer
+            .rollover_outcome(allocation.media, cut, true)
+            .unwrap();
+        let parent = ArchiveParent { allocation, cut };
+        let (next, floor) = producer.rollover_admission(parent).unwrap().unwrap();
+        let (confirm, gate) = mpsc::channel();
+        let start = |gate, moving: Arc<AtomicBool>| {
+            PartStager::start_archive_successor(
+                recording,
+                &monitor,
+                floor,
+                Arc::clone(&storage),
+                request(RecordingStart::Successor(next.part.incident)),
+                (next, gate),
+                move || moving.load(Ordering::Acquire),
+            )
+            .unwrap()
+        };
+        let moving = Arc::new(AtomicBool::new(true));
+        let pending = start(Some(gate), Arc::clone(&moving));
+        drop(confirm);
+        let _ = pending.abandon_archive().wait();
+        assert_eq!(
+            producer.rollover_admission(parent).unwrap(),
+            Some((next, floor))
+        );
+
+        let motion = Arc::clone(&moving);
+        storage
+            .lock()
+            .unwrap()
+            .stall_next_successor_init(move || motion.store(false, Ordering::Release));
+        let mut tail = start(None, moving);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !tail.archive_intake_cancelled() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let end = Duration::from_secs(u64::from(crate::config::PREVIEW_SECONDS));
+        monitor.history.settled_through_ns = ns(end);
+        assert!(matches!(
+            tail.collect_preview_window(&monitor, end, false),
+            Ok(PreviewCollection::Cancelled)
+        ));
+        tail.close_archive(ns(end), None).unwrap().wait().unwrap();
+        assert!(producer.reserve_successor_writer(next.media).is_ok());
         drop(storage);
         fs::remove_dir_all(directory).unwrap();
     }

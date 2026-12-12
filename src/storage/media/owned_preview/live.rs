@@ -803,9 +803,13 @@ impl MediaProducer<'_> {
         let mut owner = Owner::Shared(self.storage);
         let clock = PreviewClock::new(wall_time_ms()?);
         let next = owner.access(|store| {
-            if !store.owner.admission.complete() || store.live_preview_turn.strong_count() != 0 {
+            if cancel.load(Ordering::Acquire)
+                || !store.owner.admission.complete()
+                || store.live_preview_turn.strong_count() != 0
+            {
                 return Ok(None);
             }
+            store.persist_next_preview_closure()?;
             let incident = store.storage.db.query_row(
                 "SELECT r.incident FROM owned_preview_requests r
                  WHERE r.capture_generation IS NOT NULL AND r.closed_ns IS NOT NULL

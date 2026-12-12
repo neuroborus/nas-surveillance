@@ -5,7 +5,7 @@ use std::{
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc::TryRecvError,
+        mpsc::{Sender, TryRecvError, channel},
     },
     time::{Duration, SystemTime},
 };
@@ -18,13 +18,13 @@ use crate::{
     recording::{
         ArchiveClosure, ArchiveLinkReply, ArchivePublicationError, ArchiveServicePublication,
         ArchiveStageError, ArchiveStageRequest, CutPlanner, HandoffProgress, PartStager,
-        PendingArchiveSeal, RecordingMonitor, RolloverReplay, StageLossReason,
-        publish_archive_service_turn, publish_rollover_turn,
+        PendingArchiveSeal, PreviewCollection, RecordingMonitor, RolloverReplay, StageLossReason,
+        prepare_preview_rollover_turn, publish_archive_service_turn, publish_rollover_turn,
     },
     storage::{
         ArchiveParent, EventPartId, Incident, IncidentId, MediaError, MediaId, MediaProducer,
-        MediaStorage, ReadyMedia, RecordingAllocation, RecordingLimits, RecordingStart,
-        RecoveryTransition,
+        MediaStorage, PreviewCustody, ReadyMedia, RecordingAllocation, RecordingLimits,
+        RecordingStart, RecoveryTransition,
     },
 };
 
@@ -37,30 +37,35 @@ use super::{
 pub(super) fn ports(
     settings: Arc<Settings>,
     store: Arc<Mutex<MediaStorage>>,
-) -> (impl Recorder, ArchivePublisher) {
+) -> (ArchiveRecorder, ArchivePublisher) {
     // The recorder is the only service admission owner. Fence discovery from
     // allocation through writer registration, when no writer claim exists yet.
     let admitting = Arc::new(AtomicBool::new(false));
     let continuation = Arc::new(Mutex::new(None));
+    let preview_continuations = Arc::default();
     (
         ArchiveRecorder {
             limits: recording_limits(&settings),
             settings: Arc::clone(&settings),
             store: Arc::clone(&store),
             admitting: Arc::clone(&admitting),
+            preview_windows: Vec::new(),
             session: None,
             active: None,
             final_progress: None,
             closed_recording: None,
             sealing: Vec::new(),
+            failed_seals: Vec::new(),
             rollover_report: None,
             continuation: Arc::clone(&continuation),
+            preview_continuations: Arc::clone(&preview_continuations),
         },
         ArchivePublisher {
             settings,
             store,
             admitting,
             continuation,
+            preview_continuations,
             after: None,
             before: None,
             snapshot_io_error: false,
@@ -114,6 +119,8 @@ struct Ingress {
 }
 
 struct Active {
+    // Dropping the permit before the stage lets an unconfirmed writer exit.
+    confirm_writer: Option<Sender<()>>,
     id: RecordingId,
     stage: PartStager,
     through: Duration,
@@ -161,16 +168,35 @@ struct LiveContinuation {
     generation: u64,
     activity: u64,
     rollover_boundary: Option<std::ops::Range<i64>>,
+    preview: Option<Weak<()>>,
 }
 
 impl LiveContinuation {
+    fn recording_active(&self, capture: &SelectionClock) -> bool {
+        capture.active.load(Ordering::Acquire)
+            && capture.activity.load(Ordering::Acquire) == self.activity
+    }
+
     fn active(&self, id: MediaId) -> bool {
         self.parent.allocation.media == id
             && self.capture.upgrade().is_some_and(|capture| {
-                capture.active.load(Ordering::Acquire)
-                    && capture.activity.load(Ordering::Acquire) == self.activity
-                    && capture.generation.load(Ordering::Acquire) == self.generation
+                capture.camera_current(self.generation)
+                    && (self.recording_active(&capture)
+                        || self
+                            .preview
+                            .as_ref()
+                            .is_some_and(|window| window.strong_count() > 0))
             })
+    }
+}
+
+fn merge_boundaries(
+    first: Option<std::ops::Range<i64>>,
+    second: Option<std::ops::Range<i64>>,
+) -> Option<std::ops::Range<i64>> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(a.start.min(b.start)..a.end.max(b.end)),
+        (first, second) => first.or(second),
     }
 }
 
@@ -180,7 +206,77 @@ fn continuation_disposed(producer: &MediaProducer<'_>, media: MediaId) -> bool {
         .is_ok_and(|state| state.is_none_or(|state| state.transferred || !state.pinned))
 }
 
-struct ArchiveRecorder {
+struct PreviewWindow {
+    incident: IncidentId,
+    session: SessionId,
+    generation: u64,
+    trigger: Duration,
+    end: Duration,
+    detached: Option<PreviewTail>,
+    continuation: Option<PreviewContinuation>,
+    interrupted_at: Option<Duration>,
+    closure_queued: bool,
+}
+
+impl PreviewWindow {
+    fn defer(
+        &mut self,
+        id: RecordingId,
+        activity: u64,
+        parent: ArchiveParent,
+        history_start: i64,
+        capture: &Arc<SelectionClock>,
+        previews: &Mutex<Vec<LiveContinuation>>,
+    ) {
+        let ticket = Arc::new(());
+        let retry = LiveContinuation {
+            parent,
+            capture: Arc::downgrade(capture),
+            generation: self.generation,
+            activity,
+            rollover_boundary: Some(history_start..capture_ns(self.end)),
+            preview: Some(Arc::downgrade(&ticket)),
+        };
+        previews
+            .lock()
+            .expect("preview continuations")
+            .push(retry.clone());
+        self.continuation = Some(PreviewContinuation {
+            id,
+            retry,
+            _ticket: ticket,
+        });
+    }
+
+    fn history_boundary(&self) -> Option<&std::ops::Range<i64>> {
+        if let Some(next) = &self.continuation {
+            next.retry.rollover_boundary.as_ref()
+        } else {
+            self.detached.as_ref()?.boundary.as_ref()
+        }
+    }
+}
+
+struct PreviewContinuation {
+    id: RecordingId,
+    retry: LiveContinuation,
+    _ticket: Arc<()>,
+}
+
+struct PreviewTail {
+    id: RecordingId,
+    stage: PartStager,
+    cut: Duration,
+    rollover_cut: Option<i64>,
+    stop: Option<Duration>,
+    marked: bool,
+    mark_failed: bool,
+    activity: u64,
+    boundary: Option<std::ops::Range<i64>>,
+}
+
+pub(super) struct ArchiveRecorder {
+    preview_windows: Vec<PreviewWindow>,
     settings: Arc<Settings>,
     store: Arc<Mutex<MediaStorage>>,
     admitting: Arc<AtomicBool>,
@@ -190,8 +286,10 @@ struct ArchiveRecorder {
     final_progress: Option<Result<RecorderInput, RecordingWriteError>>,
     closed_recording: Option<RecordingId>,
     sealing: Vec<(Option<RecordingId>, PendingArchiveSeal)>,
+    failed_seals: Vec<RecordingId>,
     rollover_report: Option<RecorderRollover>,
     continuation: Arc<Mutex<Option<LiveContinuation>>>,
+    preview_continuations: Arc<Mutex<Vec<LiveContinuation>>>,
 }
 
 pub(super) fn capture_ns(time: Duration) -> i64 {
@@ -221,6 +319,437 @@ impl ArchiveRecorder {
         }
     }
 
+    pub(super) fn start_recording(
+        &mut self,
+        id: RecordingId,
+        trigger: Duration,
+        cancelled: &AtomicBool,
+        preview: Option<crate::storage::OwnedPreviewRequest>,
+    ) -> RecorderStart {
+        let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|session| session.id == id.session())
+        else {
+            return RecorderStart::Failed;
+        };
+        let (Some(triggered_at_ms), Some(now_ms)) =
+            (session.epoch.unix_ms(trigger), unix_ms(SystemTime::now()))
+        else {
+            return RecorderStart::Failed;
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return RecorderStart::Cancelled;
+        }
+        self.admitting.store(true, Ordering::Release);
+        let producer = MediaProducer::new(&self.store);
+        let generation = session.selection.generation.load(Ordering::Acquire);
+        let start = preview.map_or(
+            RecordingStart::Incident { triggered_at_ms },
+            RecordingStart::OwnedPreview,
+        );
+        let request = self.request(start, now_ms);
+        #[cfg(test)]
+        let request = {
+            let mut request = request;
+            if let Some(limit) = self
+                .store
+                .lock()
+                .unwrap()
+                .initial_archive_journal_limit
+                .take()
+            {
+                request.limits.journal_fragments = limit;
+            }
+            request
+        };
+        let mut allocation = None;
+        let stage = PartStager::start_archive_observed(
+            id,
+            &session.history,
+            trigger,
+            &producer,
+            request,
+            true,
+            |saved| allocation = Some(saved),
+        );
+        let cancelled = cancelled.load(Ordering::Acquire);
+        if let Some(allocation) = allocation
+            && let Some(preview) = preview
+            && let PreviewCustody::Live { generation, .. } = preview.custody
+        {
+            if cancelled || stage.is_err() {
+                if let Ok(mut store) = self.store.lock() {
+                    store.queue_preview_closure(
+                        allocation.part.incident,
+                        id.session(),
+                        capture_ns(trigger),
+                        true,
+                        None,
+                    );
+                }
+            } else {
+                self.preview_windows.push(PreviewWindow {
+                    incident: allocation.part.incident,
+                    session: id.session(),
+                    generation,
+                    trigger,
+                    end: Duration::from_nanos(preview.end_ns as u64),
+                    detached: None,
+                    continuation: None,
+                    interrupted_at: None,
+                    closure_queued: false,
+                });
+            }
+        }
+        if cancelled {
+            drop(stage);
+            if let Some(allocation) = allocation {
+                let _ = producer.retire_at(allocation.media, now_ms);
+            }
+            self.admitting.store(false, Ordering::Release);
+            return RecorderStart::Cancelled;
+        }
+        self.admitting.store(false, Ordering::Release);
+        let stage = match stage {
+            Ok(stage) => stage,
+            Err(ArchiveStageError::Storage(
+                MediaError::Pressure | MediaError::State(crate::storage::StorageError::Busy),
+            )) => return RecorderStart::CapacityRejected,
+            Err(_) => return RecorderStart::Failed,
+        };
+        let config = self.settings.recording();
+        let floor = trigger.saturating_sub(Duration::from_secs(config.pre_roll_seconds.into()));
+        if let Some(trace) = producer.diagnostic_trace() {
+            if let Some((generation, since, at)) = *session.selection.confirmation.lock().unwrap() {
+                trace.activated(id.session(), generation, since, at);
+            }
+            trace.allocated(
+                id.session(),
+                generation,
+                trigger,
+                stage.archive_allocation().expect("archive stager"),
+            );
+        }
+        self.active = Some(Active {
+            confirm_writer: None,
+            id,
+            stage,
+            through: trigger,
+            written: false,
+            floor,
+            planner: CutPlanner::default(),
+            successor: false,
+            generation,
+            activity: session.selection.activity.load(Ordering::Acquire),
+            rollover: None,
+            rollover_boundary: None,
+            trigger,
+            seal: None,
+            interrupted: false,
+        });
+        RecorderStart::Started
+    }
+
+    fn history_boundaries(&self) -> Vec<std::ops::Range<i64>> {
+        let retry = self.continuation.lock().expect("continuation lock");
+        self.preview_windows
+            .iter()
+            .filter_map(PreviewWindow::history_boundary)
+            .chain(
+                self.active
+                    .iter()
+                    .filter_map(|active| active.rollover_boundary.as_ref()),
+            )
+            .chain(
+                retry
+                    .iter()
+                    .filter(|retry| retry.active(retry.parent.allocation.media))
+                    .filter_map(|retry| retry.rollover_boundary.as_ref()),
+            )
+            .cloned()
+            .collect()
+    }
+
+    fn settle_preview_windows(&mut self, interrupted: bool) {
+        if self.preview_windows.is_empty() {
+            return;
+        }
+        let mut boundaries = self.history_boundaries();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let now = session.epoch.elapsed();
+        let through = if interrupted {
+            now
+        } else {
+            session.selection.through()
+        };
+        let generation = session.selection.generation.load(Ordering::Acquire);
+        let audio_running = session.selection.audio_running.load(Ordering::Acquire);
+        let mut closed = Vec::new();
+        let store = &self.store;
+        let limits = self.limits;
+        let queue_slots = queue_limits(&self.settings)
+            .into_iter()
+            .sum::<usize>()
+            .min(1024);
+        let active = self.active.as_ref().and_then(|active| {
+            active
+                .stage
+                .archive_allocation()
+                .map(|allocation| (allocation.part.incident, &active.stage))
+        });
+        let producer = MediaProducer::new(store);
+        self.preview_windows.retain_mut(|window| {
+            let active_stage = active
+                .filter(|(incident, _)| *incident == window.incident)
+                .map(|(_, stage)| stage);
+            let camera_loss = session.selection.camera_loss_at(window.generation);
+            let lost = interrupted || camera_loss.is_some() || generation != window.generation;
+            if lost {
+                window.interrupted_at.get_or_insert(
+                    camera_loss
+                        .unwrap_or(through)
+                        .clamp(window.trigger, window.end),
+                );
+            }
+            if window.interrupted_at.is_none()
+                && let Some(continuation) = &window.continuation
+            {
+                let parent = continuation.retry.parent;
+                if !window.closure_queued
+                    && now >= window.end
+                    && let Ok(mut store) = store.lock()
+                {
+                    store.queue_preview_closure(
+                        window.incident,
+                        window.session,
+                        capture_ns(window.end),
+                        false,
+                        Some(audio_running),
+                    );
+                    window.closure_queued = true;
+                }
+                if window.closure_queued && producer.has_live_preview(window.incident) == Ok(false)
+                {
+                    return false;
+                }
+                if active_stage.is_some() || continuation.retry.recording_active(&session.selection)
+                {
+                    return true;
+                }
+                match producer.rollover_admission(parent) {
+                    Ok(Some((next, floor))) => {
+                        let (Ok(stop), Some(now_ms)) = (
+                            producer.requested_recording_stop(parent.allocation.media),
+                            unix_ms(SystemTime::now()),
+                        ) else {
+                            return true;
+                        };
+                        let capture = Arc::clone(&session.selection);
+                        let generation = window.generation;
+                        let Ok(stage) = PartStager::start_archive_successor(
+                            continuation.id,
+                            &session.history,
+                            floor,
+                            Arc::clone(store),
+                            ArchiveStageRequest {
+                                start: RecordingStart::Successor(window.incident),
+                                limits,
+                                now_ms,
+                                queue_slots,
+                            },
+                            (next, None),
+                            move || capture.camera_current(generation),
+                        ) else {
+                            return true;
+                        };
+                        window.detached = Some(PreviewTail {
+                            id: continuation.id,
+                            stage,
+                            cut: window.end,
+                            rollover_cut: None,
+                            stop: Some(Duration::from_nanos(stop.unwrap_or(parent.cut) as u64)),
+                            marked: false,
+                            mark_failed: false,
+                            activity: continuation.retry.activity,
+                            boundary: continuation.retry.rollover_boundary.clone(),
+                        });
+                        window.continuation = None;
+                    }
+                    Ok(None)
+                        if producer.preview_continuation_finished(parent.allocation.media)
+                            == Ok(true) =>
+                    {
+                        window.interrupted_at = Some(now.max(window.trigger).min(window.end));
+                    }
+                    _ => return true,
+                }
+            }
+            if let Some(tail) = window.detached.as_mut() {
+                let allocation = tail.stage.archive_allocation().expect("archive stager");
+                if !tail.marked && !lost {
+                    let marked = store
+                        .lock()
+                        .map_err(|_| MediaError::File)
+                        .and_then(|store| store.mark_live_preview_tail(allocation.media));
+                    match marked {
+                        Ok(()) => tail.marked = true,
+                        Err(MediaError::State(crate::storage::StorageError::Busy))
+                            if now < window.end =>
+                        {
+                            return true;
+                        }
+                        Err(_) => {
+                            tail.mark_failed = true;
+                            window
+                                .interrupted_at
+                                .get_or_insert(tail.cut.clamp(window.trigger, window.end));
+                        }
+                    }
+                }
+                if tail.marked {
+                    let target = window.interrupted_at.unwrap_or(now).min(window.end);
+                    session
+                        .history
+                        .settle_ingress(now, interrupted, &boundaries);
+                    match tail
+                        .stage
+                        .collect_preview_window(&session.history, target, lost)
+                    {
+                        Ok(PreviewCollection::Cancelled) => {
+                            window
+                                .interrupted_at
+                                .get_or_insert(tail.cut.clamp(window.trigger, window.end));
+                        }
+                        Err(_) => {
+                            window.interrupted_at.get_or_insert(target);
+                        }
+                        Ok(PreviewCollection::Full(cut)) if cut < capture_ns(window.end) => {
+                            let Ok(rollover) = producer.rollover(allocation.media) else {
+                                return true;
+                            };
+                            let parent = ArchiveParent {
+                                allocation,
+                                cut: rollover.map_or_else(
+                                    || tail.rollover_cut.unwrap_or(cut),
+                                    |state| state.cut,
+                                ),
+                            };
+                            let mut tail = window.detached.take().expect("full preview tail");
+                            let history_start = parent.cut.min(cut);
+                            boundaries.push(history_start..capture_ns(window.end));
+                            window.defer(
+                                tail.id,
+                                tail.activity,
+                                parent,
+                                history_start,
+                                &session.selection,
+                                &self.preview_continuations,
+                            );
+                            tail.cut = Duration::from_nanos(cut as u64);
+                            closed.push(tail);
+                            return true;
+                        }
+                        Ok(PreviewCollection::Pending) if !lost => return true,
+                        Ok(PreviewCollection::Complete) if !lost && target < window.end => {
+                            return true;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+            let at = window.interrupted_at.unwrap_or(window.end);
+            if window.interrupted_at.is_none()
+                && (now < at
+                    || active_stage.is_some_and(|stage| !stage.collected_through(capture_ns(at))))
+            {
+                return true;
+            }
+            let saved = window.closure_queued
+                || self.store.lock().ok().is_some_and(|mut store| {
+                    store.queue_preview_closure(
+                        window.incident,
+                        window.session,
+                        capture_ns(at),
+                        window.interrupted_at.is_some(),
+                        Some(audio_running),
+                    );
+                    true
+                });
+            let mark_failed = window
+                .detached
+                .as_ref()
+                .is_some_and(|tail| tail.mark_failed);
+            let done = saved || interrupted || mark_failed;
+            if done {
+                closed.extend(window.detached.take());
+            }
+            !done
+        });
+        self.preview_continuations
+            .lock()
+            .expect("preview continuations")
+            .retain(|retry| retry.preview.iter().any(|ticket| ticket.strong_count() > 0));
+        let epoch = session.epoch;
+        for tail in closed {
+            match self.close(tail.stage, tail.cut, epoch, tail.stop, tail.mark_failed) {
+                Ok(seal) => self.sealing.push((Some(tail.id), seal)),
+                Err(_) => self.failed_seals.push(tail.id),
+            }
+        }
+    }
+
+    fn defer_preview_tail(&mut self, active: &Active, cut: Duration) {
+        let allocation = active.stage.archive_allocation().expect("archive stager");
+        let Some(window) = self.preview_windows.iter_mut().find(|window| {
+            window.incident == allocation.part.incident
+                && cut < window.end
+                && window.interrupted_at.is_none()
+        }) else {
+            return;
+        };
+        let session = self.session.as_ref().expect("active ingress");
+        let parent = ArchiveParent {
+            allocation,
+            cut: capture_ns(cut),
+        };
+        window.defer(
+            active.id,
+            active.activity,
+            parent,
+            parent.cut,
+            &session.selection,
+            &self.preview_continuations,
+        );
+    }
+
+    fn detach_preview_tail(&mut self, active: Active, cut: Duration) {
+        let incident = active
+            .stage
+            .archive_allocation()
+            .expect("archive stager")
+            .part
+            .incident;
+        let window = self
+            .preview_windows
+            .iter_mut()
+            .find(|window| window.incident == incident)
+            .expect("preview window for detached stage");
+        window.detached = Some(PreviewTail {
+            id: active.id,
+            stage: active.stage,
+            cut,
+            rollover_cut: active.rollover.as_ref().map(|plan| capture_ns(plan.cut)),
+            stop: active.seal,
+            marked: false,
+            mark_failed: false,
+            activity: active.activity,
+            boundary: Some(capture_ns(cut)..capture_ns(window.end)),
+        });
+    }
+
     fn cap_ns(&self) -> i64 {
         i64::from(self.settings.recording().max_recording_seconds) * 1_000_000_000
     }
@@ -231,6 +760,7 @@ impl ArchiveRecorder {
         cut: Duration,
         epoch: CaptureEpoch,
         requested_stop: Option<Duration>,
+        preview_mark_failed: bool,
     ) -> Result<PendingArchiveSeal, RecordingWriteError> {
         let closed_ms = epoch.unix_ms(cut).ok_or(RecordingWriteError::WriteFailed)?;
         stage
@@ -241,6 +771,7 @@ impl ArchiveRecorder {
                     cap_ns: self.cap_ns(),
                     closed_ms,
                     requested_stop: requested_stop.map(capture_ns),
+                    preview_mark_failed,
                 }),
             )
             .map_err(|error| match error {
@@ -256,7 +787,7 @@ impl ArchiveRecorder {
         }
         self.continuation.lock().expect("continuation lock").take();
         let epoch = self.session.as_ref().expect("active ingress").epoch;
-        let seal = self.close(active.stage, cut, epoch, None)?;
+        let seal = self.close(active.stage, cut, epoch, None, false)?;
         self.sealing.push((Some(active.id), seal));
         self.closed_recording = Some(active.id);
         self.rollover_report = Some(RecorderRollover::Requalify);
@@ -280,6 +811,7 @@ impl ArchiveRecorder {
             generation: active.generation,
             activity: active.activity,
             rollover_boundary: active.rollover_boundary.clone(),
+            preview: None,
         };
         if !retry.active(allocation.media) {
             return if session.selection.active.load(Ordering::Acquire) {
@@ -337,7 +869,7 @@ impl ArchiveRecorder {
                     parent.cut,
                     Arc::clone(&self.store),
                     request,
-                    next,
+                    (next, None),
                     move || retry.active(allocation.media),
                 )
                 .ok()
@@ -360,9 +892,10 @@ impl ArchiveRecorder {
                 activity: active.activity,
             });
         }
-        let outgoing = self.active.take().expect("outgoing recorder");
+        let mut outgoing = self.active.take().expect("outgoing recorder");
         if let Some(stage) = stage {
             self.active = Some(Active {
+                confirm_writer: None,
                 stage,
                 trigger: cut,
                 through: cut,
@@ -376,10 +909,27 @@ impl ArchiveRecorder {
                 generation: outgoing.generation,
                 activity: outgoing.activity,
                 rollover: None,
-                rollover_boundary: outgoing.rollover_boundary,
+                rollover_boundary: outgoing.rollover_boundary.take(),
             });
         }
-        let seal = self.close(outgoing.stage, cut, session.epoch, outgoing.seal)?;
+        let epoch = session.epoch;
+        if self.active.is_none()
+            && self.preview_windows.iter().any(|window| {
+                window.incident == allocation.part.incident
+                    && cut < window.end
+                    && window.interrupted_at.is_none()
+            })
+        {
+            if outgoing.stage.reservation_full() {
+                self.defer_preview_tail(&outgoing, cut);
+            } else {
+                let id = outgoing.id;
+                self.detach_preview_tail(outgoing, cut);
+                self.closed_recording = Some(id);
+                return Ok(RecorderInput::Buffered);
+            }
+        }
+        let seal = self.close(outgoing.stage, cut, epoch, outgoing.seal, false)?;
         self.sealing.push((Some(outgoing.id), seal));
         if self.active.is_none() {
             self.closed_recording = Some(outgoing.id);
@@ -390,6 +940,7 @@ impl ArchiveRecorder {
 
 impl Drop for ArchiveRecorder {
     fn drop(&mut self) {
+        self.settle_preview_windows(true);
         for (_, seal) in self.sealing.drain(..) {
             let _ = seal.wait();
         }
@@ -404,6 +955,7 @@ impl Recorder for ArchiveRecorder {
         video_wait: Duration,
         selection: Arc<SelectionClock>,
     ) {
+        self.settle_preview_windows(true);
         self.session = Some(Ingress {
             id,
             epoch,
@@ -426,30 +978,37 @@ impl Recorder for ArchiveRecorder {
     }
 
     fn poll(&mut self) -> Result<RecorderInput, RecordingWriteError> {
+        // The worker does not poll a retry until its confirmation arrives.
+        if let Some(active) = &mut self.active
+            && let Some(confirm) = active.confirm_writer.take()
+        {
+            let incident = active.stage.archive_allocation().unwrap().part.incident;
+            for window in &mut self.preview_windows {
+                if window.incident == incident {
+                    window.continuation = None;
+                }
+            }
+            let _ = confirm.send(());
+        }
+        self.settle_preview_windows(false);
         if let Some(progress) = self.final_progress.take() {
             return progress;
         }
         let cap_ns = self.cap_ns();
+        let boundaries = self.history_boundaries();
         let Some(session) = &mut self.session else {
             return Ok(RecorderInput::Buffered);
         };
         let now = session.epoch.elapsed();
         let Some(active) = &mut self.active else {
-            let boundary = {
-                let mut continuation = self.continuation.lock().expect("continuation lock");
-                if continuation
-                    .as_ref()
-                    .is_some_and(|retry| !retry.active(retry.parent.allocation.media))
-                {
-                    continuation.take();
-                }
-                continuation
-                    .as_ref()
-                    .and_then(|retry| retry.rollover_boundary.clone())
-            };
-            session
-                .history
-                .settle_ingress(now, false, boundary.as_ref());
+            let mut continuation = self.continuation.lock().expect("continuation lock");
+            if continuation
+                .as_ref()
+                .is_some_and(|retry| !retry.active(retry.parent.allocation.media))
+            {
+                continuation.take();
+            }
+            session.history.settle_ingress(now, false, &boundaries);
             return Ok(RecorderInput::Buffered);
         };
         let through = active
@@ -458,7 +1017,7 @@ impl Recorder for ArchiveRecorder {
         session.history.settle_ingress(
             if active.interrupted { through } else { now },
             active.interrupted,
-            active.rollover_boundary.as_ref(),
+            &boundaries,
         );
         if active.stage.archive_intake_cancelled()
             && active.seal.is_none()
@@ -506,22 +1065,44 @@ impl Recorder for ArchiveRecorder {
             active.rollover_boundary = None;
         }
         let pressure_cut = loss
-            .filter(|loss| loss.reason == StageLossReason::ReservationFull && active.seal.is_none())
+            .filter(|loss| {
+                loss.reason == StageLossReason::ReservationFull && active.rollover.is_none()
+            })
             .map(|loss| active.stage.pressure_cut(loss.unit.timing.presentation_ns))
             .map(|end| active.planner.safe_end().map_or(end, |safe| safe.min(end)))
-            .map(|end| Duration::from_nanos(end as u64));
+            .map(|end| Duration::from_nanos(end as u64))
+            .filter(|cut| {
+                active.seal.is_none()
+                    || (!active.interrupted
+                        && active.stage.archive_allocation().is_some_and(|allocation| {
+                            self.preview_windows.iter().any(|window| {
+                                window.incident == allocation.part.incident
+                                    && window.interrupted_at.is_none()
+                                    && *cut < window.end
+                            })
+                        }))
+            });
         if let Some(cut) = pressure_cut.or_else(|| cut.map(|cut| cut.at)) {
             // Reserve one boundary interval against time eviction while the
             // queued writer links and the successor takes custody. The
             // existing history byte limit still applies.
             let gop = Duration::from_secs(self.settings.recording().segment_seconds.into());
-            active.rollover_boundary = Some(capture_ns(cut)..capture_ns(cut + gop));
+            let boundary_end = capture_ns(cut + gop);
+            let boundary_end = active
+                .rollover_boundary
+                .as_ref()
+                .map_or(boundary_end, |range| boundary_end.max(range.end));
+            active.rollover_boundary = Some(capture_ns(cut)..boundary_end);
             active.rollover = Some(PendingRollover {
                 cut,
                 linked: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
             });
-            return self.roll();
+            return if active.seal.is_some() {
+                Ok(RecorderInput::Buffered)
+            } else {
+                self.roll()
+            };
         }
         if let Some(loss) = loss {
             if active.seal.is_some() && active.rollover.is_some() {
@@ -549,97 +1130,7 @@ impl Recorder for ArchiveRecorder {
         trigger: Duration,
         cancelled: &AtomicBool,
     ) -> RecorderStart {
-        let Some(session) = self
-            .session
-            .as_ref()
-            .filter(|session| session.id == id.session())
-        else {
-            return RecorderStart::Failed;
-        };
-        let (Some(triggered_at_ms), Some(now_ms)) =
-            (session.epoch.unix_ms(trigger), unix_ms(SystemTime::now()))
-        else {
-            return RecorderStart::Failed;
-        };
-        if cancelled.load(Ordering::Acquire) {
-            return RecorderStart::Cancelled;
-        }
-        self.admitting.store(true, Ordering::Release);
-        let producer = MediaProducer::new(&self.store);
-        let request = self.request(RecordingStart::Incident { triggered_at_ms }, now_ms);
-        #[cfg(test)]
-        let request = {
-            let mut request = request;
-            if let Some(limit) = self
-                .store
-                .lock()
-                .unwrap()
-                .initial_archive_journal_limit
-                .take()
-            {
-                request.limits.journal_fragments = limit;
-            }
-            request
-        };
-        let stage = PartStager::start_archive_with_rollover(
-            id,
-            &session.history,
-            trigger,
-            &producer,
-            request,
-            true,
-        );
-        if cancelled.load(Ordering::Acquire)
-            && let Ok(stage) = stage
-        {
-            let media = stage.archive_allocation().expect("archive stager").media;
-            drop(stage);
-            let _ = producer.retire_at(media, now_ms);
-            self.admitting.store(false, Ordering::Release);
-            return RecorderStart::Cancelled;
-        }
-        self.admitting.store(false, Ordering::Release);
-        let stage = match stage {
-            Ok(stage) => stage,
-            Err(_) if cancelled.load(Ordering::Acquire) => return RecorderStart::Cancelled,
-            Err(ArchiveStageError::Storage(
-                MediaError::Pressure | MediaError::State(crate::storage::StorageError::Busy),
-            )) => return RecorderStart::CapacityRejected,
-            Err(_) => return RecorderStart::Failed,
-        };
-        let config = self.settings.recording();
-        let floor = trigger.saturating_sub(Duration::from_secs(config.pre_roll_seconds.into()));
-        let generation = session.selection.generation.load(Ordering::Acquire);
-        if let Some(trace) = producer.diagnostic_trace() {
-            if let Some((generation, since, at)) = *session.selection.confirmation.lock().unwrap() {
-                trace.activated(id.session(), generation, since, at);
-            }
-            trace.allocated(
-                id.session(),
-                generation,
-                trigger,
-                stage.archive_allocation().expect("archive stager"),
-            );
-        }
-        self.active = Some(Active {
-            id,
-            stage,
-            through: trigger,
-            written: false,
-            floor,
-            planner: CutPlanner::default(),
-            successor: false,
-            generation,
-            activity: session.selection.activity.load(Ordering::Acquire),
-            rollover: None,
-            rollover_boundary: None,
-            trigger,
-            seal: None,
-            interrupted: false,
-        });
-        // A successful admission that raced cancellation still owns a grant.
-        // Return it to the core so it takes the normal finalize/release path.
-        RecorderStart::Started
+        self.start_recording(id, trigger, cancelled, None)
     }
 
     fn start_successor(
@@ -666,7 +1157,11 @@ impl Recorder for ArchiveRecorder {
             .lock()
             .expect("continuation lock")
             .as_ref()
-            .filter(|retry| retry.parent == parent && retry.active(allocation.media))
+            .filter(|retry| {
+                retry.parent == parent
+                    && retry.active(allocation.media)
+                    && retry.recording_active(&session.selection)
+            })
             .cloned();
         let Some(retry) = retry else {
             return RecorderStart::Cancelled;
@@ -683,7 +1178,16 @@ impl Recorder for ArchiveRecorder {
             return RecorderStart::Cancelled;
         }
         let (generation, activity) = (retry.generation, retry.activity);
+        let preview = self
+            .preview_windows
+            .iter()
+            .filter_map(|window| window.continuation.as_ref())
+            .find(|next| next.retry.parent == parent);
+        let preview_boundary = preview.and_then(|next| next.retry.rollover_boundary.clone());
+        let (confirm, gate) = preview.map(|_| channel()).unzip();
         let writer_retry = retry.clone();
+        let capture = Arc::clone(&session.selection);
+        let live_preview = preview.is_some();
         self.admitting.store(true, Ordering::Release);
         let result = PartStager::start_archive_successor(
             id,
@@ -691,8 +1195,11 @@ impl Recorder for ArchiveRecorder {
             floor,
             Arc::clone(&self.store),
             request,
-            next,
-            move || writer_retry.active(allocation.media),
+            (next, gate),
+            move || {
+                writer_retry.active(allocation.media)
+                    || (live_preview && capture.camera_current(generation))
+            },
         );
         self.admitting.store(false, Ordering::Release);
         match result {
@@ -700,6 +1207,7 @@ impl Recorder for ArchiveRecorder {
                 let floor = Duration::from_nanos(floor as u64);
                 self.continuation.lock().expect("continuation lock").take();
                 self.active = Some(Active {
+                    confirm_writer: confirm,
                     id,
                     stage,
                     through: floor,
@@ -713,7 +1221,7 @@ impl Recorder for ArchiveRecorder {
                     generation,
                     activity,
                     rollover: None,
-                    rollover_boundary: retry.rollover_boundary,
+                    rollover_boundary: merge_boundaries(retry.rollover_boundary, preview_boundary),
                 });
                 RecorderStart::Started
             }
@@ -791,7 +1299,44 @@ impl Recorder for ArchiveRecorder {
         let stop_persisted = active.seal.map_or(Ok(()), |stop| {
             persist_stop(&self.store, active.media(), stop)
         });
-        match self.close(active.stage, through, epoch, active.seal) {
+        let incident = active
+            .stage
+            .archive_allocation()
+            .expect("archive stager")
+            .part
+            .incident;
+        if active.interrupted {
+            if let Some(window) = self
+                .preview_windows
+                .iter_mut()
+                .find(|w| w.incident == incident)
+            {
+                let selection = &self.session.as_ref().expect("active ingress").selection;
+                let stop = active.seal.unwrap_or(through);
+                let at = selection
+                    .camera_loss_at(window.generation)
+                    .map_or(stop, |loss| loss.min(stop));
+                window
+                    .interrupted_at
+                    .get_or_insert(at.clamp(window.trigger, window.end));
+            }
+            self.settle_preview_windows(false);
+        }
+        if !active.interrupted
+            && self.preview_windows.iter().any(|window| {
+                window.incident == incident
+                    && through < window.end
+                    && window.interrupted_at.is_none()
+            })
+        {
+            if active.stage.reservation_full() && active.rollover.is_some() {
+                self.defer_preview_tail(&active, through);
+            } else {
+                self.detach_preview_tail(active, through);
+                return stop_persisted.map_or(EffectOutcome::Failed, |()| EffectOutcome::Succeeded);
+            }
+        }
+        match self.close(active.stage, through, epoch, active.seal, false) {
             Ok(seal) => {
                 self.sealing.push((Some(id), seal));
                 match stop_persisted {
@@ -810,13 +1355,28 @@ impl Recorder for ArchiveRecorder {
     }
 
     fn discard(&mut self, id: RecordingId) -> EffectOutcome {
-        let Some(active) = self.active.take().filter(|active| active.id == id) else {
+        let Some(mut active) = self.active.take().filter(|active| active.id == id) else {
             return EffectOutcome::Failed;
         };
         if active.successor {
+            active.confirm_writer.take();
             self.sealing.push((None, active.stage.abandon_archive()));
             return EffectOutcome::Succeeded;
         }
+        let incident = active
+            .stage
+            .archive_allocation()
+            .expect("archive stager")
+            .part
+            .incident;
+        if let Some(window) = self
+            .preview_windows
+            .iter_mut()
+            .find(|window| window.incident == incident)
+        {
+            window.interrupted_at = Some(window.trigger);
+        }
+        self.settle_preview_windows(false);
         let media = active.media();
         // A superseded admission has no accepted recording. Fence the
         // publisher until the writer closes and retirement is registered.
@@ -832,6 +1392,9 @@ impl Recorder for ArchiveRecorder {
     }
 
     fn take_seal_settlement(&mut self) -> Option<(RecordingId, bool, EffectOutcome)> {
+        if let Some(id) = self.failed_seals.pop() {
+            return Some((id, false, EffectOutcome::Failed));
+        }
         while let Some(index) = self.sealing.iter().position(|(_, seal)| seal.finished()) {
             let (id, seal) = self.sealing.swap_remove(index);
             let committed = seal.committed();
@@ -853,6 +1416,7 @@ impl Recorder for ArchiveRecorder {
             .as_ref()
             .is_some_and(|session| session.id == id)
         {
+            self.settle_preview_windows(true);
             if let Some(active) = self.active.take() {
                 self.sealing.push((None, active.stage.abandon_archive()));
             }
@@ -873,6 +1437,7 @@ struct DeliveryCount {
 
 pub(super) struct ArchivePublisher {
     continuation: Arc<Mutex<Option<LiveContinuation>>>,
+    preview_continuations: Arc<Mutex<Vec<LiveContinuation>>>,
     settings: Arc<Settings>,
     store: Arc<Mutex<MediaStorage>>,
     admitting: Arc<AtomicBool>,
@@ -958,13 +1523,41 @@ impl ArchivePublisher {
                 producer.retire_at(id, now)?;
                 return Ok(PublicationProgress::Accepted);
             }
-            let live_retry = || {
-                self.continuation
+            let preview_parent = || {
+                self.preview_continuations
                     .lock()
-                    .expect("continuation lock")
-                    .as_ref()
-                    .is_some_and(|continuation| continuation.active(id))
+                    .expect("preview continuations")
+                    .iter()
+                    .find(|retry| retry.active(id))
+                    .map(|retry| retry.parent)
             };
+            let live_retry = || {
+                preview_parent().is_some()
+                    || self
+                        .continuation
+                        .lock()
+                        .expect("continuation lock")
+                        .as_ref()
+                        .is_some_and(|continuation| continuation.active(id))
+            };
+            if let Some(parent) = preview_parent()
+                && producer.rollover(id)?.is_none()
+            {
+                let progress = prepare_preview_rollover_turn(
+                    &producer,
+                    parent,
+                    &|| shutdown.load(Ordering::Acquire) || preview_parent() != Some(parent),
+                    &mut self.replay,
+                )?;
+                match progress {
+                    HandoffProgress::More => {
+                        self.resume_replay = !resuming;
+                        return Ok(PublicationProgress::Accepted);
+                    }
+                    HandoffProgress::WaitingForSuccessor => continue,
+                    _ => {}
+                }
+            }
             match publish_rollover_turn(
                 &producer,
                 id,
