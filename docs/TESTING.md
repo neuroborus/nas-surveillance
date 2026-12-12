@@ -449,14 +449,15 @@ The accepted standalone patch reported seventeen passing focused recording
 grant tests. Its populated v7 migration and reopen preserved armed intent,
 legacy file claims, writer ceilings, publication replay and preview-held route
 obligations.
-Generated fixtures covered shared and separate pool saturation with preview
-and transfer reservations, concurrent successors, retention before
-admission, and refusal without extra incidents or deletion of unexpired
-originals. They exercised cancellation between claims, short journal writes
-with a reserved terminal record, checkpoint sync failure, foreign aliases and
-unverified files. They reopened on both sides of grant persistence and
-publication installation, and verified that repeated cleanup released the
-grant once. The reopen fixtures verified that checkpointed prefixes remain
+Live workspace fixtures cover exact-fit and below-floor admission, reduced-cap
+reopen, single charging, placement credit and handoff funding preserved on
+refusal under archive contention. Grant fixtures cover shared and separate pool
+saturation, concurrent successors and retention before admission. Refusals
+preserve unexpired originals and create no incident. Fixtures exercise
+claim cancellation, short journal writes, terminal record headroom, checkpoint
+sync failure, foreign aliases and unverified files.
+Reopen on both sides of grant persistence and publication installation proved
+that repeated cleanup released the grant once. Checkpointed prefixes remain
 protected, a partial output rewrite invalidates its saved generation, and
 verified staging earns exact-fit credit before the writer reopens. A written
 transfer earned credit during preparation and after attachment, while new
@@ -465,9 +466,8 @@ available during a stalled publication before and after restart. A pending
 retirement with a persistent unlink failure also retained exact-fit credit
 across restart and released its grant once cleanup succeeded. A shorter
 rebuild published only its new bytes. Concurrent admission stayed blocked
-until closing descriptors were released after publication or retirement.
-The collision fixture verified that abandoning a part prunes empty history
-and preserves live preview work.
+until descriptors closed after publication or retirement. Abandoning a part
+prunes empty history and preserves live preview work.
 
 On the assembled preflight successor with the v8 import, focused offline
 development runs with Rust 1.100.1 passed 18 owned-grant, 30 media-storage,

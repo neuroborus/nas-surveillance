@@ -908,12 +908,12 @@ references. A locked workspace holds one unnamed candidate via `O_TMPFILE`,
 with a child file-size limit through muxer close. Cancellation and expiry
 join active reads and media children before cleanup.
 
-The shared bot and checked store protect preview and configured archive slots
-from fresh growth before startup replay. The existing spool cap counts durable
-use, pending growth and reservations once, with per-file rounding, placement
-credit and filesystem headroom. Archive admission protects unused preview
-allowance even above the legacy partition. Reopen preserves existing claims
-and receipts and allows completion within saved ceilings.
+Before replay the checked store protects the preview and configured archive
+transfer slots. Fresh live admission adds the rounded assembly pair to the
+producer and transfer budgets. Reopen restores saved charges even below that
+floor. Spool usage counts each provisional or durable charge once, and verified
+placement credits filesystem headroom. A successful live pair admission can
+reclaim competing handoff funding while preserving the saved allowance.
 
 Provisional work occupies its lane while reserving outside the storage mutex.
 Local refusal defers it without an attempt. Before opening for materialization

@@ -5,7 +5,7 @@ use std::{io::BufReader, ops::Range};
 use sha2::{Digest, Sha256};
 
 use super::{
-    producer::{Owner, PoolReservation},
+    producer::{Owner, PoolReservation, PreviewReservation},
     recording_grants::hash_range,
     *,
 };
@@ -193,6 +193,10 @@ pub(super) fn production_minimum(
     u64::try_from(total).map_err(|_| MediaError::Pressure)
 }
 
+pub(super) fn live_pair_charge(source: u64, journal: u64, unit: u64) -> u128 {
+    grant_blocks(source, 0, journal, unit)
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(super) struct WindowClosure {
@@ -221,6 +225,11 @@ impl MediaStorage {
     /// The floor for a fresh owned preview and the configured transfer allowance.
     pub fn owned_preview_spool_minimum(&self) -> u64 {
         self.owned_preview_minimum
+    }
+
+    /// The floor for a fresh live preview, including its assembly pair.
+    pub fn live_preview_spool_minimum(&self) -> u64 {
+        self.transfer_budget.live_preview_minimum
     }
 
     /// Atomically declare a producer even when no preview slot is available.
@@ -485,7 +494,8 @@ impl MediaStorage {
     fn check_fresh_preview_capacity(&self) -> Result<(), MediaError> {
         self.require_writer_slot(true)?;
         let occupied: bool = self.storage.db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM media WHERE owned_preview = 1 AND phase != 'ready')",
+            "SELECT EXISTS (SELECT 1 FROM media WHERE owned_preview = 1 AND phase != 'ready')
+             OR EXISTS (SELECT 1 FROM live_preview_reservations WHERE producer_bytes > 0)",
             [],
             |row| row.get(0),
         )?;
@@ -785,6 +795,7 @@ impl Owner<'_> {
             incident,
             total,
             request.source_bytes,
+            PreviewReservation::Producer,
         )?;
         let id = self.access(|store| {
             store.check_fresh_preview_capacity()?;
@@ -2112,6 +2123,268 @@ pub(super) mod tests {
         .unwrap();
         let store = MediaStorage::open_for_owned_previews(&config).unwrap();
         (config, store)
+    }
+
+    fn live_accounting_settings(fixture: &Fixture, cap: u64) -> Settings {
+        Settings::parse(
+            &fixture
+                .settings_text("delivery_routes = [2001]")
+                .replace("spool_bytes = 134217728", &format!("spool_bytes = {cap}")),
+        )
+        .unwrap()
+    }
+
+    fn live_accounting_request(store: &mut MediaStorage, settings: &Settings) -> Request {
+        let declaration =
+            OwnedPreviewRequest::live(settings, SessionId::restore(9), 1, 0, 5_000_000_000, 10_000);
+        declaration.engine(store.start_owned_preview_incident(declaration).unwrap())
+    }
+
+    fn live_accounting_charges(store: &MediaStorage, request: Request) -> (u64, u64) {
+        let unit = store.spool.unit;
+        let pair = live_pair_charge(request.source_bytes, request.journal_bytes, unit);
+        let producer = grant_blocks(
+            request.source_bytes,
+            request.output_bytes,
+            request.journal_bytes,
+            unit,
+        ) + u128::from(request.transient_charge(&store.spool.directory).unwrap());
+        (
+            u64::try_from(pair).unwrap(),
+            u64::try_from(producer).unwrap(),
+        )
+    }
+
+    #[test]
+    fn live_preview_workspace_fits_at_floor_and_restores_once_below_it() {
+        let fixture = Fixture::new();
+        let initial = fixture.open();
+        let minimum = initial.live_preview_spool_minimum();
+        drop(initial);
+        let settings = live_accounting_settings(&fixture, minimum);
+        let mut store = MediaStorage::open(&settings).unwrap();
+        let request = live_accounting_request(&mut store, &settings);
+        let incident = request.part.incident;
+        let (pair, producer) = live_accounting_charges(&store, request);
+        let total = pair + producer;
+        assert_eq!(minimum, total + settings.delivery().video_max_bytes * 2);
+        let spool = store.transfer_spool();
+        spool.protect_shared_workspace().unwrap();
+        let budget = &spool.budget;
+        let transfers = spool.transfer.slots() * spool.transfer.blocks(budget.unit);
+        let the_pool = spool.space.standalone();
+        let set_available = |bytes| {
+            let mut pool = the_pool.lock().unwrap();
+            pool.available_override =
+                Some(bytes - u64::try_from(pool.placed_transfer_directories()).unwrap());
+        };
+        let available = budget.floor + total + u64::try_from(transfers).unwrap();
+        set_available(available);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let archive = spool
+            .reserve_shared(TransferLane::Archive, deadline)
+            .unwrap();
+        let reserve = || {
+            PoolReservation::reserve_owned_preview(
+                &store.spaces[budget.pool],
+                budget,
+                store.transfer_budget,
+                incident,
+                total,
+                request.source_bytes,
+                PreviewReservation::LivePair,
+            )
+        };
+        set_available(available - budget.unit);
+        assert!(matches!(reserve(), Err(MediaError::Pressure)));
+        assert_eq!(spool.reserved_filesystem_bytes(), transfers);
+        set_available(available);
+        let reservation = reserve().unwrap();
+        let check_usage = || {
+            assert_eq!(
+                the_pool.lock().unwrap().spool_usage(true).unwrap(),
+                (u128::from(total), request.source_bytes)
+            );
+            assert_eq!(
+                spool.reserved_filesystem_bytes(),
+                u128::from(total) + transfers
+            );
+        };
+        check_usage();
+        store.storage.db.execute(
+            "INSERT INTO live_preview_reservations (incident, funding_pool, pair_bytes, producer_bytes)
+             VALUES (?, 'spool', ?, ?)",
+            (incident.0, pair, producer),
+        ).unwrap();
+        check_usage();
+        reservation.commit();
+        assert_eq!(
+            store.check_fresh_preview_capacity(),
+            Err(MediaError::Pressure)
+        );
+        let preview = spool
+            .reserve_shared(TransferLane::Preview, deadline)
+            .unwrap();
+        check_usage();
+        drop((preview, archive, spool, store));
+
+        let lower = live_accounting_settings(&fixture, minimum - 1);
+        let reduced = MediaStorage::open(&lower).unwrap();
+        let spool = reduced.transfer_spool();
+        assert_eq!(spool.reserved_filesystem_bytes(), u128::from(total));
+        let budget = &spool.budget;
+        let space = &reduced.spaces[spool.budget.pool];
+        {
+            let mut pool = space.lock().unwrap();
+            assert_eq!(
+                pool.spool_usage(true).unwrap(),
+                (u128::from(total), request.source_bytes)
+            );
+            assert_eq!(pool.owned_placed(), 0);
+            pool.available_override = Some(budget.floor + total);
+        }
+        let additional = u128::from(budget.unit);
+        assert!(matches!(
+            PoolReservation::reserve(space, budget, additional, None),
+            Err(MediaError::Pressure)
+        ));
+        {
+            let mut pool = space.lock().unwrap();
+            // Fixture credit represents one verified allocation unit of the pair.
+            pool.live_preview_placed.insert(incident, budget.unit);
+            assert_eq!(pool.placed(), pool.owned_placed());
+        }
+        drop(PoolReservation::reserve(space, budget, additional, None).unwrap());
+        let released: u64 = reduced.storage.db.query_row(
+            "DELETE FROM live_preview_reservations WHERE incident = ? RETURNING pair_bytes + producer_bytes",
+            [incident.0], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(released, total);
+        assert_eq!(space.lock().unwrap().spool_usage(true).unwrap(), (0, 0));
+        drop((spool, reduced));
+
+        let reduced = MediaStorage::open(&lower).unwrap();
+        let spool = reduced.transfer_spool();
+        assert_eq!(spool.reserved_filesystem_bytes(), 0);
+        assert!(matches!(
+            PoolReservation::reserve_owned_preview(
+                &reduced.spaces[spool.budget.pool],
+                &spool.budget,
+                reduced.transfer_budget,
+                incident,
+                total,
+                request.source_bytes,
+                PreviewReservation::LivePair,
+            ),
+            Err(MediaError::Pressure)
+        ));
+    }
+
+    #[test]
+    fn live_preview_workspace_yields_competing_handoff_funding_under_archive_contention() {
+        let fixture = Fixture::new();
+        let initial = fixture.open();
+        let minimum = initial.live_preview_spool_minimum();
+        drop(initial);
+        let settings = live_accounting_settings(&fixture, minimum);
+        let mut store = MediaStorage::open(&settings).unwrap();
+        let older = live_accounting_request(&mut store, &settings);
+        let next = live_accounting_request(&mut store, &settings);
+        let (pair, producer) = live_accounting_charges(&store, next);
+        let spool = store.transfer_spool();
+        spool.protect_shared_workspace().unwrap();
+        let budget = &spool.budget;
+        let reserve = |incident, bytes, kind| {
+            PoolReservation::reserve_owned_preview(
+                &store.spaces[budget.pool],
+                budget,
+                store.transfer_budget,
+                incident,
+                bytes,
+                next.source_bytes,
+                kind,
+            )
+        };
+        let older = older.part.incident;
+        let next_incident = next.part.incident;
+        let funding = reserve(older, pair, PreviewReservation::Handoff).unwrap();
+        store.storage.db.execute(
+            "INSERT INTO live_preview_handoffs (media, incident, pair_limit, source_credit, funded)
+             VALUES (100, ?, ?, ?, 1)",
+            (older.0, pair, next.source_bytes),
+        ).unwrap();
+        let usage = || {
+            spool
+                .space
+                .standalone()
+                .lock()
+                .unwrap()
+                .spool_usage(true)
+                .unwrap()
+        };
+        assert_eq!(usage(), (u128::from(pair), next.source_bytes));
+        funding.commit();
+        assert_eq!(store.saved_grants().unwrap()[budget.pool], u128::from(pair));
+        assert!(matches!(
+            reserve(next_incident, pair, PreviewReservation::Handoff),
+            Err(MediaError::Pressure)
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let archive = spool
+            .reserve_shared(TransferLane::Archive, deadline)
+            .unwrap();
+        let transfers = spool.reserved_filesystem_bytes() - u128::from(pair);
+        assert!(matches!(
+            reserve(older, pair + producer, PreviewReservation::LivePair),
+            Err(MediaError::Pressure)
+        ));
+        assert_eq!(usage(), (u128::from(pair), next.source_bytes));
+        let set_available = |bytes| {
+            let mut pool = spool.space.standalone().lock().unwrap();
+            pool.available_override =
+                Some(bytes - u64::try_from(pool.placed_transfer_directories()).unwrap());
+        };
+        let exact_fit = budget.floor + pair + producer + u64::try_from(transfers).unwrap();
+        set_available(exact_fit - budget.unit);
+        assert!(matches!(
+            reserve(next_incident, pair + producer, PreviewReservation::LivePair),
+            Err(MediaError::Pressure)
+        ));
+        assert_eq!(usage(), (u128::from(pair), next.source_bytes));
+        assert_eq!(store.saved_grants().unwrap()[budget.pool], u128::from(pair));
+        assert_eq!(
+            spool.reserved_filesystem_bytes(),
+            transfers + u128::from(pair)
+        );
+        set_available(exact_fit);
+        let live = reserve(next_incident, pair + producer, PreviewReservation::LivePair).unwrap();
+        assert_eq!(usage(), (u128::from(pair + producer), next.source_bytes));
+        assert_eq!(
+            spool.reserved_filesystem_bytes(),
+            transfers + u128::from(pair + producer)
+        );
+        assert!(
+            store
+                .storage
+                .db
+                .query_row(
+                    "SELECT media = 100 AND pair_limit = ?2 AND source_credit = ?3 AND funded = 0
+             FROM live_preview_handoffs WHERE incident = ?1",
+                    (older.0, pair, next.source_bytes),
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        );
+        let preview = spool
+            .reserve_shared(TransferLane::Preview, deadline)
+            .unwrap();
+        drop(live);
+        assert_eq!(usage(), (0, 0));
+        assert_eq!(store.saved_grants().unwrap()[budget.pool], 0);
+        assert_eq!(spool.reserved_filesystem_bytes(), transfers);
+        drop((preview, archive));
+        assert_eq!(spool.reserved_filesystem_bytes(), 0);
     }
 
     #[test]

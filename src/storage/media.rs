@@ -42,6 +42,7 @@ mod owned_preview;
 pub use owned_preview::{OwnedPreviewInput, OwnedPreviewRequest, PreviewCustody};
 mod producer;
 pub use producer::MediaProducer;
+use producer::PreviewReservation;
 mod recording_grants;
 #[cfg(test)]
 pub(crate) use recording_grants::tests::rollover_full_middle_journal_does_not_stop_later_publication;
@@ -580,7 +581,8 @@ struct WriteSpace {
     transfer_placed: HashMap<u32, Arc<AtomicU64>>,
     transfer_directories: HashMap<u32, (u128, u128)>,
     pending_spool_growth: HashMap<MediaId, u64>,
-    pending_owned_preview: Option<(IncidentId, u64, u64)>,
+    pending_owned_preview: Option<(IncidentId, u64, u64, PreviewReservation)>,
+    live_preview_placed: HashMap<IncidentId, u64>,
     #[cfg(test)]
     available_override: Option<u64>,
     #[cfg(test)]
@@ -610,6 +612,7 @@ impl WriteSpace {
             transfer_directories: HashMap::new(),
             pending_spool_growth: HashMap::new(),
             pending_owned_preview: None,
+            live_preview_placed: HashMap::new(),
             files: HashMap::new(),
             #[cfg(test)]
             available_override: None,
@@ -827,10 +830,26 @@ impl WriteSpace {
         // Read durable use and every provisional writer in one snapshot.
         // A writer may have committed while file setup ran outside this lock.
         let snapshot = self.failure_db.unchecked_transaction()?;
+        let usage = self.spool_usage_in(&snapshot, protect_capture)?;
+        snapshot.commit()?;
+        Ok(usage)
+    }
+
+    fn spool_usage_in(
+        &self,
+        snapshot: &Connection,
+        protect_capture: bool,
+    ) -> Result<(u128, u64), MediaError> {
         let (used, mut captured): (u64, u64) = snapshot.query_row(
             "SELECT bytes, CASE WHEN ? THEN (
                 SELECT coalesce(sum(source_bytes), 0) FROM media
                 WHERE automatic_preview = 1 AND phase = 'writing'
+             ) + (
+                SELECT coalesce(sum(r.source_limit), 0)
+                FROM live_preview_reservations s JOIN owned_preview_requests r USING (incident)
+                WHERE s.producer_bytes > 0
+             ) + (
+                SELECT coalesce(sum(source_credit), 0) FROM live_preview_handoffs WHERE funded = 1
              ) ELSE 0 END FROM media_usage WHERE spool = 1",
             [protect_capture],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -848,12 +867,9 @@ impl WriteSpace {
             }
         }
         drop(pending);
-        if let Some((incident, bytes, source)) = self.pending_owned_preview {
-            let committed: bool = snapshot.query_row(
-                "SELECT EXISTS (SELECT 1 FROM media WHERE spool_incident = ? AND owned_preview = 1)",
-                [incident.0],
-                |row| row.get(0),
-            )?;
+        if let Some((incident, bytes, source, kind)) = self.pending_owned_preview {
+            let committed: bool =
+                snapshot.query_row(kind.committed_sql(), [incident.0], |row| row.get(0))?;
             if !committed {
                 used += u128::from(bytes);
                 if protect_capture {
@@ -861,7 +877,6 @@ impl WriteSpace {
                 }
             }
         }
-        snapshot.commit()?;
         Ok((used, captured))
     }
 
@@ -878,6 +893,14 @@ impl WriteSpace {
         self.transfer_blocks.values().copied().map(u128::from).sum()
     }
 
+    fn preview_placed(&self) -> u128 {
+        self.live_preview_placed
+            .values()
+            .copied()
+            .map(u128::from)
+            .sum()
+    }
+
     fn owned_placed(&self) -> u128 {
         self.files
             .values()
@@ -885,6 +908,7 @@ impl WriteSpace {
             .map(|file| u128::from(file.placed))
             .sum::<u128>()
             + self.transfer_placed()
+            + self.preview_placed()
     }
 
     fn placed(&self) -> u128 {
@@ -893,6 +917,7 @@ impl WriteSpace {
             .map(|tracked| u128::from(tracked.placed))
             .sum::<u128>()
             + self.transfer_placed()
+            + self.preview_placed()
     }
 
     fn idle_transfer_blocks(&self, unit: u64) -> u128 {
@@ -1011,6 +1036,7 @@ impl TransferSpace {
 #[derive(Clone, Copy)]
 struct TransferBudget {
     cap: u64,
+    live_preview_minimum: u64,
     payload: u64,
     preview_capture: u64,
     archive_workers: u32,
@@ -1045,7 +1071,26 @@ impl TransferBudget {
         // A preview transfer consumes the reserved slot. It can proceed
         // after publication moves capture bytes into durable usage.
         let protect_capture = slots & !1 != 0 && preview_growth.is_some();
-        let (used, captured) = space.spool_usage(protect_capture)?;
+        self.admit_spool_with_usage(
+            space,
+            slots,
+            spool_growth,
+            preview_growth,
+            unit,
+            space.spool_usage(protect_capture)?,
+        )
+    }
+
+    fn admit_spool_with_usage(
+        self,
+        space: &WriteSpace,
+        slots: u16,
+        spool_growth: u64,
+        preview_growth: Option<u64>,
+        unit: u64,
+        (used, captured): (u128, u64),
+    ) -> Result<CaptureHeadroom, MediaError> {
+        let protect_capture = slots & !1 != 0 && preview_growth.is_some();
         let captured = captured.min(self.preview_capture);
         let captured_after = captured
             .saturating_add(preview_growth.unwrap_or_default())
@@ -2005,6 +2050,15 @@ impl MediaStorage {
         let config = settings.storage();
         let owned_preview_minimum =
             owned_preview::production_minimum(settings, &spool.directory, spool.unit)?;
+        let live_preview_minimum = u64::try_from(
+            u128::from(owned_preview_minimum)
+                + owned_preview::live_pair_charge(
+                    settings.recording().preview_source_bytes(),
+                    crate::recording::preview_engine::MAX_JOURNAL_BYTES,
+                    spool.unit,
+                ),
+        )
+        .map_err(|_| MediaError::Pressure)?;
         let spaces = writers.map(|db| {
             Arc::new(Mutex::new(WriteSpace::new(
                 db,
@@ -2058,6 +2112,7 @@ impl MediaStorage {
             owned_preview_minimum,
             transfer_budget: TransferBudget {
                 cap: config.spool_bytes,
+                live_preview_minimum,
                 payload: settings
                     .delivery()
                     .video_max_bytes
@@ -2691,7 +2746,11 @@ impl MediaStorage {
              UNION ALL
              SELECT 0, r.source_limit, 0, r.journal_limit, 0 FROM recording_rollovers r
              JOIN media m ON m.id = r.parent
-             WHERE r.pinned = 1 AND m.phase IN ('ready', 'deleting') AND m.closed_ms IS NOT NULL",
+             WHERE r.pinned = 1 AND m.phase IN ('ready', 'deleting') AND m.closed_ms IS NOT NULL
+             UNION ALL
+             SELECT 1, 0, 0, 0, pair_bytes + producer_bytes FROM live_preview_reservations
+             UNION ALL
+             SELECT 1, 0, 0, 0, pair_limit FROM live_preview_handoffs WHERE funded = 1",
         )?;
         let rows = query.query_map([], |row| {
             Ok((

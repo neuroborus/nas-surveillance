@@ -438,6 +438,35 @@ pub(super) struct PoolReservation {
     capture_credit: (u64, u128),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreviewReservation {
+    Handoff,
+    LivePair,
+    Producer,
+}
+
+impl PreviewReservation {
+    pub(super) fn committed_sql(self) -> &'static str {
+        match self {
+            Self::Handoff => {
+                "SELECT EXISTS (
+                SELECT 1 FROM live_preview_handoffs WHERE incident = ? AND funded = 1
+            )"
+            }
+            Self::LivePair => {
+                "SELECT EXISTS (
+                SELECT 1 FROM live_preview_reservations WHERE incident = ? AND producer_bytes > 0
+            )"
+            }
+            Self::Producer => {
+                "SELECT EXISTS (
+                SELECT 1 FROM media WHERE spool_incident = ? AND owned_preview = 1
+            )"
+            }
+        }
+    }
+}
+
 impl PoolReservation {
     pub(super) fn commit(mut self) {
         self.bytes = 0;
@@ -479,26 +508,75 @@ impl PoolReservation {
         incident: super::IncidentId,
         bytes: u64,
         source: u64,
+        kind: PreviewReservation,
     ) -> Result<Self, MediaError> {
         let mut pool = space.lock().map_err(|_| MediaError::File)?;
-        if pool.pending_owned_preview.is_some() {
+        if pool.pending_owned_preview.is_some()
+            || (kind == PreviewReservation::LivePair
+                && transfer.cap < transfer.live_preview_minimum)
+        {
             return Err(MediaError::Pressure);
         }
-        let protection =
-            transfer.admit_spool(&pool, pool.transfer_slots, bytes, Some(source), budget.unit)?;
-        pool.settle(None)?;
+        if kind == PreviewReservation::Handoff
+            && pool.failure_db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM live_preview_handoffs WHERE funded = 1)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(MediaError::Pressure);
+        }
+
         let blocks = u128::from(bytes);
-        if !pool.fits(
-            budget,
-            pool.reserved - pool.owned_placed()
-                + blocks
-                + protection.remaining
-                + pool.idle_transfer_blocks(budget.unit),
-        )? {
-            return Err(MediaError::Pressure);
-        }
+        let check_fit = |pool: &WriteSpace, released, protection: super::CaptureHeadroom| {
+            if !pool.fits(
+                budget,
+                pool.reserved - released - pool.owned_placed()
+                    + blocks
+                    + protection.remaining
+                    + pool.idle_transfer_blocks(budget.unit),
+            )? {
+                return Err(MediaError::Pressure);
+            }
+            Ok(protection)
+        };
+        let admit = |pool: &mut WriteSpace| {
+            let protection = transfer.admit_spool(
+                pool,
+                pool.transfer_slots,
+                bytes,
+                Some(source),
+                budget.unit,
+            )?;
+            pool.settle(None)?;
+            check_fit(pool, 0, protection)
+        };
+        let protection = match admit(&mut pool) {
+            Err(MediaError::Pressure) if kind == PreviewReservation::LivePair => {
+                pool.settle(None)?;
+                let tx = rusqlite::Transaction::new_unchecked(
+                    &pool.failure_db,
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                let released = stage_competing_preview_release(&tx, incident)?;
+                let usage = pool.spool_usage_in(&tx, pool.transfer_slots & !1 != 0)?;
+                let protection = transfer.admit_spool_with_usage(
+                    &pool,
+                    pool.transfer_slots,
+                    bytes,
+                    Some(source),
+                    budget.unit,
+                    usage,
+                )?;
+                let protection = check_fit(&pool, released, protection)?;
+                tx.commit()?;
+                pool.reserved -= released;
+                protection
+            }
+            result => result?,
+        };
         pool.reserved += blocks;
-        pool.pending_owned_preview = Some((incident, bytes, source));
+        pool.pending_owned_preview = Some((incident, bytes, source, kind));
         let consumed = pool.protected_capture.min(protection.consumed);
         pool.protected_capture -= consumed;
         Ok(Self {
@@ -562,6 +640,29 @@ impl Drop for PoolReservation {
             }
         }
     }
+}
+
+fn stage_competing_preview_release(
+    tx: &rusqlite::Transaction<'_>,
+    incident: super::IncidentId,
+) -> Result<u128, MediaError> {
+    let released = {
+        let mut rows = tx.prepare(
+            "UPDATE live_preview_handoffs SET funded = 0
+             WHERE funded = 1 AND incident != ? RETURNING pair_limit",
+        )?;
+        rows.query_map([incident.0], |row| row.get::<_, u64>(0))?
+            .try_fold(0, |sum, bytes| bytes.map(|bytes| sum + bytes))?
+    };
+    if released == 0 {
+        return Err(MediaError::Pressure);
+    }
+    // Both changes roll back if the new reservation still cannot fit.
+    tx.execute(
+        "UPDATE media_usage SET bytes = bytes - ? WHERE spool = 1",
+        [released],
+    )?;
+    Ok(u128::from(released))
 }
 
 impl MediaStorage {
