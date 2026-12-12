@@ -684,6 +684,45 @@ private writable fixture scratch. The historical standalone recipe was
 owned by Native Worker FINALIZE for the assembled candidate.
 [Preparation contract](ARCHITECTURE.md#hosted-video-preparation)
 
+## Release package gates
+
+The package-assets step assigns exactly `CARGO_NET_OFFLINE=true just check`,
+`CARGO_NET_OFFLINE=true just check-media`, and `git diff --check HEAD` to
+Runner Native FINALIZE. The repository validator regression described under
+[local gates](#local-gates) belongs to independent review of the unstaged
+inventory, along with specification byte identity and the per-added-file
+`git diff --no-index --check /dev/null <file>` checks.
+
+In the earlier supervisor dependency experiments, both pinned bases installed
+their signed, locked downloads from read-only mounts with the build network
+disabled. The builder installed six packages and reported Rust 1.100.1 and
+SQLite 3.40.1. The runtime installed 205 packages. FFmpeg and FFprobe reported
+8.0.1-3ubuntu2, and the installed ALSA, SQLite and Intel iHD packages matched
+the recorded versions. A separate disposable dual export on Docker Engine
+29.10.1 and Compose v5.8.1 preserved byte-identical image configs from OCI
+export through Docker load and save. The disposable container's image matched
+the verified local tag. These receipts cover dependency experiments and
+image creation identity only. The tracked candidate remains to be verified.
+
+After Runner releases the candidate, the supervisor builds the exact
+`builder-deps` and `runtime-deps` targets and verifies package identity and
+tool versions. Resolve the [production Compose files](DEVELOPMENT.md#release-package-assets)
+in four variants using disposable synthetic paths per run. Use the base
+alone, base with ALSA, base with VA-API, and base with both. Compare the
+resolved local tag and pull policy, UID/GID, config argument, mount source
+and target paths and options, file-backed secret and service grant, and
+sole token-file environment setting. Verify the read-only root, dropped
+capabilities, no-new-privileges, absence of published ports, and exact
+device and supplemental group sets. Resolve without starting services,
+opening host devices, or contacting the network.
+
+After integrating the executable and synthetic diagnostic, the supervisor
+owns the planned `just check-container` gate for the exact release image.
+It retains export and load identity, startup and rejection behavior with
+protected state, playable synthetic A/V and bounded SIGTERM shutdown with
+source release. The separately authorized NAS pilot, live checks and public
+deployment instructions follow integrated image acceptance.
+
 ## Acceptance evidence
 
 Each criterion in the [product checklist](product/TECHNICAL_SPECIFICATION.md#11-acceptance-criteria)

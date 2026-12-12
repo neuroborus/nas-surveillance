@@ -1,0 +1,5 @@
+Types: deb
+URIs: https://snapshot.ubuntu.com/ubuntu/20261211T210000Z/
+Suites: resolute resolute-updates resolute-security
+Components: main universe
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg

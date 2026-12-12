@@ -2,16 +2,15 @@
 
 ## Status
 
-The Rust library coordinates typed control, SQLite intent, supervised capture
-and grayscale detection. It provides authorized event lookup and media
-handoff, manual photos and clips, bounded A/V history, incident staging,
-recoverable MP4 publication, the hosted Telegram transport, private command
-and callback polling with a typed service adapter, and video preparation.
-One SQLite store coordinates archive retention and durable automatic delivery
-through a transport-neutral scheduler. Offline service and storage tests use
-real SQLite with fake sources and adapters. The production entry point,
-recorder and archive worker composition, polling startup, hosted reply and
-media delivery wiring, deployment and target acceptance remain pending.
+The Rust library coordinates typed control, SQLite intent, supervised capture,
+grayscale detection, authorized media access, manual capture, incident staging,
+MP4 publication, Telegram polling and hosted video preparation. A single SQLite
+store coordinates retention and durable delivery through a transport-neutral
+scheduler. The amd64 package assets pin the Rust builder and Ubuntu runtime
+roots, and Compose defines the non-root service and scoped mounts and devices.
+The production entry point, synthetic diagnostic, service composition and
+deployment acceptance remain pending.
+[Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
 ## Component boundaries

@@ -1,0 +1,18 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/**/*.rs
+!src/**/*.sql
+!container/builder.sources
+!container/ubuntu.sources
+!container/dependencies.sh
+!container/builder-release-metadata.txt
+!container/ubuntu-release-metadata.txt
+!container/builder-packages.tsv
+!container/ubuntu-packages.tsv
+
+# Keep private and generated directories out of the allowed source tree.
+**/.*
+**/target
+**/LOCAL_ARTIFACTS
+**/secrets

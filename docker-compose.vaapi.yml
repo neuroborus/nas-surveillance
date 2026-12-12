@@ -1,0 +1,6 @@
+services:
+  surveillance:
+    devices:
+      - "${SURVEILLANCE_RENDER:?Set the exact host render node}:/dev/dri/renderD128:rw"
+    group_add:
+      - "${SURVEILLANCE_RENDER_GID:?Set the numeric render node group}"

@@ -1,0 +1,7 @@
+services:
+  surveillance:
+    devices:
+      - "${SURVEILLANCE_ALSA_PCM:?Set the host microphone capture PCM node}:/dev/snd/pcmC${SURVEILLANCE_ALSA_CARD:?Set the microphone card number}D0c:rw"
+      - "${SURVEILLANCE_ALSA_CONTROL:?Set the host microphone control node}:/dev/snd/controlC${SURVEILLANCE_ALSA_CARD:?Set the microphone card number}:rw"
+    group_add:
+      - "${SURVEILLANCE_ALSA_GID:?Set the numeric microphone node group}"

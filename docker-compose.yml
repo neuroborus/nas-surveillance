@@ -1,0 +1,46 @@
+services:
+  surveillance:
+    image: "${SURVEILLANCE_IMAGE:?Set the verified local release image tag}"
+    pull_policy: never
+    platform: linux/amd64
+    user: "65532:65532"
+    command: ["--config", "/etc/surveillance/config.toml"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      TELEGRAM_BOT_TOKEN_FILE: /run/secrets/telegram_bot_token
+    secrets:
+      - telegram_bot_token
+    volumes:
+      - type: bind
+        source: "${SURVEILLANCE_CONFIG:?Set the absolute TOML file path}"
+        target: /etc/surveillance/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${SURVEILLANCE_ARCHIVE:?Set the absolute HDD archive directory}"
+        target: /data/recordings
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${SURVEILLANCE_STATE:?Set the absolute user SSD state directory}"
+        target: /data/state
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${SURVEILLANCE_SPOOL:?Set the absolute user SSD spool directory}"
+        target: /data/spool
+        bind:
+          create_host_path: false
+    tmpfs:
+      - "/run/surveillance/scratch:rw,noexec,nosuid,nodev,noswap,mode=0700,uid=65532,gid=65532,size=${SURVEILLANCE_SCRATCH_BYTES:?Set the TOML scratch_bytes value}"
+    devices:
+      - "${SURVEILLANCE_CAMERA:?Set the stable host camera node}:/dev/video0:rw"
+    group_add:
+      - "${SURVEILLANCE_CAMERA_GID:-65532}"
+
+secrets:
+  telegram_bot_token:
+    file: "${SURVEILLANCE_TOKEN_FILE:?Set the absolute protected token file path}"

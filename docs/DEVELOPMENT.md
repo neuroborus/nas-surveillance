@@ -53,6 +53,54 @@ that rule's implementation workflow.
   format and authorized writes. Access or permissions from other projects
   carry no authority here.
 
+## Release package assets
+
+[Dockerfile](../Dockerfile) provides independent `builder-deps` and
+`runtime-deps` targets for linux/amd64. The pinned Rust 1.100.1 slim Bookworm
+builder and minimal Ubuntu 26.04 runtime use signed snapshots from
+`20261211T210000Z`. The [dependency recipe](../container/dependencies.sh)
+checks exact signed metadata and package locks before installing with the
+build network disabled. The Ubuntu resolver uses a temporary HTTPS bundle
+from the separately verified CA package. Fresh pinned bases supply unchanged
+packages. The install steps compare the resulting inventories to those bases
+plus the locked changes. Only the release executable is copied from the build
+stage, which uses `cargo build --release --locked`. Refresh the base, metadata
+and package pins as a separately reviewed candidate with the same gates.
+
+[Production Compose](../docker-compose.yml) requires an explicitly supplied,
+verified local image tag. Use absolute host paths for pre-existing binds.
+Use a dedicated HDD archive directory and separate, disjoint state and spool
+directories on one user SSD. Provision the paths for mapped UID/GID
+`65532:65532`. Derive the mounted TOML from [config.example.toml](../config.example.toml)
+and keep its storage paths aligned with the literal container mount targets.
+Set `SURVEILLANCE_SCRATCH_BYTES` to the TOML `scratch_bytes` value in bytes.
+The private scratch tmpfs requires support for `noswap` on the target kernel.
+Supply `SURVEILLANCE_TOKEN_FILE` as an absolute regular non-symlink file
+outside the build context with administrator-controlled parent directories.
+The file must have mode `0400` or `0600` and be readable by the mapped UID.
+Compose grants it as a file-backed secret and sets only
+`TELEGRAM_BOT_TOKEN_FILE` for token loading. Keep actual paths, credentials,
+and populated authorization lists in private deployment inputs.
+
+The base service maps the stable host camera node to `/dev/video0`. Set
+`SURVEILLANCE_CAMERA_GID` to the required numeric group when access needs a
+group other than the service's primary group. Set `audio.enabled = false`
+when omitting the [ALSA override](../docker-compose.alsa.yml). With the
+override, supply the matching capture PCM device 0 and control nodes and
+their shared numeric GID. Set the numeric ALSA card index for both mapped
+nodes and match the TOML ALSA card identifier to the actual card.
+The [VA-API override](../docker-compose.vaapi.yml) maps the exact host
+render node to `/dev/dri/renderD128` and adds its numeric group. Set
+`recording.render_device` to that container path when using it.
+
+Docker mutations stay with the supervisor outside Runner ownership.
+After Runner releases the package candidate, the supervisor performs the
+[dependency and Compose checks](TESTING.md#release-package-gates).
+The release image requires the integrated executable, and its acceptance also
+requires the synthetic diagnostic. The full container gate, separately
+authorized NAS pilot, live acceptance and public deployment instructions
+belong to the later container stages.
+
 ## Experiments and external access
 
 The coordinating operator may conduct separately authorized ephemeral NAS
