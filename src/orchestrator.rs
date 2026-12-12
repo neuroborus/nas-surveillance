@@ -473,6 +473,15 @@ impl<'a> Orchestrator<'a> {
         }
     }
 
+    pub(crate) fn defer_rollover(&mut self, recording: RecordingId) -> bool {
+        if !matches!(self.media, MediaState::Recording(active) if active == recording) {
+            return false;
+        }
+        self.media = MediaState::Ready(recording.session());
+        self.deferred_admission = self.detector_active;
+        true
+    }
+
     /// Reevaluate rejected admission in the same armed, ready and active session.
     pub fn recording_capacity_available(&mut self, session: SessionId) -> Option<MediaEffect> {
         if self.recording_admission_deferred(session) {
@@ -634,6 +643,24 @@ impl<'a> Orchestrator<'a> {
         }
     }
 
+    pub(crate) fn complete_seal(
+        &mut self,
+        id: RecordingId,
+        committed: bool,
+        outcome: EffectOutcome,
+    ) {
+        if committed
+            && self
+                .recording_write_failure
+                .is_some_and(|(failed, _)| failed.operation < id.operation)
+        {
+            self.recording_write_failure = None;
+        }
+        if outcome == EffectOutcome::Failed {
+            self.last_media_failure = Some(MediaFailure::Finalization);
+        }
+    }
+
     pub(crate) fn authorize(&self, origin: ControlOrigin) -> Result<(), Denial> {
         authorize_origin(origin, |actor, route| {
             self.allowed_origins.contains(&(actor, route))
@@ -781,5 +808,72 @@ pub(crate) fn authorize_origin(
         Ok(())
     } else {
         Err(Denial::Unauthorized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asynchronous_seal_reports_committed_media_after_intake_closes() {
+        let (mut core, Some(MediaEffect::Acquire(session))) =
+            Orchestrator::new(DesiredState::Armed, &[])
+        else {
+            panic!("expected acquisition")
+        };
+        core.complete_media(MediaCompletion::Acquisition(
+            session,
+            EffectOutcome::Succeeded,
+        ));
+        let Some(MediaEffect::StartRecording(first)) = core.start_recording() else {
+            panic!("expected first recording");
+        };
+        core.complete_media(MediaCompletion::RecordingStart(
+            first,
+            EffectOutcome::Succeeded,
+        ));
+        core.complete_media(MediaCompletion::RecordingWriteFailed(
+            first,
+            RecordingWriteError::WriteFailed,
+        ));
+        core.complete_media(MediaCompletion::Finalization(
+            first,
+            EffectOutcome::Succeeded,
+        ));
+
+        let Some(MediaEffect::StartRecording(second)) = core.start_recording() else {
+            panic!("expected second recording");
+        };
+        core.complete_media(MediaCompletion::RecordingStart(
+            second,
+            EffectOutcome::Succeeded,
+        ));
+        core.stop_recording();
+        core.complete_media(MediaCompletion::Finalization(
+            second,
+            EffectOutcome::Succeeded,
+        ));
+        assert_eq!(
+            core.status().recording_write_failure,
+            Some(RecordingWriteError::WriteFailed)
+        );
+        core.complete_seal(second, true, EffectOutcome::Succeeded);
+        assert_eq!(core.status().recording_write_failure, None);
+        assert_eq!(core.status().actual, ActualState::Armed);
+
+        let Some(MediaEffect::StartRecording(third)) = core.start_recording() else {
+            panic!("expected third recording");
+        };
+        core.complete_media(MediaCompletion::RecordingStart(
+            third,
+            EffectOutcome::Succeeded,
+        ));
+        core.complete_seal(second, true, EffectOutcome::Failed);
+        assert_eq!(
+            core.status().last_media_failure,
+            Some(MediaFailure::Finalization)
+        );
+        assert!(matches!(core.media, MediaState::Recording(id) if id == third));
     }
 }

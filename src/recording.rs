@@ -20,7 +20,17 @@ pub use publication::{
     PublicationLoss, PublicationReport, PublicationTicket, preview_engine, publish_archive,
 };
 
+mod rollover;
 mod staging;
+
+#[cfg(test)]
+pub(crate) use publication::publish_rollover;
+pub(crate) use publication::{
+    ArchiveCoverage, ArchiveServicePublication, HandoffProgress, RolloverReplay,
+    publish_archive_service_turn, publish_rollover_turn,
+};
+pub(crate) use rollover::CutPlanner;
+pub(crate) use staging::{ArchiveClosure, ArchiveLinkReply, PendingArchiveSeal};
 pub use staging::{
     ArchiveStageError, ArchiveStageRequest, PartReservation, PartStager, SealedPart, StageError,
     StageLoss, StageLossReason,
@@ -126,10 +136,16 @@ impl RecordingMonitor {
         self.history.retain(lease, ns(now), &mut Vec::new());
     }
 
-    pub(crate) fn settle_ingress(&mut self, now: Duration, interrupted: bool) {
+    pub(crate) fn settle_ingress(
+        &mut self,
+        now: Duration,
+        interrupted: bool,
+        rollover_boundary: Option<&Range<i64>>,
+    ) {
         let now = ns(now);
         if !interrupted {
-            self.history.expire(now, &mut Vec::new());
+            self.history
+                .expire_with_boundary(now, rollover_boundary, &mut Vec::new());
         }
         self.history.advance(now, interrupted);
     }
@@ -418,7 +434,35 @@ impl History {
     }
 
     fn expire(&mut self, now: i64, losses: &mut Vec<CoverageLoss>) {
+        self.expire_with_boundary(now, None, losses);
+    }
+
+    fn expire_with_boundary(
+        &mut self,
+        now: i64,
+        boundary: Option<&Range<i64>>,
+        losses: &mut Vec<CoverageLoss>,
+    ) {
         let cutoff = now - self.history_ns;
+        if let Some(window) = boundary.filter(|window| window.start < cutoff) {
+            for track in &mut self.tracks {
+                track.retain(|unit| {
+                    let info = unit.lease.info();
+                    let end = playable_end(info);
+                    let keep = end > cutoff
+                        || (end > window.start && info.timing.presentation_ns < window.end);
+                    if !keep {
+                        self.bytes -= unit.lease.scratch_bytes();
+                        losses.push(CoverageLoss {
+                            unit: info,
+                            reason: LossReason::HistoryExpired,
+                        });
+                    }
+                    keep
+                });
+            }
+            return;
+        }
         for index in 0..self.tracks.len() {
             while self.tracks[index]
                 .front()

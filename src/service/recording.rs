@@ -3,8 +3,9 @@
 use std::{
     io,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
+        mpsc::TryRecvError,
     },
     time::{Duration, SystemTime},
 };
@@ -15,28 +16,32 @@ use crate::{
     encoding::AAC_SAMPLES,
     orchestrator::{EffectOutcome, RecordingId, RecordingWriteError, SessionId},
     recording::{
-        ArchivePublication, ArchiveStageError, ArchiveStageRequest, PartStager, RecordingMonitor,
-        StageLossReason, publish_archive,
+        ArchiveClosure, ArchiveLinkReply, ArchivePublicationError, ArchiveServicePublication,
+        ArchiveStageError, ArchiveStageRequest, CutPlanner, HandoffProgress, PartStager,
+        PendingArchiveSeal, RecordingMonitor, RolloverReplay, StageLossReason,
+        publish_archive_service_turn, publish_rollover_turn,
     },
     storage::{
-        EventPartId, Incident, IncidentId, MediaError, MediaId, MediaProducer, MediaStorage,
-        ReadyMedia, RecordingLimits, RecordingStart, RecoveryTransition,
+        ArchiveParent, EventPartId, Incident, IncidentId, MediaError, MediaId, MediaProducer,
+        MediaStorage, ReadyMedia, RecordingAllocation, RecordingLimits, RecordingStart,
+        RecoveryTransition,
     },
 };
 
 use super::{
-    CaptureEpoch, EventAvailability, EventMedia, EventMediaKind, EventReader, FinalizedRecording,
-    Publication, PublicationProgress, PublicationStatus, ReadyEvent, Recorder, RecorderInput,
-    RecorderStart, SelectionClock, unix_ms,
+    CaptureEpoch, DeferredRollover, EventAvailability, EventMedia, EventMediaKind, EventReader,
+    FinalizedRecording, Publication, PublicationProgress, PublicationStatus, ReadyEvent, Recorder,
+    RecorderInput, RecorderRollover, RecorderStart, SelectionClock, unix_ms,
 };
 
 pub(super) fn ports(
     settings: Arc<Settings>,
     store: Arc<Mutex<MediaStorage>>,
-) -> (impl Recorder, impl Publication) {
+) -> (impl Recorder, ArchivePublisher) {
     // The recorder is the only service admission owner. Fence discovery from
     // allocation through writer registration, when no writer claim exists yet.
     let admitting = Arc::new(AtomicBool::new(false));
+    let continuation = Arc::new(Mutex::new(None));
     (
         ArchiveRecorder {
             limits: recording_limits(&settings),
@@ -46,16 +51,24 @@ pub(super) fn ports(
             session: None,
             active: None,
             final_progress: None,
+            closed_recording: None,
+            sealing: Vec::new(),
+            rollover_report: None,
+            continuation: Arc::clone(&continuation),
         },
         ArchivePublisher {
             settings,
             store,
             admitting,
+            continuation,
             after: None,
             before: None,
             snapshot_io_error: false,
             delivery_count: DeliveryCount::default(),
             ready: None,
+            coverage: None,
+            replay: RolloverReplay::default(),
+            resume_replay: false,
         },
     )
 }
@@ -86,7 +99,7 @@ fn recording_limits(settings: &Settings) -> RecordingLimits {
     }
 }
 
-fn write_error(error: MediaError) -> RecordingWriteError {
+pub(super) fn write_error(error: MediaError) -> RecordingWriteError {
     match error {
         MediaError::Pressure => RecordingWriteError::StorageFull,
         _ => RecordingWriteError::WriteFailed,
@@ -106,9 +119,21 @@ struct Active {
     through: Duration,
     written: bool,
     trigger: Duration,
-    cap: Duration,
+    floor: Duration,
+    planner: CutPlanner,
+    successor: bool,
+    generation: u64,
+    activity: u64,
+    rollover: Option<PendingRollover>,
+    rollover_boundary: Option<std::ops::Range<i64>>,
     seal: Option<Duration>,
     interrupted: bool,
+}
+
+struct PendingRollover {
+    cut: Duration,
+    linked: Option<ArchiveLinkReply>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Active {
@@ -129,6 +154,32 @@ fn has_committed_media(store: &Mutex<MediaStorage>, media: MediaId) -> bool {
         .is_some_and(|checkpoint| checkpoint.source_bytes != 0)
 }
 
+#[derive(Clone)]
+struct LiveContinuation {
+    parent: ArchiveParent,
+    capture: Weak<SelectionClock>,
+    generation: u64,
+    activity: u64,
+    rollover_boundary: Option<std::ops::Range<i64>>,
+}
+
+impl LiveContinuation {
+    fn active(&self, id: MediaId) -> bool {
+        self.parent.allocation.media == id
+            && self.capture.upgrade().is_some_and(|capture| {
+                capture.active.load(Ordering::Acquire)
+                    && capture.activity.load(Ordering::Acquire) == self.activity
+                    && capture.generation.load(Ordering::Acquire) == self.generation
+            })
+    }
+}
+
+fn continuation_disposed(producer: &MediaProducer<'_>, media: MediaId) -> bool {
+    producer
+        .rollover(media)
+        .is_ok_and(|state| state.is_none_or(|state| state.transferred || !state.pinned))
+}
+
 struct ArchiveRecorder {
     settings: Arc<Settings>,
     store: Arc<Mutex<MediaStorage>>,
@@ -137,6 +188,212 @@ struct ArchiveRecorder {
     session: Option<Ingress>,
     active: Option<Active>,
     final_progress: Option<Result<RecorderInput, RecordingWriteError>>,
+    closed_recording: Option<RecordingId>,
+    sealing: Vec<(Option<RecordingId>, PendingArchiveSeal)>,
+    rollover_report: Option<RecorderRollover>,
+    continuation: Arc<Mutex<Option<LiveContinuation>>>,
+}
+
+pub(super) fn capture_ns(time: Duration) -> i64 {
+    i64::try_from(time.as_nanos()).unwrap_or(i64::MAX / 2)
+}
+
+fn persist_stop(
+    store: &Mutex<MediaStorage>,
+    media: MediaId,
+    stop: Duration,
+) -> Result<(), RecordingWriteError> {
+    MediaProducer::new(store)
+        .persist_handoff_stop(media, capture_ns(stop))
+        .map_err(write_error)
+}
+
+impl ArchiveRecorder {
+    fn request(&self, start: RecordingStart, now_ms: i64) -> ArchiveStageRequest {
+        ArchiveStageRequest {
+            start,
+            limits: self.limits,
+            now_ms,
+            queue_slots: queue_limits(&self.settings)
+                .into_iter()
+                .sum::<usize>()
+                .min(1024),
+        }
+    }
+
+    fn cap_ns(&self) -> i64 {
+        i64::from(self.settings.recording().max_recording_seconds) * 1_000_000_000
+    }
+
+    fn close(
+        &self,
+        stage: PartStager,
+        cut: Duration,
+        epoch: CaptureEpoch,
+        requested_stop: Option<Duration>,
+    ) -> Result<PendingArchiveSeal, RecordingWriteError> {
+        let closed_ms = epoch.unix_ms(cut).ok_or(RecordingWriteError::WriteFailed)?;
+        stage
+            .close_archive(
+                capture_ns(cut),
+                Some(ArchiveClosure {
+                    storage: Arc::clone(&self.store),
+                    cap_ns: self.cap_ns(),
+                    closed_ms,
+                    requested_stop: requested_stop.map(capture_ns),
+                }),
+            )
+            .map_err(|error| match error {
+                ArchiveStageError::Storage(error) => write_error(error),
+                ArchiveStageError::Stage(_) => RecordingWriteError::WriteFailed,
+            })
+    }
+
+    fn requalify_capture(&mut self, cut: Duration) -> Result<RecorderInput, RecordingWriteError> {
+        let active = self.active.take().expect("active recorder");
+        if let Some(pending) = &active.rollover {
+            pending.cancelled.store(true, Ordering::Release);
+        }
+        self.continuation.lock().expect("continuation lock").take();
+        let epoch = self.session.as_ref().expect("active ingress").epoch;
+        let seal = self.close(active.stage, cut, epoch, None)?;
+        self.sealing.push((Some(active.id), seal));
+        self.closed_recording = Some(active.id);
+        self.rollover_report = Some(RecorderRollover::Requalify);
+        Ok(RecorderInput::Buffered)
+    }
+
+    fn roll(&mut self) -> Result<RecorderInput, RecordingWriteError> {
+        let session = self.session.as_ref().expect("active ingress");
+        let active = self.active.as_mut().expect("active recorder");
+        let pending = active.rollover.as_mut().expect("planned rollover");
+        let cut = pending.cut;
+        let allocation = active.stage.archive_allocation().expect("archive stager");
+        let parent = ArchiveParent {
+            allocation,
+            cut: capture_ns(cut),
+        };
+        let now_ms = unix_ms(SystemTime::now()).ok_or(RecordingWriteError::WriteFailed)?;
+        let retry = LiveContinuation {
+            parent,
+            capture: Arc::downgrade(&session.selection),
+            generation: active.generation,
+            activity: active.activity,
+            rollover_boundary: active.rollover_boundary.clone(),
+        };
+        if !retry.active(allocation.media) {
+            return if session.selection.active.load(Ordering::Acquire) {
+                self.requalify_capture(cut)
+            } else {
+                Ok(RecorderInput::Buffered)
+            };
+        }
+        if pending.linked.is_none() {
+            let retry = retry.clone();
+            let cancelled = Arc::clone(&pending.cancelled);
+            pending.linked = active
+                .stage
+                .prepare_rollover(
+                    Arc::clone(&self.store),
+                    parent,
+                    now_ms,
+                    self.limits,
+                    move || !cancelled.load(Ordering::Acquire) && retry.active(allocation.media),
+                )
+                .map_err(|_| RecordingWriteError::WriteFailed)?;
+        }
+        let Some(linked) = &pending.linked else {
+            return Ok(RecorderInput::Buffered);
+        };
+        let next = match linked.try_recv() {
+            Ok(Ok(next)) => Some(next),
+            Ok(Err(MediaError::Pressure)) => None,
+            Ok(Err(MediaError::Unavailable)) if !retry.active(allocation.media) => None,
+            Ok(Err(MediaError::State(crate::storage::StorageError::Busy))) => {
+                pending.linked = None;
+                return Ok(RecorderInput::Buffered);
+            }
+            Ok(Err(error)) => return Err(write_error(error)),
+            Err(TryRecvError::Empty) => return Ok(RecorderInput::Buffered),
+            Err(TryRecvError::Disconnected) => return Err(RecordingWriteError::WriteFailed),
+        };
+        if !retry.active(allocation.media) {
+            return if session.selection.active.load(Ordering::Acquire) {
+                self.requalify_capture(cut)
+            } else {
+                pending.linked = None;
+                Ok(RecorderInput::Buffered)
+            };
+        }
+        let request = self.request(RecordingStart::Successor(allocation.part.incident), now_ms);
+        let active = self.active.as_ref().expect("active recorder");
+        let stage = next
+            .filter(|_| retry.active(allocation.media) && !active.interrupted)
+            .and_then(|next| {
+                let retry = retry.clone();
+                PartStager::start_archive_successor(
+                    active.id,
+                    &session.history,
+                    parent.cut,
+                    Arc::clone(&self.store),
+                    request,
+                    next,
+                    move || retry.active(allocation.media),
+                )
+                .ok()
+            });
+        if stage.is_none() {
+            let mut deferred = session.selection.deferred_parent.lock().unwrap();
+            if !retry.active(allocation.media) {
+                return Ok(RecorderInput::Buffered);
+            }
+            *deferred = Some(DeferredRollover {
+                parent: allocation.media,
+                generation: active.generation,
+                activity: active.activity,
+            });
+            *self.continuation.lock().expect("continuation lock") = Some(retry);
+            self.rollover_report = Some(RecorderRollover::Capacity {
+                parent: allocation,
+                cut,
+                generation: active.generation,
+                activity: active.activity,
+            });
+        }
+        let outgoing = self.active.take().expect("outgoing recorder");
+        if let Some(stage) = stage {
+            self.active = Some(Active {
+                stage,
+                trigger: cut,
+                through: cut,
+                floor: cut,
+                planner: CutPlanner::default(),
+                successor: true,
+                seal: outgoing.seal,
+                interrupted: outgoing.interrupted,
+                id: outgoing.id,
+                written: outgoing.written,
+                generation: outgoing.generation,
+                activity: outgoing.activity,
+                rollover: None,
+                rollover_boundary: outgoing.rollover_boundary,
+            });
+        }
+        let seal = self.close(outgoing.stage, cut, session.epoch, outgoing.seal)?;
+        self.sealing.push((Some(outgoing.id), seal));
+        if self.active.is_none() {
+            self.closed_recording = Some(outgoing.id);
+        }
+        Ok(RecorderInput::Buffered)
+    }
+}
+
+impl Drop for ArchiveRecorder {
+    fn drop(&mut self) {
+        for (_, seal) in self.sealing.drain(..) {
+            let _ = seal.wait();
+        }
+    }
 }
 
 impl Recorder for ArchiveRecorder {
@@ -172,30 +429,104 @@ impl Recorder for ArchiveRecorder {
         if let Some(progress) = self.final_progress.take() {
             return progress;
         }
+        let cap_ns = self.cap_ns();
         let Some(session) = &mut self.session else {
             return Ok(RecorderInput::Buffered);
         };
         let now = session.epoch.elapsed();
         let Some(active) = &mut self.active else {
-            session.history.settle_ingress(now, false);
+            let boundary = {
+                let mut continuation = self.continuation.lock().expect("continuation lock");
+                if continuation
+                    .as_ref()
+                    .is_some_and(|retry| !retry.active(retry.parent.allocation.media))
+                {
+                    continuation.take();
+                }
+                continuation
+                    .as_ref()
+                    .and_then(|retry| retry.rollover_boundary.clone())
+            };
+            session
+                .history
+                .settle_ingress(now, false, boundary.as_ref());
             return Ok(RecorderInput::Buffered);
         };
-        let through = active.seal.unwrap_or_else(|| {
-            session
-                .selection
-                .through()
-                .clamp(active.trigger, active.cap)
-        });
+        let through = active
+            .seal
+            .unwrap_or_else(|| session.selection.through().max(active.trigger));
         session.history.settle_ingress(
             if active.interrupted { through } else { now },
             active.interrupted,
+            active.rollover_boundary.as_ref(),
         );
+        if active.stage.archive_intake_cancelled()
+            && active.seal.is_none()
+            && session.selection.active.load(Ordering::Acquire)
+        {
+            let at = active.through;
+            return self.requalify_capture(at);
+        }
+        if active.rollover.is_some() && active.seal.is_none() {
+            return self.roll();
+        }
+        let cut = if active.seal.is_none() {
+            active.planner.plan(
+                &session.history,
+                capture_ns(through),
+                capture_ns(active.floor),
+                active.successor,
+                cap_ns,
+            )
+        } else {
+            None
+        };
         active.through = active.through.max(through);
+        let boundary = cut.map_or(i64::MAX, |cut| capture_ns(cut.at));
         let loss = active
             .stage
-            .collect(&session.history, active.through)
+            .collect_before(
+                &session.history,
+                active.through,
+                boundary,
+                active.seal.is_none(),
+            )
             .map_err(|_| RecordingWriteError::WriteFailed)?;
+        if loss.is_some_and(|loss| loss.reason == StageLossReason::QueueFull)
+            && active.seal.is_none()
+        {
+            return Ok(RecorderInput::Buffered);
+        }
+        if active.rollover.is_none()
+            && active
+                .rollover_boundary
+                .as_ref()
+                .is_some_and(|window| active.stage.collected_through(window.end))
+        {
+            active.rollover_boundary = None;
+        }
+        let pressure_cut = loss
+            .filter(|loss| loss.reason == StageLossReason::ReservationFull && active.seal.is_none())
+            .map(|loss| active.stage.pressure_cut(loss.unit.timing.presentation_ns))
+            .map(|end| active.planner.safe_end().map_or(end, |safe| safe.min(end)))
+            .map(|end| Duration::from_nanos(end as u64));
+        if let Some(cut) = pressure_cut.or_else(|| cut.map(|cut| cut.at)) {
+            // Reserve one boundary interval against time eviction while the
+            // queued writer links and the successor takes custody. The
+            // existing history byte limit still applies.
+            let gop = Duration::from_secs(self.settings.recording().segment_seconds.into());
+            active.rollover_boundary = Some(capture_ns(cut)..capture_ns(cut + gop));
+            active.rollover = Some(PendingRollover {
+                cut,
+                linked: None,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+            return self.roll();
+        }
         if let Some(loss) = loss {
+            if active.seal.is_some() && active.rollover.is_some() {
+                return Ok(RecorderInput::Buffered);
+            }
             return Err(match loss.reason {
                 StageLossReason::ReservationFull => RecordingWriteError::StorageFull,
                 _ => RecordingWriteError::WriteFailed,
@@ -235,20 +566,28 @@ impl Recorder for ArchiveRecorder {
         }
         self.admitting.store(true, Ordering::Release);
         let producer = MediaProducer::new(&self.store);
-        let stage = PartStager::start_archive(
+        let request = self.request(RecordingStart::Incident { triggered_at_ms }, now_ms);
+        #[cfg(test)]
+        let request = {
+            let mut request = request;
+            if let Some(limit) = self
+                .store
+                .lock()
+                .unwrap()
+                .initial_archive_journal_limit
+                .take()
+            {
+                request.limits.journal_fragments = limit;
+            }
+            request
+        };
+        let stage = PartStager::start_archive_with_rollover(
             id,
             &session.history,
             trigger,
             &producer,
-            ArchiveStageRequest {
-                start: RecordingStart::Incident { triggered_at_ms },
-                limits: self.limits,
-                now_ms,
-                queue_slots: queue_limits(&self.settings)
-                    .into_iter()
-                    .sum::<usize>()
-                    .min(1024),
-            },
+            request,
+            true,
         );
         if cancelled.load(Ordering::Acquire)
             && let Ok(stage) = stage
@@ -263,20 +602,25 @@ impl Recorder for ArchiveRecorder {
         let stage = match stage {
             Ok(stage) => stage,
             Err(_) if cancelled.load(Ordering::Acquire) => return RecorderStart::Cancelled,
-            Err(ArchiveStageError::Storage(MediaError::Pressure)) => {
-                return RecorderStart::CapacityRejected;
-            }
+            Err(ArchiveStageError::Storage(
+                MediaError::Pressure | MediaError::State(crate::storage::StorageError::Busy),
+            )) => return RecorderStart::CapacityRejected,
             Err(_) => return RecorderStart::Failed,
         };
         let config = self.settings.recording();
-        let cap = trigger.saturating_sub(Duration::from_secs(config.pre_roll_seconds.into()))
-            + Duration::from_secs(config.max_recording_seconds.into());
+        let floor = trigger.saturating_sub(Duration::from_secs(config.pre_roll_seconds.into()));
         self.active = Some(Active {
             id,
             stage,
             through: trigger,
             written: false,
-            cap,
+            floor,
+            planner: CutPlanner::default(),
+            successor: false,
+            generation: session.selection.generation.load(Ordering::Acquire),
+            activity: session.selection.activity.load(Ordering::Acquire),
+            rollover: None,
+            rollover_boundary: None,
             trigger,
             seal: None,
             interrupted: false,
@@ -286,58 +630,170 @@ impl Recorder for ArchiveRecorder {
         RecorderStart::Started
     }
 
-    fn capacity_available(&mut self, _: SessionId) -> bool {
-        // After the worker backoff, recheck through retention-first admission.
-        // A rejected probe allocates neither a slot nor an incident.
-        true
+    fn start_successor(
+        &mut self,
+        id: RecordingId,
+        _: Duration,
+        allocation: RecordingAllocation,
+        cut: Duration,
+        cancelled: &AtomicBool,
+    ) -> RecorderStart {
+        let Some(session) = self.session.as_ref().filter(|s| s.id == id.session()) else {
+            return RecorderStart::Cancelled;
+        };
+        let Some(now_ms) = unix_ms(SystemTime::now()) else {
+            return RecorderStart::Failed;
+        };
+        let producer = MediaProducer::new(&self.store);
+        let parent = ArchiveParent {
+            allocation,
+            cut: capture_ns(cut),
+        };
+        let retry = self
+            .continuation
+            .lock()
+            .expect("continuation lock")
+            .as_ref()
+            .filter(|retry| retry.parent == parent && retry.active(allocation.media))
+            .cloned();
+        let Some(retry) = retry else {
+            return RecorderStart::Cancelled;
+        };
+        let Some((next, floor)) = producer.rollover_admission(parent).ok().flatten() else {
+            if continuation_disposed(&producer, allocation.media) {
+                self.continuation.lock().expect("continuation lock").take();
+                return RecorderStart::Cancelled;
+            }
+            return RecorderStart::CapacityRejected;
+        };
+        let request = self.request(RecordingStart::Successor(allocation.part.incident), now_ms);
+        if cancelled.load(Ordering::Acquire) {
+            return RecorderStart::Cancelled;
+        }
+        let (generation, activity) = (retry.generation, retry.activity);
+        let writer_retry = retry.clone();
+        self.admitting.store(true, Ordering::Release);
+        let result = PartStager::start_archive_successor(
+            id,
+            &session.history,
+            floor,
+            Arc::clone(&self.store),
+            request,
+            next,
+            move || writer_retry.active(allocation.media),
+        );
+        self.admitting.store(false, Ordering::Release);
+        match result {
+            Ok(stage) => {
+                let floor = Duration::from_nanos(floor as u64);
+                self.continuation.lock().expect("continuation lock").take();
+                self.active = Some(Active {
+                    id,
+                    stage,
+                    through: floor,
+                    written: false,
+                    trigger: floor,
+                    floor,
+                    planner: CutPlanner::default(),
+                    successor: true,
+                    seal: None,
+                    interrupted: false,
+                    generation,
+                    activity,
+                    rollover: None,
+                    rollover_boundary: retry.rollover_boundary,
+                });
+                RecorderStart::Started
+            }
+            Err(_) if cancelled.load(Ordering::Acquire) || !retry.active(allocation.media) => {
+                RecorderStart::Cancelled
+            }
+            Err(ArchiveStageError::Storage(
+                MediaError::Pressure
+                | MediaError::Unavailable
+                | MediaError::State(crate::storage::StorageError::Busy),
+            )) => RecorderStart::CapacityRejected,
+            Err(_) => RecorderStart::Failed,
+        }
+    }
+
+    fn take_rollover(&mut self) -> Option<RecorderRollover> {
+        self.rollover_report.take()
+    }
+
+    fn capacity_available(&mut self, session: SessionId) -> bool {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|ingress| ingress.id != session)
+        {
+            return false;
+        }
+        let parent = self
+            .continuation
+            .lock()
+            .expect("continuation lock")
+            .as_ref()
+            .filter(|retry| retry.active(retry.parent.allocation.media))
+            .map(|retry| retry.parent);
+        parent.is_none_or(|parent| {
+            let producer = MediaProducer::new(&self.store);
+            continuation_disposed(&producer, parent.allocation.media)
+                || producer.rollover_admission(parent).ok().flatten().is_some()
+        })
     }
 
     fn prepare_seal(&mut self, through: Duration, interrupted: bool) {
         if let Some(active) = &mut self.active {
-            active.seal = Some(through.clamp(active.through, active.cap));
+            active.seal = Some(through.max(active.trigger));
             active.interrupted = interrupted;
+            if let Some(pending) = &active.rollover {
+                pending.cancelled.store(true, Ordering::Release);
+            }
         }
     }
 
     fn seal_ready(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_none_or(|active| active.interrupted || active.stage.ready_to_seal())
+        self.active.as_ref().is_none_or(|active| {
+            active.seal.is_some()
+                && (active.rollover.is_some() || active.interrupted || active.stage.ready_to_seal())
+        })
     }
 
     fn finalize(&mut self, id: RecordingId) -> EffectOutcome {
-        let Some(active) = self.active.take().filter(|active| active.id == id) else {
-            return EffectOutcome::Failed;
-        };
-        let through = active.seal.expect("seal prepared by worker");
-        let epoch = self.session.as_ref().expect("active ingress").epoch;
-        let Some(closed_ms) = epoch.unix_ms(through) else {
-            return EffectOutcome::Failed;
-        };
-        let cap_ns = i64::from(self.settings.recording().max_recording_seconds) * 1_000_000_000;
-        let media = active.media();
-        let producer = MediaProducer::new(&self.store);
-        if let Err(error) = producer.set_handoff_closure(media, cap_ns, closed_ms) {
-            self.final_progress = Some(Err(write_error(error)));
-            return EffectOutcome::Failed;
+        if self.active.as_ref().is_none_or(|active| active.id != id) {
+            return if self.closed_recording == Some(id) {
+                EffectOutcome::Succeeded
+            } else {
+                EffectOutcome::Failed
+            };
         }
-        // Keep discovery from crossing the writer-close boundary before
-        // observing the first committed write.
-        self.admitting.store(true, Ordering::Release);
-        let result = active.stage.seal_archive(Some(through));
-        self.final_progress = Some(match result {
-            Ok(_) if !active.written && has_committed_media(&self.store, media) => {
-                Ok(RecorderInput::Written)
-            }
-            Ok(_) => Ok(RecorderInput::Buffered),
-            Err(ArchiveStageError::Storage(error)) => Err(write_error(error)),
-            Err(ArchiveStageError::Stage(_)) => Err(RecordingWriteError::WriteFailed),
+        let active = self.active.take().expect("matching recording");
+        let through = active.rollover.as_ref().map_or_else(
+            || active.seal.expect("seal prepared by worker"),
+            |pending| pending.cut,
+        );
+        let epoch = self.session.as_ref().expect("active ingress").epoch;
+        // The staging worker can still be opening the successor or draining
+        // a link. Persist the stop or fence replay before releasing the writer.
+        let stop_persisted = active.seal.map_or(Ok(()), |stop| {
+            persist_stop(&self.store, active.media(), stop)
         });
-        self.admitting.store(false, Ordering::Release);
-        if result.is_ok() {
-            EffectOutcome::Succeeded
-        } else {
-            EffectOutcome::Failed
+        match self.close(active.stage, through, epoch, active.seal) {
+            Ok(seal) => {
+                self.sealing.push((Some(id), seal));
+                match stop_persisted {
+                    Ok(()) => EffectOutcome::Succeeded,
+                    Err(error) => {
+                        self.final_progress = Some(Err(error));
+                        EffectOutcome::Failed
+                    }
+                }
+            }
+            Err(error) => {
+                self.final_progress = Some(Err(error));
+                EffectOutcome::Failed
+            }
         }
     }
 
@@ -345,6 +801,10 @@ impl Recorder for ArchiveRecorder {
         let Some(active) = self.active.take().filter(|active| active.id == id) else {
             return EffectOutcome::Failed;
         };
+        if active.successor {
+            self.sealing.push((None, active.stage.abandon_archive()));
+            return EffectOutcome::Succeeded;
+        }
         let media = active.media();
         // A superseded admission has no accepted recording. Fence the
         // publisher until the writer closes and retirement is registered.
@@ -359,13 +819,34 @@ impl Recorder for ArchiveRecorder {
         }
     }
 
+    fn take_seal_settlement(&mut self) -> Option<(RecordingId, bool, EffectOutcome)> {
+        while let Some(index) = self.sealing.iter().position(|(_, seal)| seal.finished()) {
+            let (id, seal) = self.sealing.swap_remove(index);
+            let committed = seal.committed();
+            let outcome = if seal.wait().is_ok() {
+                EffectOutcome::Succeeded
+            } else {
+                EffectOutcome::Failed
+            };
+            if let Some(id) = id {
+                return Some((id, committed, outcome));
+            }
+        }
+        None
+    }
+
     fn release(&mut self, id: SessionId) {
         if self
             .session
             .as_ref()
             .is_some_and(|session| session.id == id)
         {
-            self.active = None;
+            if let Some(active) = self.active.take() {
+                self.sealing.push((None, active.stage.abandon_archive()));
+            }
+            self.rollover_report = None;
+            self.closed_recording = None;
+            self.continuation.lock().expect("continuation lock").take();
             self.session = None;
         }
     }
@@ -378,7 +859,8 @@ struct DeliveryCount {
     cached: Option<u32>,
 }
 
-struct ArchivePublisher {
+pub(super) struct ArchivePublisher {
+    continuation: Arc<Mutex<Option<LiveContinuation>>>,
     settings: Arc<Settings>,
     store: Arc<Mutex<MediaStorage>>,
     admitting: Arc<AtomicBool>,
@@ -387,9 +869,17 @@ struct ArchivePublisher {
     snapshot_io_error: bool,
     delivery_count: DeliveryCount,
     ready: Option<ReadyEvent>,
+    coverage: Option<crate::recording::ArchiveCoverage>,
+    replay: RolloverReplay,
+    resume_replay: bool,
 }
 
 impl ArchivePublisher {
+    #[cfg(test)]
+    pub(super) fn take_coverage(&mut self) -> Option<crate::recording::ArchiveCoverage> {
+        self.coverage.take()
+    }
+
     fn event_media(
         &self,
         event: IncidentId,
@@ -402,27 +892,48 @@ impl ArchivePublisher {
     }
 
     fn publish_one(&mut self, shutdown: &AtomicBool) -> Result<PublicationProgress, MediaError> {
+        let resuming = std::mem::take(&mut self.resume_replay);
+        self.resume_replay = !resuming && self.replay.pending_scan;
         let page = {
             let store = self
                 .store
                 .lock()
                 .map_err(|_| crate::storage::StorageError::Busy)?;
-            if self.admitting.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            if self.admitting.load(Ordering::Acquire)
+                || shutdown.load(Ordering::Acquire)
+                || store
+                    .startup_admission()
+                    .is_some_and(|admission| !admission.complete())
+            {
                 return Ok(PublicationProgress::Idle);
             }
-            match store.handoff_work_after(self.after) {
+            let start = if resuming {
+                self.replay.id.and_then(MediaId::previous)
+            } else {
+                self.after
+            };
+            match store.handoff_work_after(start) {
                 Err(MediaError::State(crate::storage::StorageError::Busy)) => {
                     return Ok(PublicationProgress::Idle);
                 }
                 page => page?,
             }
         };
+        if resuming
+            && page
+                .first()
+                .is_none_or(|(id, _)| Some(*id) != self.replay.id)
+        {
+            self.replay = RolloverReplay::default();
+        }
         if page.is_empty() {
             self.after = None;
             return Ok(PublicationProgress::Idle);
         }
         for (id, transition) in page {
-            self.after = Some(id);
+            if !resuming {
+                self.after = Some(id);
+            }
             let Some(transition) = transition else {
                 continue;
             };
@@ -435,26 +946,99 @@ impl ArchivePublisher {
                 producer.retire_at(id, now)?;
                 return Ok(PublicationProgress::Accepted);
             }
-            return Ok(match publish_archive(&producer, id, &self.settings, now) {
-                Ok(ArchivePublication::Accepted { ready: true, .. }) => {
-                    self.before = None;
-                    self.snapshot_io_error = false;
-                    let incident = self
-                        .store
-                        .lock()
-                        .map_err(|_| crate::storage::StorageError::Busy)?
-                        .handoff_incident(id)?;
-                    self.ready = incident.map(|incident| ReadyEvent {
-                        incident,
-                        kind: EventMediaKind::Recording,
-                    });
-                    PublicationProgress::Accepted
+            let live_retry = || {
+                self.continuation
+                    .lock()
+                    .expect("continuation lock")
+                    .as_ref()
+                    .is_some_and(|continuation| continuation.active(id))
+            };
+            match publish_rollover_turn(
+                &producer,
+                id,
+                recording_limits(&self.settings),
+                now,
+                live_retry,
+                &|| shutdown.load(Ordering::Acquire),
+                &mut self.replay,
+            ) {
+                Ok(HandoffProgress::Advanced) => return Ok(PublicationProgress::Accepted),
+                Ok(HandoffProgress::NoPrefix(gaps)) => {
+                    self.coverage = Some(gaps);
+                    return Ok(PublicationProgress::Accepted);
                 }
-                Ok(ArchivePublication::NoPlayablePrefix) => PublicationProgress::Accepted,
-                Ok(ArchivePublication::Accepted { ready: false, .. }) | Err(_) => {
-                    PublicationProgress::Retry
+                Ok(HandoffProgress::More) => {
+                    self.resume_replay = !resuming;
+                    return Ok(PublicationProgress::Accepted);
                 }
-            });
+                Err(_) if self.replay.pending_scan => {
+                    self.resume_replay = !resuming;
+                    return Ok(PublicationProgress::Accepted);
+                }
+                Err(ArchivePublicationError::Storage(MediaError::Pressure)) => {
+                    producer.report_writer_replay_pressure(id)?;
+                    return Ok(PublicationProgress::Idle);
+                }
+                Ok(HandoffProgress::WaitingForSuccessor)
+                | Err(ArchivePublicationError::Storage(MediaError::State(
+                    crate::storage::StorageError::Busy,
+                ))) => return Ok(PublicationProgress::Idle),
+                Ok(HandoffProgress::PublishOriginal) => {}
+                Err(_) => return Ok(PublicationProgress::Retry),
+            }
+            return Ok(
+                match publish_archive_service_turn(
+                    &producer,
+                    id,
+                    &self.settings,
+                    now,
+                    &mut self.replay,
+                    shutdown,
+                ) {
+                    Err(_) if self.replay.pending_scan => {
+                        self.resume_replay = !resuming;
+                        PublicationProgress::Accepted
+                    }
+                    Ok(ArchiveServicePublication::Accepted {
+                        ready: true, gaps, ..
+                    }) => {
+                        if live_retry() {
+                            // Installing this predecessor can free the only
+                            // writer slot. Revisit it on the next publisher
+                            // turn instead of waiting for the page to wrap.
+                            self.after = id.previous();
+                        }
+                        self.coverage = gaps;
+                        self.before = None;
+                        self.snapshot_io_error = false;
+                        let incident = self
+                            .store
+                            .lock()
+                            .map_err(|_| crate::storage::StorageError::Busy)?
+                            .handoff_incident(id)?;
+                        self.ready = incident.map(|incident| ReadyEvent {
+                            incident,
+                            kind: EventMediaKind::Recording,
+                        });
+                        PublicationProgress::Accepted
+                    }
+                    Ok(ArchiveServicePublication::NoPrefix { gaps }) => {
+                        self.coverage = Some(gaps);
+                        PublicationProgress::Accepted
+                    }
+                    Ok(
+                        ArchiveServicePublication::NoPlayablePrefix
+                        | ArchiveServicePublication::Deferred,
+                    ) => PublicationProgress::Accepted,
+                    Err(ArchivePublicationError::Storage(MediaError::Pressure)) => {
+                        producer.report_writer_replay_pressure(id)?;
+                        PublicationProgress::Retry
+                    }
+                    Ok(ArchiveServicePublication::Accepted { ready: false, .. }) | Err(_) => {
+                        PublicationProgress::Retry
+                    }
+                },
+            );
         }
         Ok(PublicationProgress::Idle)
     }

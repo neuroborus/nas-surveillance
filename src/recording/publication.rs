@@ -5,7 +5,10 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, SyncSender, TrySendError},
@@ -17,17 +20,19 @@ use super::{
     missing, mp4,
     staging::{
         JournalLayout, PartReservation, StageLossReason, archive_layout, cleanup_name, create,
-        validate_bounds, validate_location,
+        validate_bounds, validate_location, write_fragment,
     },
 };
 use crate::{
     camera::Source,
     config::{MAX_RECORDING_SECONDS, Settings},
     storage::{
-        Handoff, HandoffInputs, MediaError, MediaId, MediaProducer, MediaWriter, ValidatedOutput,
+        ArchiveParent, FileVersion, Handoff, HandoffInputs, HandoffVerification, MediaError,
+        MediaId, MediaProducer, MediaWriter, OutputDigest, RecordingLimits, ValidatedOutput,
     },
 };
 
+const REPLAY_TURN_BYTES: u64 = 8 * 1024 * 1024;
 mod preview;
 pub use preview::descriptor as preview_engine;
 
@@ -293,7 +298,7 @@ pub(super) enum Format {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Fragment {
     pub offset: u64,
     pub bytes: u64,
@@ -384,6 +389,36 @@ impl Fragment {
         })
     }
 
+    fn rebase_intent(&self, offset: u64) -> String {
+        let codec = match self.format {
+            Format::Video {
+                width,
+                height,
+                fps,
+                frames,
+            } => format!("h264-idr {width} {height} {fps} {frames}"),
+            Format::Audio {
+                rate,
+                priming,
+                padding,
+            } => format!("aac-lc {rate} 1024 {priming} {padding}"),
+        };
+        format!(
+            "intent {offset} {} {} {} {} {} {} {} {codec}\n",
+            self.bytes,
+            self.generation,
+            self.start,
+            self.start,
+            self.end - self.start,
+            self.coverage.start,
+            self.coverage.end
+        )
+    }
+
+    fn key(&self) -> (bool, u64, i64, i64) {
+        (self.video(), self.generation, self.start, self.end)
+    }
+
     pub(super) fn video(&self) -> bool {
         matches!(self.format, Format::Video { .. })
     }
@@ -425,6 +460,7 @@ impl Replay {
             seal,
             staging_free,
             &reservation.layout(),
+            false,
         )
     }
 
@@ -432,6 +468,7 @@ impl Replay {
         inputs: HandoffInputs,
         layout: &JournalLayout,
         cancelled: &impl Fn() -> bool,
+        rolling: bool,
     ) -> Result<Self, PublicationError> {
         Self::parse(
             BufReader::new(ReplayInput(inputs.journal, cancelled).take(inputs.journal_end)),
@@ -440,6 +477,7 @@ impl Replay {
             inputs.seal,
             0,
             layout,
+            rolling,
         )
     }
 
@@ -450,9 +488,30 @@ impl Replay {
         seal: Option<String>,
         staging_free: u64,
         layout: &JournalLayout,
+        archive: bool,
     ) -> Result<Self, PublicationError> {
+        let (start, trigger, audio_expected) = Self::header(&mut reader, layout)?;
+        let JournalPrefix {
+            fragments,
+            interrupted,
+        } = JournalPrefix::read(reader, media_len, layout.fragment_limit)?;
+        Self::finish_replay(
+            (start, trigger, audio_expected),
+            fragments,
+            interrupted,
+            media,
+            seal,
+            staging_free,
+            archive,
+        )
+    }
+
+    fn header(
+        reader: &mut impl BufRead,
+        layout: &JournalLayout,
+    ) -> Result<(i64, i64, bool), PublicationError> {
         let mut line = String::new();
-        if !read_line(&mut reader, &mut line)? {
+        if !read_line(reader, &mut line)? {
             return Err(PublicationError::InvalidJournal);
         }
         let mut fields = line.split_ascii_whitespace();
@@ -481,10 +540,18 @@ impl Replay {
             return Err(PublicationError::InvalidJournal);
         }
 
-        let JournalPrefix {
-            mut fragments,
-            interrupted,
-        } = JournalPrefix::read(reader, media_len, layout.fragment_limit)?;
+        Ok((start, trigger, audio_expected))
+    }
+
+    fn finish_replay(
+        (start, trigger, audio_expected): (i64, i64, bool),
+        mut fragments: Vec<Fragment>,
+        interrupted: Option<Range<i64>>,
+        media: File,
+        seal: Option<String>,
+        staging_free: u64,
+        archive: bool,
+    ) -> Result<Self, PublicationError> {
         fragments.sort_by_key(|fragment| (fragment.start, fragment.offset));
 
         let mut staging_loss = None;
@@ -497,7 +564,8 @@ impl Replay {
                 } else {
                     return Err(PublicationError::InvalidJournal);
                 };
-                if fields.next().is_some() || !(trigger..i64::MAX / 2).contains(&end) {
+                let floor = if archive { start } else { trigger };
+                if fields.next().is_some() || !(floor..i64::MAX / 2).contains(&end) {
                     return Err(PublicationError::InvalidJournal);
                 }
                 if let Some(loss) = lines.next() {
@@ -597,6 +665,75 @@ impl JournalPrefix {
             fragments,
             interrupted,
         })
+    }
+}
+
+#[derive(Default)]
+struct JournalScan {
+    header: Option<(i64, i64, bool)>,
+    fragments: Vec<Fragment>,
+    cursor: u64,
+    source_end: u64,
+}
+
+impl JournalScan {
+    fn advance(
+        &mut self,
+        inputs: &HandoffInputs,
+        layout: &JournalLayout,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<bool, ArchivePublicationError> {
+        check_replay(cancelled)?;
+        let mut file = &inputs.journal;
+        file.seek(SeekFrom::Start(self.cursor))
+            .map_err(MediaError::from)?;
+        let mut reader = BufReader::new(file.take(inputs.journal_end - self.cursor));
+        if self.header.is_none() {
+            self.header = Some(Replay::header(&mut reader, layout)?);
+        }
+        let mut line = String::new();
+        for _ in 0..2048 {
+            self.cursor =
+                inputs.journal_end - reader.get_ref().limit() - reader.buffer().len() as u64;
+            check_replay(cancelled)?;
+            if !read_line(&mut reader, &mut line)? {
+                if self.source_end != inputs.source_end {
+                    return Err(PublicationError::InvalidJournal.into());
+                }
+                return Ok(true);
+            }
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next() != Some("intent") || self.fragments.len() == layout.fragment_limit {
+                return Err(PublicationError::InvalidJournal.into());
+            }
+            let fragment = Fragment::intent(&mut fields)?;
+            if fragment.offset != self.source_end
+                || !read_line(&mut reader, &mut line)?
+                || line.trim_end() != format!("commit {}", self.source_end)
+            {
+                return Err(PublicationError::InvalidJournal.into());
+            }
+            self.source_end = self
+                .source_end
+                .checked_add(fragment.bytes)
+                .filter(|end| *end <= inputs.source_end)
+                .ok_or(PublicationError::InvalidJournal)?;
+            self.fragments.push(fragment);
+        }
+        self.cursor = inputs.journal_end - reader.get_ref().limit() - reader.buffer().len() as u64;
+        Ok(false)
+    }
+
+    fn finish(self, inputs: HandoffInputs) -> Result<Replay, PublicationError> {
+        Replay::finish_replay(
+            self.header.ok_or(PublicationError::InvalidJournal)?,
+            self.fragments,
+            None,
+            inputs.source,
+            inputs.seal,
+            0,
+            true,
+        )
     }
 }
 
@@ -883,6 +1020,120 @@ pub enum ArchivePublication {
     NoPlayablePrefix,
 }
 
+pub(crate) enum ArchiveServicePublication {
+    Accepted {
+        playable_ns: Range<i64>,
+        ready: bool,
+        gaps: Option<ArchiveCoverage>,
+    },
+    NoPlayablePrefix,
+    NoPrefix {
+        gaps: ArchiveCoverage,
+    },
+    Deferred,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ArchiveCoverage {
+    pub selected_ns: Range<i64>,
+    pub missing_video_ns: Vec<Range<i64>>,
+    pub missing_audio_ns: Vec<Range<i64>>,
+    #[serde(default)]
+    pub(crate) audio_expected: bool,
+    #[serde(default)]
+    pub(crate) deferred_audio_ns: Vec<Range<i64>>,
+    #[serde(default)]
+    pub(crate) published_audio_ns: Vec<Range<i64>>,
+}
+
+impl ArchiveCoverage {
+    pub(crate) fn extend_unavailable(&mut self, stop: i64) {
+        if stop <= self.selected_ns.end {
+            return;
+        }
+        let tail = self.selected_ns.end..stop;
+        self.selected_ns.end = stop;
+        let audio_expected = self.audio_expected
+            || !self.missing_audio_ns.is_empty()
+            || !self.deferred_audio_ns.is_empty()
+            || !self.published_audio_ns.is_empty();
+        for gaps in std::iter::once(&mut self.missing_video_ns)
+            .chain(audio_expected.then_some(&mut self.missing_audio_ns))
+        {
+            if let Some(last) = gaps.last_mut().filter(|last| last.end == tail.start) {
+                last.end = stop;
+            } else {
+                gaps.push(tail.clone());
+            }
+        }
+    }
+
+    pub(crate) fn settle_audio(&mut self, successor: &[Range<i64>]) {
+        self.missing_audio_ns.extend(
+            self.deferred_audio_ns
+                .drain(..)
+                .flat_map(|span| missing(successor.iter().cloned(), span)),
+        );
+        self.missing_audio_ns
+            .sort_unstable_by_key(|span| span.start);
+        let mut merged: Vec<Range<i64>> = Vec::new();
+        for span in self.missing_audio_ns.drain(..) {
+            if let Some(last) = merged.last_mut().filter(|last| last.end >= span.start) {
+                last.end = last.end.max(span.end);
+            } else {
+                merged.push(span);
+            }
+        }
+        self.missing_audio_ns = merged;
+    }
+
+    fn defer_audio(&mut self, floor: i64, packet_duration: i64) {
+        // Live history can supply a crossing packet even if the outgoing
+        // writer stopped before staging it. Resolve only the possible lead.
+        let earliest = floor.saturating_sub(packet_duration);
+        self.deferred_audio_ns = self
+            .missing_audio_ns
+            .iter()
+            .filter_map(|gap| {
+                let span = gap.start.max(earliest)..gap.end.min(floor);
+                (span.start < span.end).then_some(span)
+            })
+            .collect();
+        self.missing_audio_ns = self
+            .missing_audio_ns
+            .drain(..)
+            .flat_map(|span| missing(self.deferred_audio_ns.iter().cloned(), span))
+            .collect();
+    }
+}
+
+fn coverage(replay: &Replay, selection: Option<&mp4::Selection<'_>>, end: i64) -> ArchiveCoverage {
+    let selected_ns = replay.selected.start..end.max(replay.selected.start);
+    let gaps = |video| {
+        missing(
+            selection.into_iter().flat_map(|s| s.coverage(video)),
+            selected_ns.clone(),
+        )
+    };
+    ArchiveCoverage {
+        audio_expected: replay.audio_expected,
+        missing_video_ns: gaps(true),
+        missing_audio_ns: if replay.audio_expected {
+            gaps(false)
+        } else {
+            Vec::new()
+        },
+        deferred_audio_ns: Vec::new(),
+        published_audio_ns: selection
+            .into_iter()
+            .flat_map(|s| s.coverage(false))
+            .filter(|span| span.start < span.end)
+            .take(1)
+            .collect(),
+        selected_ns,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchivePublicationError {
     Recording(PublicationError),
@@ -926,9 +1177,11 @@ pub fn publish_archive(
     }
     if let Some((outcome, ready)) = producer.handoff_state(media)? {
         let ready = ready || producer.retry_handoff_install(media).is_ok();
-        return Ok(archive_accepted(&outcome, ready));
+        return Ok(ArchivePublication::Accepted {
+            playable_ns: outcome.start_ns..outcome.end_ns,
+            ready,
+        });
     }
-
     resolve_archive(
         producer.select_handoff(media, false, &|| false)?,
         i64::from(settings.recording().max_recording_seconds) * SECOND,
@@ -936,28 +1189,242 @@ pub fn publish_archive(
     )
 }
 
-pub(crate) fn resolve_archive(
+pub(crate) fn publish_archive_service_turn(
+    producer: &MediaProducer<'_>,
+    media: MediaId,
+    settings: &Settings,
+    closed_ms: i64,
+    progress: &mut RolloverReplay,
+    shutdown: &std::sync::atomic::AtomicBool,
+) -> Result<ArchiveServicePublication, ArchivePublicationError> {
+    if progress.id != Some(media) {
+        if progress.pending_scan {
+            return Ok(ArchiveServicePublication::Deferred);
+        }
+        *progress = RolloverReplay {
+            id: Some(media),
+            ..Default::default()
+        };
+    }
+    progress.pending_scan = false;
+    let shutdown = || shutdown.load(std::sync::atomic::Ordering::Acquire);
+    if let Some((outcome, ready)) = producer.handoff_state(media)? {
+        let ready = ready
+            || producer
+                .retry_handoff_install_checked(media, &shutdown)
+                .is_ok();
+        if !ready
+            && producer.handoff_install_pending(media)?
+            && producer.reopen_foreign_archive_install(media, &shutdown)?
+        {
+            return Ok(ArchiveServicePublication::Deferred);
+        }
+        let gaps = producer
+            .publication_coverage(media)?
+            .map(|report| {
+                serde_json::from_slice(&report).map_err(|_| PublicationError::InvalidJournal)
+            })
+            .transpose()?;
+        return Ok(archive_accepted(&outcome, ready, gaps));
+    }
+
+    let handoff = producer.select_service_handoff(media, &shutdown)?;
+    publish_archive_part(
+        producer,
+        handoff,
+        i64::from(settings.recording().max_recording_seconds) * SECOND,
+        closed_ms,
+        crate::encoding::nanos(
+            crate::encoding::AAC_SAMPLES,
+            i64::from(settings.audio().sample_rate_hz),
+        ),
+        Some(progress),
+    )
+}
+
+fn publish_archive_part(
+    producer: &MediaProducer<'_>,
     mut handoff: Handoff<'_>,
     cap: i64,
     closed_ms: i64,
-) -> Result<ArchivePublication, ArchivePublicationError> {
+    audio_packet_ns: i64,
+    mut progress: Option<&mut RolloverReplay>,
+) -> Result<ArchiveServicePublication, ArchivePublicationError> {
+    let media = handoff.id();
+    let rolling = progress.is_some();
+    let rollover = if rolling {
+        producer.rollover(media)?
+    } else {
+        None
+    };
+    let select = if rolling {
+        mp4::Selection::archive
+    } else {
+        mp4::Selection::new
+    };
     let cancelled = &handoff.cancellation();
     let check = || check_replay(cancelled);
-    let Some(inputs) = handoff.inputs()? else {
-        handoff.retire(closed_ms)?;
-        return Ok(ArchivePublication::NoPlayablePrefix);
+    let archive_path_occupied = rolling && handoff.archive_path_occupied()?;
+    let inputs = if let Some(progress) = &mut progress {
+        let mut budget = REPLAY_TURN_BYTES;
+        scan_turn(
+            handoff
+                .checked_inputs(
+                    rollover.is_some_and(|state| state.pinned),
+                    &mut progress.parent,
+                    &mut budget,
+                )
+                .map_err(ArchivePublicationError::from),
+            &mut progress.pending_scan,
+        )?
+    } else {
+        handoff.inputs()?
+    };
+    check()?;
+    let Some(inputs) = inputs else {
+        if !rolling {
+            handoff.retire(closed_ms)?;
+            return Ok(ArchiveServicePublication::NoPlayablePrefix);
+        }
+        drop(handoff);
+        retire_invalid_stage(
+            producer,
+            media,
+            closed_ms,
+            rollover.map(|r| r.cut),
+            cancelled,
+        )?;
+        return Ok(ArchiveServicePublication::NoPlayablePrefix);
+    };
+    let input_versions = if let Some(progress) = &mut progress {
+        let versions = (
+            FileVersion::read(&inputs.source).map_err(MediaError::from)?,
+            FileVersion::read(&inputs.journal).map_err(MediaError::from)?,
+        );
+        if !archive_path_occupied
+            && let Some(pending) = &mut progress.output
+            && pending.inputs == versions
+            && let Ok(file) = handoff.output()
+            && handoff.output_digest_current(&file, &pending.digest)?
+        {
+            scan_turn(
+                handoff
+                    .advance_output_digest(&file, &mut pending.digest, REPLAY_TURN_BYTES)
+                    .map_err(ArchivePublicationError::from),
+                &mut progress.pending_scan,
+            )?;
+            let pending = progress.output.take().expect("verified output");
+            let outcome = handoff.save_outcome(
+                &file,
+                pending.digest.bytes(),
+                pending.playable,
+                pending.limit,
+                pending.closed_ms,
+                pending.digest.digest().expect("complete output digest"),
+            )?;
+            handoff.save_coverage(&outcome, &coverage_record(&pending.gaps)?)?;
+            let ready =
+                handoff.accept_verified_archive(&file, &outcome, pending.floor, &pending.digest)?;
+            return Ok(archive_accepted(&outcome, ready, Some(pending.gaps)));
+        }
+        progress.output = None;
+        Some(versions)
+    } else {
+        None
+    };
+    let mut replace = rolling && !archive_path_occupied && handoff.needs_replacement()?;
+    let saved = if !archive_path_occupied
+        && let Some(progress) = &mut progress
+        && !replace
+        && let Some(outcome) = handoff.saved_outcome()?
+        && let Ok(file) = handoff.output()
+    {
+        let current = match &progress.saved_output_digest {
+            Some(digest) => handoff.output_digest_current(&file, digest)?,
+            None => false,
+        };
+        if !current {
+            progress.saved_output_digest = Some(handoff.begin_output_digest(&file)?);
+        }
+        let digest = progress
+            .saved_output_digest
+            .as_mut()
+            .expect("saved output digest");
+        scan_turn(
+            handoff
+                .advance_output_digest(&file, digest, REPLAY_TURN_BYTES)
+                .map_err(ArchivePublicationError::from),
+            &mut progress.pending_scan,
+        )?;
+        outcome.matches_digest(digest).then_some((outcome, file))
+    } else {
+        None
     };
     let source_end = inputs.source_end;
-    let layout = archive_layout(handoff.allocation()?, handoff.limits());
-    let replay = Replay::from_handoff(inputs, &layout, cancelled);
+    let (allocation, staged, output) = handoff.layout_limits()?;
+    let mut layout = archive_layout(allocation, handoff.limits());
+    layout.staged_bytes = staged;
+    layout.output_bytes = output;
+    let replay = if let Some(progress) = &mut progress {
+        scan_turn(
+            progress.parent_journal.take(inputs, &layout, cancelled),
+            &mut progress.pending_scan,
+        )
+    } else {
+        Replay::from_handoff(inputs, &layout, cancelled, false)
+            .map_err(ArchivePublicationError::from)
+    };
     check()?;
     let mut replay = match replay {
         Ok(replay) => replay,
-        Err(PublicationError::InvalidJournal) => {
-            handoff.retire(closed_ms)?;
-            return Ok(ArchivePublication::NoPlayablePrefix);
+        Err(ArchivePublicationError::Recording(PublicationError::InvalidJournal)) => {
+            if !rolling {
+                handoff.retire(closed_ms)?;
+                return Ok(ArchiveServicePublication::NoPlayablePrefix);
+            }
+            drop(handoff);
+            retire_invalid_stage(
+                producer,
+                media,
+                closed_ms,
+                rollover.map(|r| r.cut),
+                cancelled,
+            )?;
+            return Ok(ArchiveServicePublication::NoPlayablePrefix);
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
+    };
+    if rolling && let Some(floor) = producer.successor_floor(media)? {
+        replay.selected.start = floor;
+    }
+    let selected_limit = rollover.map_or(replay.selected.end, |r| replay.selected.end.min(r.cut));
+    let requested_stop = producer.requested_recording_stop(media)?;
+    let selected_limit = requested_stop.map_or(selected_limit, |stop| selected_limit.min(stop));
+    let recovery_limit = requested_stop.unwrap_or_else(|| {
+        replay
+            .fragments
+            .iter()
+            .map(|f| f.end)
+            .fold(replay.selected.end, i64::max)
+    });
+    let retains_video_after = |cut| {
+        rolling
+            && replay.fragments.iter().any(|f| {
+                matches!(f.format, Format::Video { fps, .. }
+                    if f.start < recovery_limit && mp4::gop_at_or_after(f.start, fps, cut))
+            })
+    };
+    let report_end = if rolling {
+        requested_stop.or(producer.rollover_loss_end(media)?)
+    } else {
+        None
+    };
+    let coverage_end = |cut, floor: Option<i64>, recovers_tail: bool| {
+        if !recovers_tail && rollover.is_none_or(|state| state.successor.is_none()) {
+            report_end.unwrap_or(floor.unwrap_or(cut))
+        } else {
+            floor.unwrap_or(cut)
+        }
     };
     let (cap, closed_ms) = handoff.publication_intent(cap, closed_ms)?;
     let deadline = Instant::now()
@@ -980,13 +1447,23 @@ pub(crate) fn resolve_archive(
         check()?;
         Ok::<_, ArchivePublicationError>(verified?)
     };
-    let mut replace = handoff.needs_replacement()?;
     let mut input = ReplayInput(&mut replay.media, cancelled);
-    if !replace
-        && let Some(outcome) = handoff.saved_outcome()?
-        && let Ok(file) = handoff.output()
-        && handoff.verify_outcome(&file, &outcome)?
-        && let Some(selection) = mp4::Selection::new(
+    let saved = if rolling {
+        saved
+    } else {
+        replace = handoff.needs_replacement()?;
+        if !replace
+            && let Some(outcome) = handoff.saved_outcome()?
+            && let Ok(file) = handoff.output()
+            && handoff.verify_outcome(&file, &outcome)?
+        {
+            Some((outcome, file))
+        } else {
+            None
+        }
+    };
+    if let Some((outcome, file)) = saved
+        && let Some(selection) = select(
             &replay.fragments,
             &replay.selected,
             cap,
@@ -995,12 +1472,44 @@ pub(crate) fn resolve_archive(
         && (selection.start_ns, selection.end_ns) == (outcome.start_ns, outcome.end_ns)
         && probe(&file, &selection)?
     {
-        let ready = handoff.accept(&file, &outcome)?;
-        return Ok(archive_accepted(&outcome, ready));
+        let recovers_tail = retains_video_after(selection.cut_ns);
+        if rollover.is_none() && recovers_tail {
+            handoff.retain_tail(
+                ArchiveParent {
+                    allocation,
+                    cut: replay.selected.end,
+                },
+                &progress.as_ref().expect("production replay").parent,
+            )?;
+        }
+        let floor =
+            (rollover.is_some() || recovers_tail).then_some(selection.end_ns.min(selection.cut_ns));
+        let mut gaps = coverage(
+            &replay,
+            Some(&selection),
+            coverage_end(selection.cut_ns, floor, recovers_tail),
+        );
+        if let Some(floor) = floor {
+            gaps.defer_audio(floor, audio_packet_ns);
+        }
+        if rolling {
+            handoff.save_coverage(&outcome, &coverage_record(&gaps)?)?;
+        }
+        let ready = if let Some(progress) = &mut progress {
+            let digest = progress
+                .saved_output_digest
+                .take()
+                .expect("verified saved output");
+            handoff.accept_verified_archive(&file, &outcome, floor, &digest)?
+        } else {
+            handoff.accept_archive(&file, &outcome, floor)?
+        };
+        return Ok(archive_accepted(&outcome, ready, Some(gaps)));
     }
 
-    let mut limit = replay.selected.end;
-    while let Some(selection) = mp4::Selection::new(&replay.fragments, &replay.selected, cap, limit)
+    let mut limit = selected_limit;
+    while !archive_path_occupied
+        && let Some(selection) = select(&replay.fragments, &replay.selected, cap, limit)
     {
         check()?;
         let output_bytes = handoff.limits().output;
@@ -1051,18 +1560,68 @@ pub(crate) fn resolve_archive(
                 drop(writer);
                 let file = handoff.output()?;
                 let bytes = file.metadata().map_err(MediaError::from)?.len();
-                let digest = handoff.output_digest(&file, bytes)?;
-                if probe(&file, &selection)? {
+                let output_digest = if rolling {
+                    Some(handoff.begin_output_digest(&file)?)
+                } else {
+                    None
+                };
+                let standalone_digest = if rolling {
+                    None
+                } else {
+                    Some(handoff.output_digest(&file, bytes)?)
+                };
+                let verified = probe(&file, &selection)?;
+
+                #[cfg(test)]
+                let verified = verified && !handoff.take_forced_archive_probe_cut()?;
+                if verified {
+                    let recovers_tail = retains_video_after(selection.cut_ns);
+                    if rollover.is_none() && recovers_tail {
+                        handoff.retain_tail(
+                            ArchiveParent {
+                                allocation,
+                                cut: replay.selected.end,
+                            },
+                            &progress.as_ref().expect("production replay").parent,
+                        )?;
+                    }
+                    let floor = (rollover.is_some() || recovers_tail)
+                        .then_some(selection.end_ns.min(selection.cut_ns));
+                    let mut gaps = coverage(
+                        &replay,
+                        Some(&selection),
+                        coverage_end(selection.cut_ns, floor, recovers_tail),
+                    );
+                    if let Some(floor) = floor {
+                        gaps.defer_audio(floor, audio_packet_ns);
+                    }
+                    if let Some(progress) = &mut progress {
+                        let digest = output_digest.expect("production output digest");
+                        if !handoff.output_digest_current(&file, &digest)? {
+                            return Err(MediaError::File.into());
+                        }
+                        progress.output = Some(PendingArchiveOutput {
+                            inputs: input_versions.expect("verified input versions"),
+                            digest,
+                            playable: selection.start_ns..selection.end_ns,
+                            limit,
+                            closed_ms,
+                            floor,
+                            gaps,
+                        });
+                        progress.pending_scan = true;
+                        return Err(MediaError::State(crate::storage::StorageError::Busy).into());
+                    }
                     let outcome = handoff.save_outcome(
                         &file,
                         bytes,
                         selection.start_ns..selection.end_ns,
                         limit,
                         closed_ms,
-                        digest,
+                        standalone_digest.expect("standalone output digest"),
                     )?;
-                    let ready = handoff.accept(&file, &outcome)?;
-                    return Ok(archive_accepted(&outcome, ready));
+                    let ready = handoff.accept_archive(&file, &outcome, floor)?;
+                    return Ok(archive_accepted(&outcome, ready, Some(gaps)));
                 }
             }
             Err(mp4::WriteError::Full(written)) => fallback = earlier_cut(written, fallback),
@@ -1080,8 +1639,562 @@ pub(crate) fn resolve_archive(
             return Err(PublicationError::Timeout.into());
         }
     }
-    handoff.retire(closed_ms)?;
-    Ok(ArchivePublication::NoPlayablePrefix)
+    check()?;
+    if !rolling {
+        handoff.retire(closed_ms)?;
+        return Ok(ArchiveServicePublication::NoPlayablePrefix);
+    }
+    let recoverable =
+        // A foreign install name is independent of whether the stage has
+        // already used its mux/probe recovery attempt.
+        (archive_path_occupied || !producer.no_prefix_drained(media)?)
+        && select(&replay.fragments, &replay.selected, cap, recovery_limit).is_some();
+    if recoverable && rollover.is_none() {
+        handoff.retain_tail(
+            ArchiveParent {
+                allocation,
+                cut: selected_limit,
+            },
+            &progress.as_ref().expect("production replay").parent,
+        )?;
+    }
+    drop(handoff);
+    if recoverable {
+        producer.rollover_outcome(media, replay.selected.start, true)?;
+        // The successor reports the original selected interval after recovery.
+        return Ok(ArchiveServicePublication::Deferred);
+    }
+    retire_invalid_stage(
+        producer,
+        media,
+        closed_ms,
+        rollover.map(|r| r.cut),
+        cancelled,
+    )?;
+    Ok(ArchiveServicePublication::NoPrefix {
+        gaps: coverage(&replay, None, report_end.unwrap_or(selected_limit)),
+    })
+}
+
+fn retire_invalid_stage(
+    producer: &MediaProducer<'_>,
+    media: MediaId,
+    closed_ms: i64,
+    cut: Option<i64>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    check_replay(cancelled)?;
+    if let Some(cut) = cut {
+        producer.rollover_outcome(media, cut, true)?;
+        producer.rollover_transferred_checked(media, None, None, cancelled)?;
+        producer.finish_rollover_checked(media, closed_ms, cancelled)
+    } else {
+        producer.retire_at(media, closed_ms)
+    }
+}
+
+fn coverage_record(gaps: &ArchiveCoverage) -> Result<Vec<u8>, PublicationError> {
+    serde_json::to_vec(gaps).map_err(|_| PublicationError::InvalidJournal)
+}
+
+pub(crate) enum HandoffProgress {
+    PublishOriginal,
+    WaitingForSuccessor,
+    More,
+    Advanced,
+    NoPrefix(ArchiveCoverage),
+}
+
+#[derive(Default)]
+pub(crate) struct RolloverReplay {
+    pub(crate) id: Option<MediaId>,
+    pub(crate) pending_scan: bool,
+    parent: HandoffVerification,
+    successor: HandoffVerification,
+    parent_journal: JournalProgress,
+    successor_journal: JournalProgress,
+    output: Option<PendingArchiveOutput>,
+    saved_output_digest: Option<OutputDigest>,
+}
+
+struct PendingArchiveOutput {
+    inputs: (FileVersion, FileVersion),
+    digest: OutputDigest,
+    playable: Range<i64>,
+    limit: i64,
+    closed_ms: i64,
+    floor: Option<i64>,
+    gaps: ArchiveCoverage,
+}
+
+#[derive(Default)]
+struct JournalProgress {
+    version: Option<(FileVersion, u64)>,
+    scan: Option<JournalScan>,
+    replay: Option<Replay>,
+}
+
+impl JournalProgress {
+    fn take(
+        &mut self,
+        inputs: HandoffInputs,
+        layout: &JournalLayout,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Replay, ArchivePublicationError> {
+        self.read(inputs, layout, cancelled)?;
+        self.version = None;
+        self.replay
+            .take()
+            .ok_or_else(|| PublicationError::InvalidJournal.into())
+    }
+
+    fn read(
+        &mut self,
+        inputs: HandoffInputs,
+        layout: &JournalLayout,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<&Replay, ArchivePublicationError> {
+        let version = (
+            FileVersion::read(&inputs.journal).map_err(MediaError::from)?,
+            inputs.journal_end,
+        );
+        if self.version != Some(version) {
+            self.version = Some(version);
+            self.replay = None;
+            self.scan = Some(JournalScan::default());
+        }
+        if let Some(scan) = &mut self.scan {
+            if !scan.advance(&inputs, layout, cancelled)? {
+                return Err(MediaError::State(crate::storage::StorageError::Busy).into());
+            }
+            let scan = self.scan.take().expect("completed journal scan");
+            self.replay = Some(scan.finish(inputs)?);
+        }
+        self.replay
+            .as_ref()
+            .ok_or_else(|| PublicationError::InvalidJournal.into())
+    }
+}
+
+/// Settle a predecessor after its original has been acknowledged. All reads,
+/// copies and mux validation on this path run on the publication worker.
+#[cfg(test)]
+pub(crate) fn publish_rollover(
+    producer: &MediaProducer<'_>,
+    id: MediaId,
+    limits: RecordingLimits,
+    now_ms: i64,
+    live_retry: impl Fn() -> bool,
+) -> Result<HandoffProgress, ArchivePublicationError> {
+    publish_rollover_turn(
+        producer,
+        id,
+        limits,
+        now_ms,
+        live_retry,
+        &|| false,
+        &mut RolloverReplay::default(),
+    )
+}
+
+pub(crate) fn publish_rollover_turn(
+    producer: &MediaProducer<'_>,
+    id: MediaId,
+    limits: RecordingLimits,
+    now_ms: i64,
+    live_retry: impl Fn() -> bool,
+    cancelled: &impl Fn() -> bool,
+    progress: &mut RolloverReplay,
+) -> Result<HandoffProgress, ArchivePublicationError> {
+    check_replay(cancelled)?;
+    let Some(state) = producer.rollover(id)?.filter(|r| r.pinned) else {
+        return Ok(HandoffProgress::PublishOriginal);
+    };
+    if progress.id != Some(id) {
+        if progress.pending_scan {
+            return Ok(HandoffProgress::WaitingForSuccessor);
+        }
+        *progress = RolloverReplay {
+            id: Some(id),
+            ..Default::default()
+        };
+    }
+    progress.pending_scan = false;
+    if producer.handoff_install_pending(id)? {
+        return Ok(HandoffProgress::PublishOriginal);
+    }
+    let mut budget = REPLAY_TURN_BYTES;
+    let Some(floor) = producer.resume_floor(id)? else {
+        return Ok(HandoffProgress::PublishOriginal);
+    };
+    if state.transferred {
+        producer.finish_rollover_checked(id, now_ms, cancelled)?;
+        return Ok(HandoffProgress::Advanced);
+    }
+    if live_retry() && state.successor.is_some() {
+        return Ok(HandoffProgress::WaitingForSuccessor);
+    }
+
+    let retained = producer.select_retained_handoff(id, cancelled)?;
+    if !state.no_prefix
+        && !scan_turn(
+            retained
+                .verify_rollover_install(&mut progress.parent, &mut budget)
+                .map_err(ArchivePublicationError::from),
+            &mut progress.pending_scan,
+        )?
+    {
+        drop(retained);
+        return settle_unusable_tail(producer, id, now_ms, cancelled);
+    }
+    let Some(inputs) = scan_turn(
+        retained
+            .rollover_inputs(&mut progress.parent, &mut budget)
+            .map_err(ArchivePublicationError::from),
+        &mut progress.pending_scan,
+    )?
+    else {
+        // A confirmed invalid stage cannot extend the checked original.
+        // Settle custody without offering its bytes to the successor.
+        producer.rollover_transferred_checked(id, None, None, cancelled)?;
+        drop(retained);
+        producer.finish_rollover_checked(id, now_ms, cancelled)?;
+        return Ok(HandoffProgress::Advanced);
+    };
+    let (allocation, staged, output) = retained.layout_limits()?;
+    let mut layout = archive_layout(allocation, limits);
+    layout.staged_bytes = staged;
+    layout.output_bytes = output;
+    let replay = match scan_turn(
+        progress.parent_journal.read(inputs, &layout, cancelled),
+        &mut progress.pending_scan,
+    ) {
+        Ok(replay) => replay,
+        Err(ArchivePublicationError::Recording(PublicationError::InvalidJournal)) => {
+            drop(retained);
+            return settle_unusable_tail(producer, id, now_ms, cancelled);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut parent = Some(retained);
+    let eligible = |fragment: &&Fragment| {
+        if let Format::Video { fps, .. } = fragment.format {
+            if state.no_prefix {
+                fragment.end > floor
+            } else {
+                mp4::gop_at_or_after(fragment.start, fps, floor)
+            }
+        } else {
+            matches!(
+                fragment.format,
+                Format::Audio {
+                    priming: 0,
+                    padding: 0,
+                    ..
+                }
+            ) && fragment.end > floor
+        }
+    };
+    // Stabilization fences unsaved stops before invalidating deferred retry.
+    // If retry was live at the stop read, defer transfer to a later turn.
+    let retry_was_live = live_retry();
+    let requested_stop = producer.requested_recording_stop(id)?;
+    let mut tail = replay
+        .fragments
+        .iter()
+        .filter(eligible)
+        .filter(|fragment| requested_stop.is_none_or(|stop| fragment.start < stop))
+        .peekable();
+    let drainable = tail.clone().any(Fragment::video);
+    if !retry_was_live && state.successor.is_none() && !drainable {
+        let result = if state.no_prefix {
+            let end = requested_stop.unwrap_or(replay.selected.end);
+            HandoffProgress::NoPrefix(coverage(replay, None, end))
+        } else {
+            HandoffProgress::Advanced
+        };
+        producer.rollover_transferred_checked(id, None, None, cancelled)?;
+        drop(parent);
+        producer.finish_rollover_checked(id, now_ms, cancelled)?;
+        return Ok(result);
+    }
+    if state.no_prefix {
+        drop(parent.take());
+        producer.acknowledge_no_prefix_checked(id, cancelled)?;
+        parent = Some(producer.select_retained_handoff(id, cancelled)?);
+    }
+    let successor = match state.successor {
+        Some(id) => producer.rollover_allocation(id)?,
+        None => match scan_turn(
+            producer
+                .reserve_checked_rollover(
+                    ArchiveParent {
+                        allocation,
+                        cut: state.cut,
+                    },
+                    limits,
+                    now_ms,
+                    Some(&progress.parent),
+                    || !cancelled() && ((drainable && !retry_was_live) || live_retry()),
+                )
+                .map_err(ArchivePublicationError::from),
+            &mut progress.pending_scan,
+        ) {
+            Ok(next) => next,
+            Err(ArchivePublicationError::Storage(MediaError::Unavailable))
+                if retry_was_live && !live_retry() =>
+            {
+                return Ok(HandoffProgress::WaitingForSuccessor);
+            }
+            Err(error) => return Err(error),
+        },
+    };
+
+    if retry_was_live || live_retry() {
+        return Ok(HandoffProgress::Advanced);
+    }
+    let mut destination = match producer.select_service_handoff(successor.media, cancelled) {
+        Ok(destination) => destination,
+        Err(MediaError::Unavailable) => return Ok(HandoffProgress::WaitingForSuccessor),
+        Err(error) => return Err(error.into()),
+    };
+    let (allocation, staged, output) = destination.layout_limits()?;
+    let mut layout = archive_layout(allocation, limits);
+    layout.staged_bytes = staged;
+    layout.output_bytes = output;
+    let (current, ends) = match scan_turn(
+        destination
+            .rollover_inputs(&mut progress.successor, &mut budget)
+            .map_err(ArchivePublicationError::from),
+        &mut progress.pending_scan,
+    )? {
+        Some(inputs) => {
+            let ends = (inputs.source_end, inputs.journal_end);
+            (
+                Some(
+                    match scan_turn(
+                        progress.successor_journal.read(inputs, &layout, cancelled),
+                        &mut progress.pending_scan,
+                    ) {
+                        Ok(replay) => replay,
+                        Err(ArchivePublicationError::Recording(
+                            PublicationError::InvalidJournal,
+                        )) => {
+                            drop(destination);
+                            drop(parent);
+                            return settle_unusable_tail(producer, id, now_ms, cancelled);
+                        }
+                        Err(error) => return Err(error),
+                    },
+                ),
+                ends,
+            )
+        }
+        None if producer.uninitialized_handoff(successor.media)? => (None, (0, 0)),
+        None => {
+            drop(destination);
+            drop(parent);
+            return settle_unusable_tail(producer, id, now_ms, cancelled);
+        }
+    };
+    if destination.rollover_output_conflict()? && !destination.replace_output()? {
+        drop(destination);
+        drop(parent);
+        return settle_unusable_tail(producer, id, now_ms, cancelled);
+    }
+    drop(destination);
+
+    let inherited_start = tail
+        .peek()
+        .filter(|_| state.no_prefix)
+        .map_or(floor, |f| f.start.min(floor).max(0));
+    let available_end = tail.clone().map(|f| f.end).max().unwrap_or(floor);
+    let durable_stop = producer
+        .requested_recording_stop(successor.media)?
+        .into_iter()
+        .chain(requested_stop)
+        .min();
+    let end = durable_stop
+        .unwrap_or_else(|| {
+            current.as_ref().filter(|r| !r.unknown_end).map_or_else(
+                || {
+                    current
+                        .as_ref()
+                        .map_or(available_end, |r| r.selected.end.max(available_end))
+                },
+                |r| r.selected.end,
+            )
+        })
+        .max(floor);
+    let end = producer.successor_endpoint(successor.media, end, durable_stop, cancelled)?;
+    let mut seen: std::collections::HashSet<_> = current
+        .iter()
+        .flat_map(|r| r.fragments.iter().map(Fragment::key))
+        .collect();
+    let header = (ends.1 == 0).then(|| layout.header(floor, floor, replay.audio_expected));
+
+    let mut source_end = ends.0;
+    let mut journal_end = ends.1 + header.as_ref().map_or(0, |h| h.len() as u64);
+    let mut batch = Vec::new();
+    // The limit counts journal entries, including any repeated units already
+    // committed locally. Accounting relief can grow bytes, but not this limit.
+    let mut slots = layout
+        .fragment_limit
+        .saturating_sub(current.as_ref().map_or(0, |replay| replay.fragments.len()));
+    let mut more = false;
+    let mut fragment_limit_reached = false;
+    for fragment in tail.filter(|f| f.start < end) {
+        if seen.contains(&fragment.key()) {
+            continue;
+        }
+        if slots == 0 {
+            fragment_limit_reached = true;
+            break;
+        }
+        // Each turn copies at most one maximum-size GOP or 8 MiB of
+        // smaller units. Checkpoints make the next turn idempotent.
+        if !batch.is_empty() && source_end + fragment.bytes - ends.0 > 8 * 1024 * 1024 {
+            more = true;
+            break;
+        }
+        seen.insert(fragment.key());
+        slots -= 1;
+        let intent = fragment.rebase_intent(source_end);
+        let commit = format!("commit {source_end}\n");
+        journal_end += (intent.len() + commit.len()) as u64;
+        source_end += fragment.bytes;
+        batch.push((fragment, intent, commit));
+    }
+    if header.is_some() || !batch.is_empty() || current.as_ref().is_some_and(|r| r.unknown_end) {
+        let mut grant = producer.open_checked_rollover_append(
+            successor.media,
+            ends,
+            (source_end, journal_end),
+            Some(&progress.successor),
+            cancelled,
+        )?;
+        parent
+            .as_ref()
+            .expect("retained stage fence")
+            .revalidate_rollover_proof(&progress.parent, !state.no_prefix)?;
+        if let Some(header) = header {
+            check_replay(cancelled)?;
+            let (_, _, journal) = grant.files();
+            journal
+                .write_all(header.as_bytes())
+                .map_err(MediaError::from)?;
+            journal.sync_all().map_err(MediaError::from)?;
+            grant.commit_prefixes()?;
+        }
+        let mut buffer = [0; 64 * 1024];
+        let mut committed = Vec::new();
+        let mut offset = ends.0;
+        for (fragment, intent, commit) in batch {
+            // Finish a fragment and its checkpoint together before honoring shutdown.
+            check_replay(cancelled)?;
+            let (source, _, journal) = grant.files();
+            let loss = write_fragment(
+                journal,
+                source,
+                &intent,
+                &commit,
+                |output| {
+                    let mut copied = 0;
+                    while copied < fragment.bytes {
+                        let len = (fragment.bytes - copied).min(buffer.len() as u64) as usize;
+                        replay
+                            .media
+                            .read_exact_at(&mut buffer[..len], fragment.offset + copied)
+                            .map_err(|_| StageLossReason::Read)?;
+                        output
+                            .write_all(&buffer[..len])
+                            .map_err(|_| StageLossReason::Write)?;
+                        copied += len as u64;
+                    }
+                    Ok(())
+                },
+                |journal| journal.sync_all(),
+            )
+            .map_err(|_| MediaError::File)?;
+            if loss.is_some() {
+                return Err(MediaError::File.into());
+            }
+            grant.commit_prefixes()?;
+            committed.push(Fragment {
+                offset,
+                ..fragment.clone()
+            });
+            offset += fragment.bytes;
+        }
+        // The persisted endpoint survives a crash while the seal is replaced.
+        check_replay(cancelled)?;
+        grant.seal_handoff(format!("end {end}\n").as_bytes())?;
+        let version = grant.remember_checkpoint(&mut progress.successor)?;
+        if let Some(replay) = progress.successor_journal.replay.as_mut() {
+            replay.fragments.extend(committed);
+            replay
+                .fragments
+                .sort_unstable_by_key(|fragment| (fragment.start, fragment.offset));
+            replay.selected.end = end;
+            replay.unknown_end = false;
+            progress.successor_journal.version = Some(version);
+        }
+    }
+    if more {
+        progress.pending_scan = true;
+        return Ok(HandoffProgress::More);
+    }
+    // Preserve the reporting endpoint without imposing a stop on later parts.
+    producer.rollover_transferred_checked(
+        id,
+        Some(inherited_start),
+        fragment_limit_reached.then_some(end),
+        cancelled,
+    )?;
+    drop(parent);
+    producer.finish_rollover_checked(id, now_ms, cancelled)?;
+    Ok(HandoffProgress::Advanced)
+}
+
+fn settle_unusable_tail(
+    producer: &MediaProducer<'_>,
+    id: MediaId,
+    now_ms: i64,
+    cancelled: &impl Fn() -> bool,
+) -> Result<HandoffProgress, ArchivePublicationError> {
+    producer.rollover_transferred_checked(id, None, None, cancelled)?;
+    producer.finish_rollover_checked(id, now_ms, cancelled)?;
+    Ok(HandoffProgress::Advanced)
+}
+
+fn scan_turn<T>(
+    result: Result<T, ArchivePublicationError>,
+    pending: &mut bool,
+) -> Result<T, ArchivePublicationError> {
+    if matches!(
+        result,
+        Err(ArchivePublicationError::Storage(MediaError::State(
+            crate::storage::StorageError::Busy
+        )))
+    ) {
+        *pending = true;
+    }
+    result
+}
+
+pub(crate) fn resolve_archive(
+    handoff: Handoff<'_>,
+    cap: i64,
+    closed_ms: i64,
+) -> Result<ArchivePublication, ArchivePublicationError> {
+    Ok(
+        match publish_archive_part(handoff.producer(), handoff, cap, closed_ms, 0, None)? {
+            ArchiveServicePublication::Accepted {
+                playable_ns, ready, ..
+            } => ArchivePublication::Accepted { playable_ns, ready },
+            _ => ArchivePublication::NoPlayablePrefix,
+        },
+    )
 }
 
 fn check_replay(cancelled: &impl Fn() -> bool) -> Result<(), MediaError> {
@@ -1126,10 +2239,15 @@ fn earlier_cut(written: Option<i64>, earlier: Option<i64>) -> Option<i64> {
         .map(|(written, earlier)| written.min(earlier))
 }
 
-fn archive_accepted(outcome: &ValidatedOutput, ready: bool) -> ArchivePublication {
-    ArchivePublication::Accepted {
+fn archive_accepted(
+    outcome: &ValidatedOutput,
+    ready: bool,
+    gaps: Option<ArchiveCoverage>,
+) -> ArchiveServicePublication {
+    ArchiveServicePublication::Accepted {
         playable_ns: outcome.start_ns..outcome.end_ns,
         ready,
+        gaps,
     }
 }
 
@@ -1564,6 +2682,175 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn rollover_recomputes_cap_after_inheriting_video_and_aac_lead() {
+        let gop = |start| Fragment {
+            offset: start as u64,
+            bytes: 1,
+            generation: 1,
+            start,
+            end: start + SECOND,
+            coverage: start..start + SECOND,
+            format: Format::Video {
+                width: 160,
+                height: 90,
+                fps: 1,
+                frames: 1,
+            },
+        };
+        let window = 2 * SECOND..6 * SECOND;
+        let mut units = vec![gop(3 * SECOND), gop(4 * SECOND), gop(5 * SECOND)];
+        let cap = 3 * SECOND;
+        assert_eq!(
+            mp4::Selection::archive(&units, &window, cap, window.end)
+                .unwrap()
+                .cut_ns,
+            window.end
+        );
+        let lead = 2 * SECOND - 10_000_000;
+        units.insert(0, gop(2 * SECOND));
+        units.insert(
+            0,
+            Fragment {
+                offset: 0,
+                bytes: 1,
+                generation: 1,
+                start: lead,
+                end: lead + 21_333_333,
+                coverage: lead..lead + 21_333_333,
+                format: Format::Audio {
+                    rate: 48000,
+                    priming: 0,
+                    padding: 0,
+                },
+            },
+        );
+        let after_prepend = mp4::Selection::archive(&units, &window, cap, window.end).unwrap();
+        assert_eq!(after_prepend.start_ns, lead);
+        assert_eq!(after_prepend.cut_ns, 4 * SECOND);
+        let earlier = after_prepend.earlier_cut().unwrap();
+        let retried = mp4::Selection::archive(&units, &window, cap, earlier).unwrap();
+        assert_eq!(retried.start_ns, lead);
+        assert_eq!(retried.cut_ns, 3 * SECOND);
+        assert!(retried.end_ns - retried.start_ns <= cap);
+    }
+
+    #[test]
+    fn rollover_journal_scans_in_turns_and_discards_changed_progress() {
+        let directory = test_directory();
+        let reservation = test_reservation(directory.clone());
+        let mut layout = reservation.layout();
+        layout.fragment_limit = 4096;
+        let path = directory.join("journal");
+        let mut journal = layout.header(0, 0, false);
+        for offset in 0..2050 {
+            use std::fmt::Write as _;
+            let start = offset * SECOND;
+            writeln!(
+                journal,
+                "intent {offset} 1 1 {start} {start} {SECOND} 0 0 h264-idr 160 90 1 1"
+            )
+            .unwrap();
+            writeln!(journal, "commit {offset}").unwrap();
+        }
+        fs::write(&path, &journal).unwrap();
+        let inputs = || HandoffInputs {
+            source: File::open("/dev/null").unwrap(),
+            journal: File::open(&path).unwrap(),
+            source_end: 2050,
+            journal_end: journal.len() as u64,
+            seal: None,
+        };
+        let mut progress = JournalProgress::default();
+        assert!(matches!(
+            progress.read(inputs(), &layout, &|| false),
+            Err(ArchivePublicationError::Storage(MediaError::State(
+                crate::storage::StorageError::Busy
+            )))
+        ));
+        assert_eq!(progress.scan.as_ref().unwrap().fragments.len(), 2048);
+        fs::write(&path, &journal).unwrap();
+        assert!(progress.read(inputs(), &layout, &|| false).is_err());
+        let recovered = progress.read(inputs(), &layout, &|| false).unwrap();
+        assert_eq!(recovered.fragments.len(), 2050);
+        assert_eq!(recovered.selected.end, 2050 * SECOND);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn rollover_coverage_defers_only_the_crossing_packet_and_settles_exact_samples() {
+        let mut report = ArchiveCoverage {
+            audio_expected: true,
+            selected_ns: 800..1000,
+            missing_video_ns: Vec::new(),
+            missing_audio_ns: Vec::from(std::slice::from_ref(&(920..1000))),
+            deferred_audio_ns: Vec::new(),
+            published_audio_ns: Vec::new(),
+        };
+        report.defer_audio(1000, 64);
+        assert_eq!(report.missing_audio_ns, std::slice::from_ref(&(920..936)));
+        assert_eq!(report.deferred_audio_ns, std::slice::from_ref(&(936..1000)));
+        let mut unavailable = report.clone();
+        unavailable.settle_audio(&[]);
+        assert_eq!(
+            unavailable.missing_audio_ns,
+            std::slice::from_ref(&(920..1000))
+        );
+        report.settle_audio(std::slice::from_ref(&(980..1044)));
+        assert_eq!(report.missing_audio_ns, std::slice::from_ref(&(920..980)));
+        assert!(report.deferred_audio_ns.is_empty());
+    }
+
+    #[test]
+    fn rollover_coverage_measures_loss_from_the_resume_floor() {
+        let gop = |start| Fragment {
+            offset: start as u64,
+            bytes: 1,
+            generation: 1,
+            start,
+            end: start + SECOND,
+            coverage: start..start + SECOND,
+            format: Format::Video {
+                width: 160,
+                height: 90,
+                fps: 1,
+                frames: 1,
+            },
+        };
+        let mut replay = Replay {
+            selected: SECOND..3 * SECOND,
+            audio_expected: true,
+            fragments: vec![gop(2 * SECOND)],
+            interrupted: None,
+            staging_loss: None,
+            unknown_end: false,
+            media: File::open("/dev/null").unwrap(),
+            staging_free: 0,
+        };
+        let select = |r: &Replay| {
+            let selection =
+                mp4::Selection::archive(&r.fragments, &r.selected, 2 * SECOND, r.selected.end);
+            coverage(r, selection.as_ref(), r.selected.end)
+        };
+        let missing = select(&replay);
+        assert_eq!(
+            missing.missing_video_ns,
+            std::slice::from_ref(&(SECOND..2 * SECOND))
+        );
+        assert_eq!(
+            missing.missing_audio_ns,
+            std::slice::from_ref(&(SECOND..3 * SECOND))
+        );
+        // A checked recovered unit fills precisely the range absent from live history.
+        replay.fragments.insert(0, gop(SECOND));
+        assert!(select(&replay).missing_video_ns.is_empty());
+        assert_eq!(
+            coverage(&replay, None, replay.selected.end).missing_video_ns,
+            std::slice::from_ref(&(SECOND..3 * SECOND))
+        );
+    }
+
     use crate::recording::staging::SEAL_ALLOWANCE;
 
     #[test]

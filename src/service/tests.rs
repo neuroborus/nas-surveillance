@@ -13,6 +13,12 @@ use crate::camera::{
 use crate::storage::EventPart;
 
 const WAIT: Duration = Duration::from_secs(3);
+thread_local! {
+    pub(super) static COORDINATOR_START_GATE: std::cell::Cell<Option<Receiver<()>>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
 const ALICE: ControlOrigin = ControlOrigin {
     actor: Some(crate::orchestrator::ActorId(1001)),
     route: Some(RouteId(2001)),
@@ -27,15 +33,20 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!(
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        loop {
+            let root = target.join(format!(
                 "service-test-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed),
             ));
-        fs::create_dir_all(&root).unwrap();
-        Self(root)
+            match fs::create_dir(&root) {
+                Ok(()) => return Self(root),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create service fixture: {error}"),
+            }
+        }
     }
 
     fn settings(&self) -> Settings {
@@ -81,6 +92,20 @@ impl Fixture {
     }
 
     fn archive_settings_with_routes(&self, audio: bool, routes: &str) -> Settings {
+        self.archive_settings_with_routes_and_bounds(audio, routes, 12, 1)
+    }
+
+    fn archive_settings_with_bounds(&self, audio: bool, cap: u32, slots: u32) -> Settings {
+        self.archive_settings_with_routes_and_bounds(audio, "2001, 2002", cap, slots)
+    }
+
+    fn archive_settings_with_routes_and_bounds(
+        &self,
+        audio: bool,
+        routes: &str,
+        cap: u32,
+        slots: u32,
+    ) -> Settings {
         Settings::parse(
             &self
                 .settings_text(routes, 120)
@@ -88,7 +113,11 @@ impl Fixture {
                     "min_archive_free_bytes = 10000000000",
                     "min_archive_free_bytes = 1",
                 )
-                .replace("max_recording_seconds = 3600", "max_recording_seconds = 12")
+                .replace(
+                    "max_recording_seconds = 3600",
+                    &format!("max_recording_seconds = {cap}"),
+                )
+                .replace("pending_parts = 1", &format!("pending_parts = {slots}"))
                 .replace("quiet_seconds = 10", "quiet_seconds = 1")
                 .replace("width = 1920", "width = 320")
                 .replace("height = 1080", "height = 180")
@@ -108,7 +137,9 @@ impl Fixture {
     }
 
     fn connect(&self) -> Connection {
-        Connection::open(self.0.join("state/surveillance.db")).unwrap()
+        let db = Connection::open(self.0.join("state/surveillance.db")).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        db
     }
 }
 
@@ -118,6 +149,7 @@ impl Drop for Fixture {
     }
 }
 
+#[track_caller]
 fn eventually<T>(inspect: impl FnMut() -> Option<T>) -> T {
     eventually_within(WAIT, inspect)
 }
@@ -194,6 +226,8 @@ struct SourceState {
     manual_units: VecDeque<MediaLease>,
     empty_unit_gate: Option<Receiver<()>>,
     first_video_ns: Option<i64>,
+    latest_video_end_ns: Option<i64>,
+    captured_aac: Option<Vec<(i64, String)>>,
     stop_failures: usize,
 }
 
@@ -222,6 +256,8 @@ impl TestSource {
                 manual_units: VecDeque::new(),
                 empty_unit_gate: None,
                 first_video_ns: None,
+                latest_video_end_ns: None,
+                captured_aac: None,
                 stop_failures: 0,
             })),
             effects,
@@ -1343,10 +1379,11 @@ fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fai
             )
             .unwrap(),
             last_event: None,
-            archive_ingress: false,
             admission: None,
+            archive: None,
             media: None,
             retry: None,
+            retry_rollover_stop: None,
             recording: RecordingStatus::Idle,
             recording_start: None,
             publication_in_flight: false,
@@ -1667,13 +1704,36 @@ impl SourceSession for GeneratedSource {
 
     fn take_unit(&self) -> Option<MediaLease> {
         let unit = self.capture.take_unit()?;
-        if unit.info().codec.source() == Source::Camera {
-            self.detector
-                .state
-                .lock()
-                .unwrap()
+        let info = unit.info();
+        if info.codec.source() == Source::Camera {
+            let mut state = self.detector.state.lock().unwrap();
+            state
                 .first_video_ns
-                .get_or_insert(unit.info().timing.presentation_ns);
+                .get_or_insert(info.timing.presentation_ns);
+            state.latest_video_end_ns = Some(
+                info.timing.presentation_ns + recording::capture_ns(info.timing.playable_duration),
+            );
+        }
+        if let crate::camera::Codec::AacLc {
+            priming: 0,
+            padding: 0,
+            ..
+        } = info.codec
+            && let Some(trace) = &mut self.detector.state.lock().unwrap().captured_aac
+        {
+            use sha2::{Digest, Sha256};
+            let mut bytes = vec![0; info.bytes as usize];
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let read = unit.read_at(offset as u64, &mut bytes[offset..]).unwrap();
+                assert_ne!(read, 0);
+                offset += read;
+            }
+            let header = if bytes[1] & 1 == 1 { 7 } else { 9 };
+            trace.push((
+                info.timing.presentation_ns,
+                format!("{:x}", Sha256::digest(&bytes[header..])),
+            ));
         }
         self.detector.effects.add(match unit.info().codec.source() {
             Source::Camera => "capture-video",
@@ -1718,6 +1778,7 @@ fn shutdown_reaps_generated_capture_during_a_blocked_recording_start() {
 }
 
 fn shutdown_during_blocked_recorder(block_seal: bool) {
+    let _capture = real_time_archive_fixture();
     let fixture = Fixture::new();
     let effects = Effects::default();
     let detector = TestSource::new(effects.clone(), None);
@@ -3487,9 +3548,9 @@ fn archive_snapshot_completes_with_full_recorder_ingress_during_seal() {
         manual_result(ticket, ALICE),
         Ok(ManualReply::Captured(_))
     ));
-    assert_eq!(transport.state().recording, RecordingStatus::Sealing);
-    release.send(()).unwrap();
     transport.actual(ActualState::Armed);
+    assert_eq!(transport.state().recording, RecordingStatus::Idle);
+    release.send(()).unwrap();
     service.shutdown().unwrap();
 }
 
@@ -5560,6 +5621,15 @@ mod telegram {
     }
 }
 
+// Keep real-time capture and writeback deadlines independent of other
+// FFmpeg archive fixtures running in this test process.
+fn real_time_archive_fixture() -> std::sync::MutexGuard<'static, ()> {
+    static CAPTURE: Mutex<()> = Mutex::new(());
+    CAPTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 const ARCHIVE_WAIT: Duration = Duration::from_secs(45);
 
 #[track_caller]
@@ -5575,10 +5645,18 @@ fn archived_fixture_service(
     store: Arc<Mutex<MediaStorage>>,
     detector: TestSource,
 ) -> Service {
+    archived_fixture_with_input(settings, store, detector, SyntheticInput::default())
+}
+
+fn archived_fixture_with_input(
+    settings: Settings,
+    store: Arc<Mutex<MediaStorage>>,
+    detector: TestSource,
+    input: SyntheticInput,
+) -> Service {
     Service::with_archive_source(settings, store, move |capture, mode, cancelled| {
         assert!(matches!(mode, SourceMode::Surveillance));
-        let capture = capture
-            .start_synthetic_surveillance(SyntheticInput::default(), Arc::clone(cancelled))?;
+        let capture = capture.start_synthetic_surveillance(input, Arc::clone(cancelled))?;
         detector.effects.add("archive-open");
         Ok(Box::new(GeneratedSource {
             capture,
@@ -5638,6 +5716,2020 @@ fn archived_file(fixture: &Fixture, part: i64, audio: bool) {
     );
 }
 
+#[track_caller]
+fn archive_query<T>(mut query: impl FnMut() -> rusqlite::Result<T>) -> T {
+    eventually_within(ARCHIVE_WAIT, || match query() {
+        Ok(value) => Some(value),
+        Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::DatabaseBusy =>
+        {
+            None
+        }
+        Err(error) => panic!("archive fixture query failed: {error}"),
+    })
+}
+
+fn archive_activity(detector: &TestSource, effects: &Effects, second: usize) -> u64 {
+    eventually_within(ARCHIVE_WAIT, || {
+        (effects.count("capture-video") >= second).then_some(())
+    });
+    let start = second as u64 * 1000;
+    detector.gray(start, 1, 200, true);
+    detector.gray(start + 400, 1, 40, true);
+    start + 400
+}
+
+fn archive_rollover_state(db: &Connection) -> Vec<String> {
+    archive_query(|| {
+        db.prepare(
+            "SELECT printf('part %d %s, checkpoint %d, stop %s, cut %s, successor %s, pinned %d, coverage %s',
+                           m.part, m.phase, m.replay_source_bytes, m.recording_stop_ns, r.cut_ns,
+                           r.successor, r.pinned, CAST(o.capture_coverage AS TEXT))
+             FROM media m LEFT JOIN recording_rollovers r ON r.parent = m.id
+             LEFT JOIN recording_outcomes o ON o.media = m.id ORDER BY m.id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect()
+    })
+}
+
+fn archive_checkpoint_journal(fixture: &Fixture, db: &Connection, part: i64) -> Option<String> {
+    use std::io::Read;
+
+    let (id, bytes): (i64, u64) = db
+        .query_row(
+            "SELECT id, replay_journal_bytes FROM media WHERE part = ? AND replay_journal_bytes > 0",
+            [part],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    let mut journal = String::new();
+    let size = fs::File::open(fixture.0.join(format!("recordings/media-{id}.journal")))
+        .ok()?
+        .take(bytes)
+        .read_to_string(&mut journal)
+        .ok()?;
+    (size as u64 == bytes).then_some(journal)
+}
+
+fn archive_packets(fixture: &Fixture, part: i64, stream: &str) -> Vec<std::ops::Range<i64>> {
+    let path = fixture
+        .0
+        .join("recordings")
+        .join(format!("part-{part}.mp4"));
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            stream,
+            "-show_entries",
+            "packet=pts_time,duration_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let text = std::str::from_utf8(&probe.stdout).unwrap();
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',');
+            let nanos = |value: &str| {
+                value
+                    .parse::<f64>()
+                    .ok()
+                    .map(|t| (t * 1.0e9).round() as i64)
+            };
+            let start = nanos(fields.next()?)?;
+            let duration = nanos(fields.next()?)?;
+            Some(start..start + duration)
+        })
+        .collect()
+}
+
+fn archive_packet_span(fixture: &Fixture, part: i64, stream: &str) -> (i64, i64) {
+    let packets = archive_packets(fixture, part, stream);
+    (
+        packets
+            .iter()
+            .map(|packet| packet.start)
+            .min()
+            .expect("decoded track packets"),
+        packets
+            .iter()
+            .map(|packet| packet.end)
+            .max()
+            .expect("decoded track packets"),
+    )
+}
+
+fn check_archive_markers(
+    fixture: &Fixture,
+    part: i64,
+    origin: i64,
+    captured_aac: &[(i64, String)],
+    owned: &mut std::collections::HashSet<i64>,
+) {
+    let path = fixture
+        .0
+        .join("recordings")
+        .join(format!("part-{part}.mp4"));
+    let output = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_packets",
+            "-show_data_hash",
+            "sha256",
+            "-show_entries",
+            "packet=pts_time,data_hash",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mut count = 0;
+    for line in std::str::from_utf8(&output.stdout).unwrap().lines() {
+        let (pts, hash) = line.split_once(',').unwrap();
+        let at = origin + (pts.parse::<f64>().unwrap() * 1.0e9).round() as i64;
+        let (source, _) = captured_aac
+            .iter()
+            .find(|(source, digest)| {
+                source.abs_diff(at) <= 25_000 && hash.strip_prefix("SHA256:") == Some(digest)
+            })
+            .unwrap_or_else(|| panic!("no captured AAC packet matches part {part} at {at}"));
+        assert!(owned.insert(*source), "AAC packet owned twice at {source}");
+        count += 1;
+    }
+    assert!(count > 0);
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:v:0",
+            "-vf",
+            "scale=1:1,format=gray",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let packets = archive_packets(fixture, part, "v:0");
+    assert_eq!(output.stdout.len(), packets.len());
+    let marks: Vec<_> = packets
+        .iter()
+        .zip(output.stdout)
+        .filter_map(|(pkt, shade)| {
+            (shade > 200).then_some((origin + pkt.start).rem_euclid(1_000_000_000))
+        })
+        .collect();
+    assert!(!marks.is_empty());
+    assert!(
+        marks
+            .iter()
+            .all(|phase| *phase < 350_000_000 || *phase > 900_000_000),
+        "{marks:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_keeps_capture_and_manual_requests_live_during_seal() {
+    let _capture = real_time_archive_fixture();
+    for slots in [1, 2] {
+        let fixture = Fixture::new();
+        let cap_seconds = 5;
+        let settings = fixture.archive_settings_with_bounds(true, cap_seconds, slots);
+        let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+        let effects = Effects::default();
+        let detector = TestSource::new(effects.clone(), None);
+        detector.state.lock().unwrap().captured_aac = Some(Vec::new());
+        let service = archived_fixture_service(settings, Arc::clone(&store), detector.clone());
+        let transport = Transport(service.control());
+        transport.intent(Command::Arm, DesiredState::Armed);
+        effects.wait("archive-open");
+        detector.gray(0, 1, 0, true);
+        transport.actual(ActualState::Armed);
+        detector.trigger(400, 1, 160);
+        transport.actual(ActualState::Recording);
+
+        let (entered, waiting) = mpsc::channel();
+        let (proceed, release) = mpsc::channel();
+        store.lock().unwrap().stall_next_seal(move || {
+            entered.send(()).unwrap();
+            let _ = release.recv_timeout(ARCHIVE_WAIT);
+        });
+
+        let db = fixture.connect();
+        let parts = || {
+            archive_query(|| {
+                db.query_row("SELECT count(*) FROM event_parts", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+        };
+        let latest_commit = || {
+            archive_query(|| {
+                db.query_row(
+                    "SELECT coalesce(max(replay_source_bytes), 0) FROM media WHERE part > 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+        };
+        // The one-slot case must outlast the capture lookahead and history
+        // window even when the real-time fixture runs without contention.
+        let stalled_through = if slots == 1 { 20 } else { 7 };
+        for second in 1..=stalled_through {
+            archive_activity(&detector, &effects, second);
+        }
+        let mut last_sample = stalled_through as u64 * 1000 + 400;
+        waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+        let ticket = manual_ticket(
+            &transport,
+            ALICE,
+            ManualCommand::Capture(ManualKind::Snapshot),
+        );
+        assert!(matches!(
+            manual_result(ticket, ALICE),
+            Ok(ManualReply::Captured(_))
+        ));
+        if slots == 1 {
+            assert_eq!(parts(), 1);
+            store.lock().unwrap().force_next_archive_probe_cut();
+        } else {
+            assert_eq!(parts(), 2);
+            eventually_within(ARCHIVE_WAIT, || (latest_commit() > 0).then_some(()));
+        }
+        proceed.send(()).unwrap();
+
+        // An audio-only checkpoint can precede the first post-eviction GOP.
+        // Keep the detector moving until a camera GOP well past the initial
+        // cap and the earlier probe cut is durable too.
+        let late_video_ns = i64::from(cap_seconds) * 2_000_000_000;
+        let successor_has_live_video = || {
+            [2, 3].into_iter().any(|part| {
+                archive_checkpoint_journal(&fixture, &db, part).is_some_and(|journal| {
+                    journal.lines().any(|line| {
+                        line.contains(" h264-idr ")
+                            && line
+                                .split_ascii_whitespace()
+                                .nth(4)
+                                .and_then(|start| start.parse::<i64>().ok())
+                                .is_some_and(|start| start >= late_video_ns)
+                    })
+                })
+            }) || archive_query(|| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media WHERE part > 2 AND phase = 'ready')",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+        };
+        let successor_has_expected_media = || {
+            if slots == 1 {
+                successor_has_live_video()
+            } else {
+                latest_commit() > 0
+            }
+        };
+        let mut successor_committed = false;
+        for second in stalled_through + 1..=stalled_through + 20 {
+            last_sample = archive_activity(&detector, &effects, second);
+            if second >= stalled_through + 3 && successor_has_expected_media() {
+                successor_committed = true;
+                break;
+            }
+        }
+        let deadline = Instant::now() + ARCHIVE_WAIT;
+        while !successor_committed && Instant::now() < deadline {
+            thread::sleep(POLL);
+            successor_committed = successor_has_expected_media();
+        }
+        assert!(
+            successor_committed,
+            "slots {slots}, parts {}, committed {}, state {:?}, notices {:?}, media {:?}",
+            parts(),
+            latest_commit(),
+            transport.state(),
+            transport.notices(),
+            db.prepare(
+                "SELECT phase, replay_source_bytes, handoff_pending, handoff_failed, seal_bytes,
+                        handoff_closed_ms, m.output_generation, r.floor_ns, r.successor
+                 FROM media m LEFT JOIN recording_rollovers r ON r.parent = m.id"
+            )
+            .unwrap()
+            .query_map([], |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+            )))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        );
+        detector.gray(last_sample + 400, 1, 40, true);
+        detector.gray(last_sample + 1100, 1, 40, true);
+        eventually_within(ARCHIVE_WAIT, || {
+            (transport.state().lifecycle.actual == ActualState::Armed).then_some(())
+        });
+        let mut ready = db
+            .prepare(
+                "SELECT p.id, p.incident_id, o.start_ns, o.end_ns
+             FROM event_parts p JOIN media m ON m.part = p.id
+             JOIN recording_outcomes o ON o.media = m.id WHERE m.phase = 'ready'
+             ORDER BY p.id LIMIT 2",
+            )
+            .unwrap();
+        let publication_deadline = Instant::now() + ARCHIVE_WAIT;
+        let adjacent = eventually_within(ARCHIVE_WAIT + Duration::from_secs(1), || {
+            let rows = archive_query(|| {
+                ready
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            assert!(
+                rows.len() == 2 || Instant::now() < publication_deadline,
+                "slots {slots}, ready {rows:?}, media {:?}, state {:?}, notices {:?}",
+                db.prepare(
+                    "SELECT m.id, m.phase, m.replay_source_bytes, m.recording_stop_ns,
+                                   r.cut_ns, r.floor_ns, r.successor, r.pinned, r.transferred
+                            FROM media m LEFT JOIN recording_rollovers r ON r.parent = m.id"
+                )
+                .unwrap()
+                .query_map([], |r| Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                )))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+                transport.state(),
+                transport.notices(),
+            );
+            (rows.len() == 2).then_some(rows)
+        });
+        let (first, next) = (adjacent[0], adjacent[1]);
+        assert_eq!(first.1, next.1);
+        for (part, _, start, end) in adjacent {
+            assert!(end - start <= 5_000_000_000);
+            archived_file(&fixture, part, true);
+        }
+        let mut owned = std::collections::HashSet::new();
+        let captured = detector.state.lock().unwrap().captured_aac.clone().unwrap();
+        check_archive_markers(&fixture, first.0, first.2, &captured, &mut owned);
+        check_archive_markers(&fixture, next.0, next.2, &captured, &mut owned);
+        for stream in ["v:0", "a:0"] {
+            let previous_end = first.2 + archive_packet_span(&fixture, first.0, stream).1;
+            let successor_start = next.2 + archive_packet_span(&fixture, next.0, stream).0;
+            assert!(previous_end <= successor_start + 25_000);
+            if slots == 2 {
+                assert!(successor_start - previous_end <= 25_000);
+            }
+        }
+        let (floor, tentative, report) = archive_query(|| {
+            db.query_row(
+                "SELECT r.floor_ns, r.cut_ns, o.capture_coverage FROM recording_rollovers r
+             JOIN media m ON m.id = r.successor JOIN recording_outcomes o ON o.media = m.id
+             WHERE m.part = ?",
+                [next.0],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+        });
+        let coverage: crate::recording::ArchiveCoverage = serde_json::from_slice(&report).unwrap();
+        assert_eq!(coverage.selected_ns.start, floor);
+        if slots == 1 {
+            assert!(tentative - floor >= 500_000_000);
+            let video_start = next.2 + archive_packet_span(&fixture, next.0, "v:0").0;
+            assert!(
+                video_start.abs_diff(floor) <= 25_000,
+                "retained GOP must fill the resume floor"
+            );
+            // The recovered GOP can move the cap ahead of all remaining live
+            // footage. In that case the measured gap belongs to the final drain.
+            let (part, origin, report) = if coverage
+                .missing_video_ns
+                .iter()
+                .any(|range| range.end - range.start >= 500_000_000)
+            {
+                (next.0, next.2, coverage)
+            } else {
+                let deadline = Instant::now() + ARCHIVE_WAIT;
+                let (part, origin, bytes) =
+                    eventually_within(ARCHIVE_WAIT + Duration::from_secs(1), || {
+                        let row = db
+                            .query_row(
+                                "SELECT m.part, o.start_ns, o.capture_coverage FROM media m
+                         JOIN event_parts p ON p.id = m.part
+                         JOIN recording_outcomes o ON o.media = m.id
+                         WHERE m.phase = 'ready' AND m.part > ?1 AND p.incident_id = ?2
+                         ORDER BY m.part LIMIT 1",
+                                (next.0, next.1),
+                                |r| {
+                                    Ok((
+                                        r.get::<_, i64>(0)?,
+                                        r.get::<_, i64>(1)?,
+                                        r.get::<_, Vec<u8>>(2)?,
+                                    ))
+                                },
+                            )
+                            .ok();
+                        assert!(
+                            row.is_some() || Instant::now() < deadline,
+                            "gap state: {:?}, coverage: {coverage:?}, status: {:?}, notices: {:?}",
+                            archive_rollover_state(&db),
+                            transport.state(),
+                            transport.notices()
+                        );
+                        row
+                    });
+                (part, origin, serde_json::from_slice(&bytes).unwrap())
+            };
+            let mut expected_from = report.selected_ns.start;
+            let mut expected = None;
+            let mut packets = archive_packets(&fixture, part, "v:0");
+            packets.sort_by_key(|packet| packet.start);
+            for packet in packets {
+                let start = origin + packet.start;
+                if start - expected_from >= 500_000_000 {
+                    expected = Some(expected_from..start);
+                    break;
+                }
+                expected_from = expected_from.max(origin + packet.end);
+            }
+            let expected = expected
+                .or_else(|| {
+                    (report.selected_ns.end - expected_from >= 500_000_000)
+                        .then_some(expected_from..report.selected_ns.end)
+                })
+                .expect("evicted capture-clock coverage");
+            let lost = report
+                .missing_video_ns
+                .iter()
+                .find(|range| range.end - range.start >= 500_000_000)
+                .expect("evicted GOP range");
+            assert!(lost.start.abs_diff(expected.start) <= 25_000);
+            assert!(lost.end.abs_diff(expected.end) <= 25_000);
+        }
+        service.shutdown().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_retries_accepted_install_on_the_open_store() {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_bounds(false, 5, 1);
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let (failed, install_failure) = mpsc::channel();
+    let failure_db = fixture.connect();
+    store.force_next_archive_probe_cut();
+    store.fail_next_rollover_install = Some(Box::new(move || {
+        let accepted = archive_query(|| {
+            failure_db.query_row(
+                "SELECT m.id, m.part, r.floor_ns FROM media m
+                 JOIN recording_rollovers r ON r.parent = m.id WHERE m.phase = 'publishing'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+        });
+        failed.send(accepted).unwrap();
+    }));
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let service = archived_fixture_service(settings, Arc::new(Mutex::new(store)), detector.clone());
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(400, 1, 160);
+    for second in 1..=7 {
+        archive_activity(&detector, &effects, second);
+    }
+    let (media, part, floor) = install_failure.recv_timeout(ARCHIVE_WAIT).unwrap();
+    let db = fixture.connect();
+    let successor_ready = || {
+        db.query_row(
+            "SELECT r.floor_ns FROM recording_rollovers r JOIN media m ON m.id = r.parent
+             JOIN media n ON n.id = r.successor JOIN event_parts p ON p.id = m.part
+             JOIN event_parts q ON q.id = n.part AND q.incident_id = p.incident_id
+             WHERE m.id = ?1 AND m.part = ?2 AND m.phase = 'ready' AND n.replay_source_bytes > 0",
+            (media, part),
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    for second in 8..=15 {
+        archive_activity(&detector, &effects, second);
+        if successor_ready().is_ok() {
+            break;
+        }
+    }
+    assert_eq!(
+        eventually_within(ARCHIVE_WAIT, || successor_ready().ok()),
+        floor
+    );
+    archived_file(&fixture, part, false);
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_reopens_after_final_name_conflict_or_loss() {
+    let _capture = real_time_archive_fixture();
+    for foreign_install in [true, false] {
+        let fixture = Fixture::new();
+        let settings = || fixture.archive_settings_with_bounds(false, 5, 2);
+        let mut store = MediaStorage::open(&settings()).unwrap();
+        store.force_next_archive_probe_cut();
+        let original = fixture.0.join("recordings/part-1.mp4");
+        let (entered, wait) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let stall = Box::new({
+            let original = original.clone();
+            move || {
+                if foreign_install {
+                    fs::write(&original, b"foreign").unwrap();
+                }
+                entered.send(()).unwrap();
+                let _ = stalled.recv_timeout(ARCHIVE_WAIT);
+            }
+        });
+        if foreign_install {
+            store.fail_next_rollover_install = Some(stall);
+        } else {
+            store.stall_rollover_install_check = Some(stall);
+        }
+        let effects = Effects::default();
+        let detector = TestSource::new(effects.clone(), None);
+        let service =
+            archived_fixture_service(settings(), Arc::new(Mutex::new(store)), detector.clone());
+        let transport = Transport(service.control());
+        transport.intent(Command::Arm, DesiredState::Armed);
+        effects.wait("archive-open");
+        detector.gray(0, 1, 0, true);
+        transport.actual(ActualState::Armed);
+        detector.trigger(400, 1, 160);
+        for second in 1..=8 {
+            archive_activity(&detector, &effects, second);
+        }
+        wait.recv_timeout(ARCHIVE_WAIT).unwrap();
+        let db = fixture.connect();
+        let (floor, cut, successor, incident, phase): (i64, i64, i64, i64, String) =
+            archive_query(|| {
+                db.query_row(
+                    "SELECT r.floor_ns, r.cut_ns, n.part, p.incident_id, m.phase
+                 FROM recording_rollovers r JOIN media m ON m.id = r.parent
+                 JOIN media n ON n.id = r.successor JOIN event_parts p ON p.id = n.part
+                 WHERE r.parent = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+            });
+        assert_eq!(
+            phase,
+            if foreign_install {
+                "publishing"
+            } else {
+                "ready"
+            }
+        );
+        assert!(floor < cut, "{floor} should precede {cut}");
+        let journal = eventually_within(ARCHIVE_WAIT, || {
+            archive_checkpoint_journal(&fixture, &db, successor)
+                .filter(|journal| journal.contains(" h264-idr "))
+        });
+        let jobs = || {
+            archive_query(|| {
+                db.prepare(
+                "SELECT id FROM media_jobs WHERE media_key = 1 AND attempt_count = 0 ORDER BY id",
+            )?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()
+            })
+        };
+        let accepted_jobs = jobs();
+        assert_eq!(accepted_jobs.len(), 2);
+        service.control().request_shutdown();
+        release.send(()).unwrap();
+        service.shutdown().unwrap();
+        if !foreign_install {
+            fs::remove_file(&original).unwrap();
+        }
+
+        let store = Arc::new(Mutex::new(MediaStorage::open(&settings()).unwrap()));
+        let (_, mut publisher) = recording::ports(Arc::new(settings()), store);
+        let shutdown = AtomicBool::new(false);
+        let coverage = eventually_within(ARCHIVE_WAIT, || {
+            publisher.publish_next(&shutdown);
+            let coverage = publisher.take_coverage();
+            let ready = publisher.take_ready_event(&shutdown)?;
+            assert_eq!(ready.incident.id.get(), incident);
+            db.query_row(
+                "SELECT 1 FROM media WHERE part = ? AND phase = 'ready'",
+                [successor],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()?;
+            Some(coverage.unwrap())
+        });
+        archived_file(&fixture, successor, false);
+        assert_eq!(jobs(), accepted_jobs);
+        if foreign_install {
+            assert_eq!(fs::read(&original).unwrap(), b"foreign");
+            let (remaining, retired): (i64, i64) = db.query_row(
+                "SELECT (SELECT count(*) FROM event_parts WHERE incident_id = ?1),
+                        (SELECT count(*) FROM media_jobs WHERE media_key = 1 AND expiry = 'retired')",
+                [incident], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!((remaining, retired), (1, 2));
+            assert!(archive_packet_span(&fixture, successor, "v:0").1 > 0);
+        } else {
+            assert_eq!(coverage.selected_ns.start, floor);
+            let first_video: i64 = journal
+                .lines()
+                .find(|line| line.contains(" h264-idr "))
+                .unwrap()
+                .split_ascii_whitespace()
+                .nth(7)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(first_video >= cut);
+            assert_eq!(
+                coverage.missing_video_ns.first(),
+                Some(&(floor..first_video))
+            );
+        }
+    }
+}
+
+// Use the original capture journal for source coverage and the muxed packets
+// to identify which frames and AAC units actually made it into the successor.
+fn recovered_track_gaps(
+    journal: &str,
+    packets: &[std::ops::Range<i64>],
+    video: bool,
+    origin: i64,
+    window: std::ops::Range<i64>,
+) -> Vec<std::ops::Range<i64>> {
+    let second = 1_000_000_000;
+    let rate = if video { 10 } else { 16_000 };
+    let rounded_tick = |at| (at * rate + second / 2) / second;
+    let ticks: std::collections::BTreeSet<_> = packets
+        .iter()
+        .map(|packet| {
+            if video {
+                rounded_tick(origin + packet.start)
+            } else {
+                // AAC packet PTS is already relative to the rounded sample origin.
+                rounded_tick(origin) + rounded_tick(packet.start)
+            }
+        })
+        .collect();
+    let mut spans = Vec::new();
+    for line in journal.lines() {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        if fields.first() != Some(&"intent") {
+            continue;
+        }
+        let number = |index: usize| fields[index].parse::<i64>().unwrap();
+        let kind = fields[9];
+        if video && kind != "h264-idr"
+            || !video && (kind != "aac-lc" || number(12) != 0 || number(13) != 0)
+        {
+            continue;
+        }
+        let first = rounded_tick(number(4));
+        let end = if video {
+            let count = number(13);
+            let mut retained = ticks.range(first..first + count).copied();
+            let Some(first_frame) = retained.next() else {
+                continue;
+            };
+            assert_eq!(first_frame, first);
+            let mut end = first + 1;
+            for frame in retained {
+                assert_eq!(frame, end);
+                end += 1;
+            }
+            end
+        } else if ticks.contains(&first) {
+            first + 1024
+        } else {
+            continue;
+        };
+        let start = number(7).max(window.start);
+        let end = number(8)
+            .min((end * second + rate / 2) / rate)
+            .min(window.end);
+        if start < end {
+            spans.push(start..end);
+        }
+    }
+    spans.sort_unstable_by_key(|span| span.start);
+    let mut cursor = window.start;
+    let mut gaps = Vec::new();
+    for span in spans {
+        if cursor < span.start {
+            gaps.push(cursor..span.start);
+        }
+        cursor = cursor.max(span.end);
+    }
+    if cursor < window.end {
+        gaps.push(cursor..window.end);
+    }
+    gaps
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_reopens_after_real_drain_growth_refusal() {
+    let _capture = real_time_archive_fixture();
+    use crate::storage::{MediaError, MediaProducer, RecordingLimits};
+
+    for (playable, reject_successor) in [(true, false), (true, true), (false, false)] {
+        let fixture = Fixture::new();
+        let settings = || fixture.archive_settings_with_bounds(true, 12, 1);
+        let store = Arc::new(Mutex::new(MediaStorage::open(&settings()).unwrap()));
+        let effects = Effects::default();
+        let detector = TestSource::new(effects.clone(), None);
+        detector.state.lock().unwrap().captured_aac = Some(Vec::new());
+        let service = archived_fixture_service(settings(), Arc::clone(&store), detector.clone());
+        let transport = Transport(service.control());
+        let (entered, waiting) = mpsc::channel();
+        let (proceed, release) = mpsc::channel();
+        let (binding_entered, binding_waiting) = mpsc::channel();
+        let (bind, binding_release) = mpsc::channel();
+        {
+            let mut store = store.lock().unwrap();
+            store.stall_next_seal(move || {
+                entered.send(()).unwrap();
+                let _ = release.recv_timeout(ARCHIVE_WAIT);
+            });
+            store.stall_next_rollover_binding(move || {
+                binding_entered.send(()).unwrap();
+                let _ = binding_release.recv_timeout(ARCHIVE_WAIT);
+            });
+            store.limit_next_rollover(RecordingLimits {
+                source: 16,
+                output: 1_048_576,
+                journal_fragments: 512,
+                journal_terminal: 256,
+            });
+        }
+        transport.intent(Command::Arm, DesiredState::Armed);
+        effects.wait("archive-open");
+        detector.gray(0, 1, 0, true);
+        transport.actual(ActualState::Armed);
+        detector.trigger(400, 1, 160);
+        for second in 1..=4 {
+            archive_activity(&detector, &effects, second);
+        }
+        detector.gray(4800, 1, 40, true);
+        detector.gray(5500, 1, 40, true);
+        waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+        let media = store.lock().unwrap().writers_after(None).unwrap()[0];
+        let producer = MediaProducer::new(&store);
+        let allocation = producer.rollover_allocation(media).unwrap();
+        if playable {
+            store.lock().unwrap().force_next_archive_probe_cut();
+        } else {
+            store.lock().unwrap().reject_archive_probe(media);
+        }
+        proceed.send(()).unwrap();
+        binding_waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+        let original = fixture.0.join("recordings/part-1.mp4");
+        let before = if playable {
+            Some(fs::read(&original).unwrap())
+        } else {
+            assert!(!original.exists());
+            None
+        };
+        store.lock().unwrap().withhold_archive_headroom();
+        bind.send(()).unwrap();
+
+        let db = fixture.connect();
+        eventually_within(ARCHIVE_WAIT, || {
+            db.query_row(
+                "SELECT r.successor_end_ns IS NOT NULL AND m.source_bytes = 16
+                      AND m.replay_source_bytes = 0 AND r.pinned = 1
+                 FROM recording_rollovers r JOIN media m ON m.id = r.successor WHERE r.parent = 1",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .ok()
+            .filter(|&refused| refused)
+        });
+        if playable && !reject_successor {
+            eventually_within(ARCHIVE_WAIT, || {
+                match producer.retire_at(media, clock_ms() + 31 * 86_400_000) {
+                    Err(MediaError::Unavailable | MediaError::State(StorageError::Busy)) => {}
+                    result => panic!("unexpected pinned retirement {result:?}"),
+                }
+                db.query_row(
+                    "SELECT count(*) FROM media_jobs WHERE media_key = 1
+                     AND expiry = 'retention' AND notice_pending = 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+                .filter(|&notices| notices == 2)
+            });
+        }
+        let successor = producer
+            .rollover(media)
+            .unwrap()
+            .unwrap()
+            .successor
+            .unwrap();
+        let next = producer.rollover_allocation(successor).unwrap();
+        let floor = producer.resume_floor(media).unwrap().unwrap();
+        let journal = archive_checkpoint_journal(&fixture, &db, 1).unwrap();
+        if playable {
+            let (end, cut): (i64, i64) = db
+                .query_row(
+                    "SELECT end_ns, selection_limit FROM recording_outcomes WHERE media = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(floor, end.min(cut));
+        } else {
+            let selected_start = journal
+                .split_ascii_whitespace()
+                .nth(4)
+                .unwrap()
+                .parse::<i64>()
+                .unwrap();
+            assert_eq!(floor, selected_start);
+        }
+        service.shutdown().unwrap();
+        drop(store);
+
+        let store = Arc::new(Mutex::new(MediaStorage::open(&settings()).unwrap()));
+        if reject_successor {
+            store.lock().unwrap().reject_archive_probe(next.media);
+        }
+        let ready_part = if reject_successor { 3 } else { 2 };
+        let (_, mut publisher) = recording::ports(Arc::new(settings()), Arc::clone(&store));
+        let shutdown = AtomicBool::new(false);
+        let coverage = eventually_within(ARCHIVE_WAIT, || {
+            publisher.publish_next(&shutdown);
+            let coverage = publisher.take_coverage();
+            let ready = publisher.take_ready_event(&shutdown)?;
+            let part = db
+                .query_row(
+                    "SELECT part FROM media WHERE part = ? AND phase = 'ready'",
+                    [ready_part],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()?;
+            assert_eq!(part, ready_part);
+            assert_eq!(ready.incident.id, allocation.part.incident);
+            Some(coverage.expect("publication reports recovered coverage"))
+        });
+        let producer = MediaProducer::new(&store);
+        assert_eq!(next.part.incident, allocation.part.incident);
+        if reject_successor {
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM event_parts WHERE id = 2", [], |r| r
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+                0
+            );
+        } else {
+            assert_eq!(producer.rollover_allocation(next.media).unwrap(), next);
+        }
+        let incident = archive_query(|| {
+            db.query_row(
+                "SELECT incident_id FROM event_parts WHERE id = ?",
+                [ready_part],
+                |r| r.get::<_, i64>(0),
+            )
+        });
+        assert_eq!(incident, allocation.part.incident.get());
+        assert!(!fixture.0.join("recordings/media-1.journal").exists());
+        archived_file(&fixture, ready_part, true);
+        let (start, stop, end): (i64, i64, i64) = db
+            .query_row(
+                "SELECT start_ns, selection_limit, end_ns FROM recording_outcomes WHERE media = ?",
+                [ready_part],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(stop <= 5_500_000_000 && end <= 5_500_020_000);
+        if !reject_successor {
+            let window = floor..5_500_000_000;
+            assert_eq!(coverage.selected_ns, window);
+            for (video, stream, gaps) in [
+                (true, "v:0", &coverage.missing_video_ns),
+                (false, "a:0", &coverage.missing_audio_ns),
+            ] {
+                let packets = archive_packets(&fixture, ready_part, stream);
+                let expected =
+                    recovered_track_gaps(&journal, &packets, video, start, window.clone());
+                if expected.is_empty() {
+                    assert!(gaps.is_empty(), "{stream} is fully covered");
+                } else {
+                    assert_eq!(
+                        *gaps, expected,
+                        "{stream}, playable predecessor: {playable}"
+                    );
+                }
+            }
+        }
+        assert!(!fixture.0.join("recordings/media-1.stage").exists());
+        let captured = detector.state.lock().unwrap().captured_aac.clone().unwrap();
+        let mut owned = std::collections::HashSet::new();
+        if let Some(before) = before {
+            assert_eq!(fs::read(&original).unwrap(), before);
+            let origin = db
+                .query_row(
+                    "SELECT start_ns FROM recording_outcomes WHERE media = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            check_archive_markers(&fixture, 1, origin, &captured, &mut owned);
+            let expired: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM media_jobs WHERE media_key = 1 AND expiry = 'retention'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(expired, if reject_successor { 0 } else { 2 });
+            let held: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM pending_preview_intents WHERE incident = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(held, 2);
+        }
+        check_archive_markers(&fixture, ready_part, start, &captured, &mut owned);
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_stabilization_cancels_the_old_incident_retry() {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_bounds(true, 5, 1);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let service = archived_fixture_service(settings, Arc::clone(&store), detector.clone());
+    let transport = Transport(service.control());
+    let (entered, waiting) = mpsc::channel();
+    let (proceed, release) = mpsc::channel();
+    store.lock().unwrap().stall_next_seal(move || {
+        entered.send(()).unwrap();
+        let _ = release.recv_timeout(ARCHIVE_WAIT);
+    });
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(400, 1, 160);
+    for second in 1..=7 {
+        archive_activity(&detector, &effects, second);
+    }
+    waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+    transport.actual(ActualState::Armed);
+    detector.gray(8000, 1, 40, true);
+    let mut blocker = fixture.connect();
+    let write_lock = blocker
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    detector.gray(8500, 1, 40, true);
+    eventually_within(ARCHIVE_WAIT, || {
+        transport
+            .notices()
+            .iter()
+            .any(|notice| {
+                notice.notice == Notice::RecordingWriteFailed(RecordingWriteError::WriteFailed)
+            })
+            .then_some(())
+    });
+    assert_eq!(
+        write_lock
+            .query_row(
+                "SELECT m.recording_stop_ns, r.pinned, r.transferred
+                 FROM media m JOIN recording_rollovers r ON r.parent = m.id WHERE m.id = 1",
+                [],
+                |row| Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?
+                )),
+            )
+            .unwrap(),
+        (None, true, false)
+    );
+    detector.gray(9000, 1, 40, true);
+    write_lock.commit().unwrap();
+    let db = fixture.connect();
+    let stop = 8_500_000_000;
+    eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT recording_stop_ns FROM media WHERE id = 1",
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+        .filter(|&saved| saved == stop)
+    });
+    proceed.send(()).unwrap();
+    let (part, origin, coverage) = eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT m.part, o.start_ns, o.capture_coverage FROM media m
+             JOIN event_parts p ON p.id = m.part
+             JOIN recording_outcomes o ON o.media = m.id
+             WHERE p.incident_id = 1 AND m.phase = 'ready'
+               AND NOT EXISTS (SELECT 1 FROM recording_rollovers WHERE parent = 1 AND pinned)
+               AND NOT EXISTS (
+                   SELECT 1 FROM media pending JOIN event_parts part ON part.id = pending.part
+                   WHERE part.incident_id = 1 AND pending.phase != 'ready'
+               )
+             ORDER BY m.part DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+        .ok()
+        .map(|(part, origin, bytes)| {
+            let coverage: crate::recording::ArchiveCoverage =
+                serde_json::from_slice(&bytes).unwrap();
+            (part, origin, coverage)
+        })
+    });
+    assert_eq!(coverage.selected_ns.end, stop);
+    for (stream, missing) in [
+        ("v:0", coverage.missing_video_ns),
+        ("a:0", coverage.missing_audio_ns),
+    ] {
+        let playable_end = origin + archive_packet_span(&fixture, part, stream).1;
+        let gap = missing.last().expect("uncovered tail at the fixed stop");
+        assert!(
+            gap.start.abs_diff(playable_end) <= 25_000,
+            "{stream}: {gap:?}"
+        );
+        assert_eq!(gap.end, stop);
+    }
+    let second = effects.count("capture-video").max(9) + 1;
+    detector.trigger(second as u64 * 1000, 1, 200);
+    for second in second + 1..=second + 3 {
+        archive_activity(&detector, &effects, second);
+    }
+    eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT count(DISTINCT incident_id) FROM event_parts",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .filter(|&count| count == 2)
+    });
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_keeps_aac_refused_inside_a_gop() {
+    rollover_keeps_boundary_aac(2);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_keeps_boundary_aac_while_waiting_for_one_slot() {
+    rollover_keeps_boundary_aac(1);
+}
+
+fn rollover_keeps_boundary_aac(slots: u32) {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let cap = if slots == 1 { 20 } else { 12 };
+    let settings = fixture.archive_settings_with_bounds(true, cap, slots);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    store.lock().unwrap().initial_archive_journal_limit = Some(4_300);
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    detector.state.lock().unwrap().captured_aac = Some(Vec::new());
+    let (entered, waiting) = mpsc::channel();
+    let (proceed, release) = mpsc::channel();
+    store.lock().unwrap().stall_next_seal(move || {
+        entered.send(()).unwrap();
+        let _ = release.recv_timeout(ARCHIVE_WAIT);
+    });
+    let service = archived_fixture_service(settings, store, detector.clone());
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(400, 1, 160);
+    for second in 1..=5 {
+        archive_activity(&detector, &effects, second);
+    }
+    waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+    let db = fixture.connect();
+    let last_second = if slots == 1 {
+        // Keep capture active past the history cutoff while the stalled
+        // predecessor still holds the only writer slot.
+        for second in 6..=15 {
+            archive_activity(&detector, &effects, second);
+        }
+        assert_eq!(
+            archive_query(|| db.query_row(
+                "SELECT m.phase, r.successor FROM media m
+                 JOIN recording_rollovers r ON r.parent = m.id WHERE m.part = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )),
+            ("writing".into(), None),
+        );
+        proceed.send(()).unwrap();
+        15
+    } else {
+        5
+    };
+    eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT replay_source_bytes FROM media WHERE part = 2 AND replay_source_bytes > 0",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+    });
+    if slots != 1 {
+        proceed.send(()).unwrap();
+    }
+    detector.gray(last_second * 1000 + 800, 1, 40, true);
+    detector.gray(last_second * 1000 + 1500, 1, 40, true);
+    let (cut, floor, first, second) = eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT r.cut_ns, r.floor_ns, first.start_ns, second.start_ns
+             FROM recording_rollovers r JOIN recording_outcomes first ON first.media = r.parent
+             JOIN recording_outcomes second ON second.media = r.successor
+             JOIN media m ON m.id = r.successor WHERE r.parent = 1 AND m.phase = 'ready'",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .ok()
+    });
+    assert!(
+        cut < 3_000_000_000,
+        "pressure cut {cut}, resume floor {floor}"
+    );
+    let captured = detector.state.lock().unwrap().captured_aac.clone().unwrap();
+    let mut owned = std::collections::HashSet::new();
+    check_archive_markers(&fixture, 1, first, &captured, &mut owned);
+    check_archive_markers(&fixture, 2, second, &captured, &mut owned);
+    assert!(
+        captured
+            .iter()
+            .any(|(at, _)| (floor + 400_000_000..floor + 800_000_000).contains(at))
+    );
+    let near_cut = captured
+        .iter()
+        .filter(|(at, _)| (floor - 100_000_000..floor + 800_000_000).contains(at));
+    for (at, _) in near_cut {
+        assert!(
+            owned.contains(at),
+            "captured AAC at {at} lost near the pressure floor {floor}, origins {first} {second}, neighboring packets {:?}",
+            captured
+                .iter()
+                .filter(|(at, _)| (floor - 100_000_000..floor + 800_000_000).contains(at))
+                .map(|(at, _)| (*at, owned.contains(at)))
+                .collect::<Vec<_>>()
+        );
+    }
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_reports_asynchronous_seal_failure() {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_bounds(false, 12, 1);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let service = archived_fixture_service(settings, Arc::clone(&store), detector.clone());
+    let transport = Transport(service.control());
+    let (entered, waiting) = mpsc::channel();
+    let (proceed, release) = mpsc::channel();
+    store.lock().unwrap().stall_next_seal(move || {
+        entered.send(()).unwrap();
+        let _ = release.recv_timeout(ARCHIVE_WAIT);
+    });
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(400, 1, 160);
+    for second in 1..=3 {
+        archive_activity(&detector, &effects, second);
+    }
+    detector.gray(3800, 1, 40, true);
+    detector.gray(4500, 1, 40, true);
+    waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+    transport.actual(ActualState::Armed);
+    store
+        .lock()
+        .unwrap()
+        .fail_next_handoff_journal_sync(libc::EIO);
+    proceed.send(()).unwrap();
+    transport
+        .wait_state(|state| state.lifecycle.last_media_failure == Some(MediaFailure::Finalization));
+    assert!(
+        transport
+            .notices()
+            .iter()
+            .any(|entry| { entry.notice == Notice::MediaFailed(MediaFailure::Finalization) })
+    );
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_requalifies_after_a_terminal_parent() {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_bounds(false, 5, 1);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let (entered, waiting) = mpsc::channel();
+    let (proceed, release) = mpsc::channel();
+    store.lock().unwrap().stall_rollover_install_check = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        let _ = release.recv_timeout(ARCHIVE_WAIT);
+    }));
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let service = archived_fixture_service(settings, store, detector.clone());
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(400, 1, 160);
+    for second in 1..=7 {
+        archive_activity(&detector, &effects, second);
+    }
+    waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+    fs::remove_file(fixture.0.join("recordings/part-1.mp4")).unwrap();
+    proceed.send(()).unwrap();
+    let db = fixture.connect();
+    for second in 8..=11 {
+        archive_activity(&detector, &effects, second);
+    }
+    eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT r.successor IS NULL AND r.pinned = 0 AND EXISTS (
+                 SELECT 1 FROM event_parts p JOIN media m ON m.part = p.id
+                 WHERE p.incident_id = 2 AND m.replay_source_bytes > 0
+             ) FROM recording_rollovers r WHERE r.parent = 1",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .ok()
+        .filter(|&progress| progress)
+    });
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_requalifies_active_capture_after_camera_reopen() {
+    let _capture = real_time_archive_fixture();
+    for initializing in [false, true] {
+        requalify_archive_after_camera_reopen(initializing);
+    }
+}
+
+fn requalify_archive_after_camera_reopen(initializing: bool) {
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_bounds(false, 5, 3);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let (entered, waiting) = mpsc::channel();
+    let (proceed, release) = mpsc::channel();
+    let stall = move || {
+        entered.send(()).unwrap();
+        let _ = release.recv_timeout(ARCHIVE_WAIT);
+    };
+    if initializing {
+        store.lock().unwrap().stall_next_successor_init(stall);
+    } else {
+        store.lock().unwrap().stall_next_rollover_binding(stall);
+    }
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let service = archived_fixture_service(settings, store, detector.clone());
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(400, 1, 160);
+    for second in 1..=7 {
+        archive_activity(&detector, &effects, second);
+    }
+    waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+    detector.event(
+        Source::Camera,
+        track(TrackState::Reopening, 1),
+        EventKind::Reopening { attempt: 1 },
+    );
+    transport.wait_state(|state| state.camera == TrackState::Reopening);
+    detector.event(
+        Source::Camera,
+        track(TrackState::Running, 2),
+        EventKind::Recovered,
+    );
+    detector.gray(7700, 2, 200, true);
+    if initializing {
+        proceed.send(()).unwrap();
+    }
+    let db = fixture.connect();
+    eventually(|| {
+        db.query_row(
+            "SELECT count(*) FROM event_parts WHERE incident_id = 2",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .filter(|&count| count > 0)
+    });
+    if !initializing {
+        proceed.send(()).unwrap();
+    }
+    for second in 8..=11 {
+        eventually_within(ARCHIVE_WAIT, || {
+            (effects.count("capture-video") >= second).then_some(())
+        });
+        detector.gray(second as u64 * 1000, 2, 200, true);
+        detector.gray(second as u64 * 1000 + 400, 2, 40, true);
+    }
+    eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT count(*) FROM event_parts p JOIN media m ON m.part = p.id
+             WHERE p.incident_id = 2 AND m.replay_source_bytes > 0",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .filter(|&count| count > 0)
+    });
+    service.shutdown().unwrap();
+}
+
+fn sealed_rollover_with_pending_stop(
+    settings: &Settings,
+    stop: i64,
+) -> (Arc<Mutex<MediaStorage>>, crate::storage::MediaId) {
+    use crate::storage::{ArchiveParent, MediaProducer, RecordingLimits, RecordingStart};
+    use std::io::Write;
+
+    let store = Arc::new(Mutex::new(MediaStorage::open(settings).unwrap()));
+    let producer = MediaProducer::new(&store);
+    let allocation = producer
+        .reserve_handoff(
+            RecordingStart::Incident { triggered_at_ms: 1 },
+            RecordingLimits {
+                source: 16,
+                output: 16,
+                journal_fragments: 512,
+                journal_terminal: 256,
+            },
+            1,
+        )
+        .unwrap();
+    let id = allocation.media;
+    let mut grant = producer.open_handoff_writer(id).unwrap();
+    let (source, _, journal) = grant.files();
+    source.write_all(b"checkpoint").unwrap();
+    source.sync_all().unwrap();
+    journal.write_all(b"journal").unwrap();
+    journal.sync_all().unwrap();
+    grant.commit_prefixes().unwrap();
+    grant.seal_handoff(b"end 900000000\n").unwrap();
+    drop(grant);
+    producer
+        .prepare_rollover(ArchiveParent {
+            allocation,
+            cut: 900_000_000,
+        })
+        .unwrap();
+    store.lock().unwrap().queue_rollover_stop(id, stop);
+    (store, id)
+}
+
+#[test]
+fn shutdown_retries_busy_rollover_stop_and_preserves_endpoint_on_reopen() {
+    use crate::storage::MediaProducer;
+
+    static BUSY: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_bounds(false, 5, 1);
+    let stop = 1_500_000_000;
+    let (store, id) = sealed_rollover_with_pending_stop(&settings, stop);
+    let mut db = fixture.connect();
+    let lock = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let (busy, first_write) = mpsc::channel();
+    *BUSY.lock().unwrap() = Some(busy);
+    store.lock().unwrap().set_test_busy_handler(|_| {
+        if let Some(busy) = BUSY.lock().unwrap().take() {
+            busy.send(()).unwrap();
+        }
+        false
+    });
+    thread::scope(|scope| {
+        let shutdown = scope.spawn(|| flush_rollover_stops(&store));
+        let busy = first_write.recv_timeout(WAIT);
+        lock.commit().unwrap();
+        busy.unwrap();
+        shutdown.join().unwrap().unwrap();
+    });
+
+    drop(store);
+    let reopened = Mutex::new(MediaStorage::open(&settings).unwrap());
+    let producer = MediaProducer::new(&reopened);
+    assert_eq!(producer.requested_recording_stop(id).unwrap(), Some(stop));
+}
+
+#[test]
+fn shutdown_reports_unwritable_rollover_stop_and_preserves_checkpoint() {
+    use crate::storage::MediaProducer;
+
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_bounds(false, 5, 1);
+    let (store, id) = sealed_rollover_with_pending_stop(&settings, 1_500_000_000);
+    let producer = MediaProducer::new(&store);
+    let before = store.lock().unwrap().recording_state(id).unwrap();
+    let db = fixture.connect();
+    db.execute_batch(
+        "CREATE TRIGGER reject_stop BEFORE UPDATE OF recording_stop_ns ON media
+         BEGIN SELECT RAISE(ABORT, 'fixture stop failure'); END;",
+    )
+    .unwrap();
+
+    let service = Service::with_archive(settings, Arc::clone(&store)).unwrap();
+    let transport = Transport(service.control());
+    eventually(|| {
+        transport
+            .notices()
+            .iter()
+            .any(|notice| {
+                notice.notice == Notice::RecordingWriteFailed(RecordingWriteError::WriteFailed)
+            })
+            .then_some(())
+    });
+    let (finished, result) = mpsc::channel();
+    let shutdown = thread::spawn(move || finished.send(service.shutdown()).unwrap());
+    let failed = result.recv_timeout(WAIT);
+    db.execute_batch("DROP TRIGGER reject_stop").unwrap();
+    shutdown.join().unwrap();
+    let error = failed
+        .unwrap()
+        .unwrap_err()
+        .downcast::<io::Error>()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("could not save the recording stop")
+    );
+    let status = store.lock().unwrap().recording_state(id).unwrap();
+    assert_eq!(status, before);
+    assert_eq!(
+        producer.requested_recording_stop(id),
+        Err(MediaError::State(StorageError::Busy))
+    );
+    let stage = producer.begin_retained_handoff(id).unwrap();
+    let inputs = stage.inputs().unwrap().unwrap();
+    assert_eq!(inputs.source_end, b"checkpoint".len() as u64);
+    assert_eq!(inputs.journal_end, b"journal".len() as u64);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn active_rollover_retries_stop_when_the_writer_cannot_seal() {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_bounds(true, 5, 3);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let service = archived_fixture_service(settings, Arc::clone(&store), detector.clone());
+    let transport = Transport(service.control());
+    let (entered, waiting) = mpsc::channel();
+    let (proceed, release) = mpsc::channel();
+    store.lock().unwrap().stall_next_rollover_binding(move || {
+        entered.send(()).unwrap();
+        let _ = release.recv_timeout(ARCHIVE_WAIT);
+    });
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(400, 1, 160);
+    // Keep selection advancing through closed GOPs until the writer actually
+    // reaches the link stall. Capture and checkpoint progress can lag.
+    let mut last_sample = 600;
+    eventually_within(ARCHIVE_WAIT, || {
+        match waiting.try_recv() {
+            Ok(()) => return Some(()),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("rollover link stall disconnected"),
+        }
+        let through = detector.state.lock().unwrap().latest_video_end_ns;
+        if let Some(through) = through
+            && let Ok(ms) = u64::try_from(through / 1_000_000)
+            && ms > last_sample
+        {
+            detector.gray(ms, 1, 200, true);
+            last_sample = ms + 400;
+            detector.gray(last_sample, 1, 40, true);
+        }
+        None
+    });
+    let id = store.lock().unwrap().writers_after(None).unwrap()[0];
+    let producer = crate::storage::MediaProducer::new(&store);
+    detector.gray(last_sample + 400, 1, 40, true);
+    let mut blocker = fixture.connect();
+    let write_lock = blocker
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let stop = last_sample + 1100;
+    detector.gray(stop, 1, 40, true);
+    eventually(|| (transport.state().recording == RecordingStatus::Idle).then_some(()));
+    proceed.send(()).unwrap();
+    eventually_within(ARCHIVE_WAIT, || producer.begin_handoff(id).ok().map(drop));
+    assert_eq!(
+        write_lock
+            .query_row(
+                "SELECT recording_stop_ns, handoff_closed_ms, seal_bytes FROM media WHERE id = 1",
+                [],
+                |r| Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, i64>(2)?
+                )),
+            )
+            .unwrap(),
+        (None, None, 0)
+    );
+    write_lock.commit().unwrap();
+    let db = fixture.connect();
+    let (saved, bytes) = eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT m.recording_stop_ns, o.capture_coverage FROM media m
+             JOIN recording_outcomes o ON o.media = m.id
+             WHERE m.phase = 'ready'
+               AND NOT EXISTS (SELECT 1 FROM recording_rollovers WHERE pinned)
+               AND NOT EXISTS (SELECT 1 FROM media WHERE phase != 'ready')
+             ORDER BY m.id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .ok()
+    });
+    assert_eq!(saved, recording::capture_ns(Duration::from_millis(stop)));
+    let coverage: crate::recording::ArchiveCoverage = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(coverage.selected_ns.end, saved);
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_stabilizes_while_link_binding_is_stalled() {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_bounds(true, 5, 3);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let service = archived_fixture_service(settings, Arc::clone(&store), detector.clone());
+    let transport = Transport(service.control());
+    let (entered, waiting) = mpsc::channel();
+    let (proceed, release) = mpsc::channel();
+    store.lock().unwrap().stall_next_rollover_binding(move || {
+        entered.send(()).unwrap();
+        let _ = release.recv_timeout(ARCHIVE_WAIT);
+    });
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(400, 1, 160);
+    for second in 1..=7 {
+        archive_activity(&detector, &effects, second);
+    }
+    waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+    detector.gray(8000, 1, 40, true);
+    detector.gray(8500, 1, 40, true);
+    eventually(|| (transport.state().recording == RecordingStatus::Idle).then_some(()));
+    detector.trigger(8800, 1, 200);
+    let db = fixture.connect();
+    eventually(|| {
+        db.query_row(
+            "SELECT count(*) FROM event_parts WHERE incident_id = 2",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+        .filter(|&count| count == 1)
+    });
+    let ticket = manual_ticket(
+        &transport,
+        ALICE,
+        ManualCommand::Capture(ManualKind::Snapshot),
+    );
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Ok(ManualReply::Captured(_))
+    ));
+    eventually(|| match transport.reply(ALICE, Command::Disarm) {
+        Reply::Acknowledged(DesiredState::Disarmed) => Some(()),
+        Reply::WriteFailed(StorageError::Busy) | Reply::Busy => None,
+        result => panic!("unexpected disarm result {result:?}"),
+    });
+    transport.actual(ActualState::Disarmed);
+    effects.wait("scratch-released");
+    proceed.send(()).unwrap();
+    let (part, origin, stop, coverage) = eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT p.id, o.start_ns, m.recording_stop_ns, o.capture_coverage
+             FROM event_parts p JOIN media m ON m.part = p.id
+             JOIN recording_outcomes o ON o.media = m.id
+             WHERE p.incident_id = 1 AND m.phase = 'ready'
+               AND NOT EXISTS (SELECT 1 FROM recording_rollovers r WHERE r.parent = 1 AND r.pinned)
+             ORDER BY p.id DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            },
+        )
+        .ok()
+        .and_then(|(part, origin, stop, bytes)| {
+            let coverage: crate::recording::ArchiveCoverage =
+                serde_json::from_slice(&bytes).unwrap();
+            (coverage.selected_ns.end == stop).then_some((part, origin, stop, coverage))
+        })
+    });
+    for (stream, missing) in [
+        ("v:0", coverage.missing_video_ns),
+        ("a:0", coverage.missing_audio_ns),
+    ] {
+        let playable_end = origin + archive_packet_span(&fixture, part, stream).1;
+        if playable_end + 25_000 < stop {
+            let last = missing.last().expect("uncovered tail at the fixed stop");
+            assert!(
+                last.start.abs_diff(playable_end) <= 25_000,
+                "{stream}: {last:?}, decoded tail {playable_end}"
+            );
+            assert_eq!(last.end, stop);
+        }
+    }
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_exhausted_middle_journal_allows_later_publication() {
+    let _capture = real_time_archive_fixture();
+    crate::storage::rollover_full_middle_journal_does_not_stop_later_publication();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_cancelled_initialization_preserves_stop_across_reopen() {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = || fixture.archive_settings_with_bounds(true, 12, 2);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings()).unwrap()));
+    let (entered, waiting) = mpsc::channel();
+    let (proceed, release) = mpsc::channel();
+    {
+        let mut store = store.lock().unwrap();
+        store.initial_archive_journal_limit = Some(4_300);
+        store.stall_next_successor_init(move || {
+            entered.send(()).unwrap();
+            let _ = release.recv_timeout(ARCHIVE_WAIT);
+        });
+    }
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let service = archived_fixture_service(settings(), Arc::clone(&store), detector.clone());
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(400, 1, 160);
+    for second in 1..=4 {
+        archive_activity(&detector, &effects, second);
+    }
+    waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+    detector.gray(4800, 1, 40, true);
+    detector.gray(5500, 1, 40, true);
+    transport.actual(ActualState::Armed);
+    // Observe the commit from a separate connection while initialization and
+    // the queued closure are still blocked.
+    let stop: i64 = fixture
+        .connect()
+        .query_row(
+            "SELECT m.recording_stop_ns FROM media m
+         JOIN recording_rollovers r ON r.successor = m.id
+         WHERE m.part = 2 AND m.replay_journal_bytes = 0 AND r.pinned = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stop, 5_500_000_000);
+    transport.0.request_shutdown();
+    proceed.send(()).unwrap();
+    service.shutdown().unwrap();
+    drop(store);
+    let db = fixture.connect();
+    let stop: i64 = db
+        .query_row(
+            "SELECT recording_stop_ns FROM media WHERE part = 2 AND replay_journal_bytes = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stop, 5_500_000_000);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings()).unwrap()));
+    let service =
+        archived_fixture_service(settings(), store, TestSource::new(Effects::default(), None));
+    let end = eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT o.end_ns FROM recording_outcomes o JOIN media m ON m.id = o.media
+             WHERE m.part = 2 AND m.phase = 'ready'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok()
+    });
+    assert!(end <= stop + 20_000);
+    archived_file(&fixture, 2, true);
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_releases_capture_during_staging_stalls() {
+    let _capture = real_time_archive_fixture();
+    for initializing in [true, false] {
+        let fixture = Fixture::new();
+        let settings = fixture.archive_settings_with_bounds(false, 5, 2);
+        let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+        let effects = Effects::default();
+        let detector = TestSource::new(effects.clone(), None);
+        let service = archived_fixture_service(settings, Arc::clone(&store), detector.clone());
+        let transport = Transport(service.control());
+        let (entered, waiting) = mpsc::channel();
+        let (proceed, release) = mpsc::channel();
+        let stall = move || {
+            entered.send(()).unwrap();
+            let _ = release.recv_timeout(ARCHIVE_WAIT);
+        };
+        if initializing {
+            store.lock().unwrap().stall_next_successor_init(stall);
+        } else {
+            store.lock().unwrap().stall_next_seal(stall);
+        }
+        transport.intent(Command::Arm, DesiredState::Armed);
+        effects.wait("archive-open");
+        detector.gray(0, 1, 0, true);
+        transport.actual(ActualState::Armed);
+        detector.trigger(400, 1, 160);
+        for second in 1..=7 {
+            archive_activity(&detector, &effects, second);
+        }
+        waiting.recv_timeout(ARCHIVE_WAIT).unwrap();
+        if initializing {
+            let db = fixture.connect();
+            eventually(|| {
+                db.query_row("SELECT seal_bytes FROM media WHERE part = 1", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .ok()
+                .filter(|&bytes| bytes > 0)
+            });
+        }
+        let ticket = manual_ticket(
+            &transport,
+            ALICE,
+            ManualCommand::Capture(ManualKind::Snapshot),
+        );
+        assert!(matches!(
+            manual_result(ticket, ALICE),
+            Ok(ManualReply::Captured(_))
+        ));
+        eventually(|| match transport.reply(ALICE, Command::Disarm) {
+            Reply::Acknowledged(DesiredState::Disarmed) => Some(()),
+            Reply::WriteFailed(StorageError::Busy) | Reply::Busy => None,
+            result => panic!("unexpected disarm result {result:?}"),
+        });
+        transport.actual(ActualState::Disarmed);
+        effects.wait("scratch-released");
+        proceed.send(()).unwrap();
+        service.shutdown().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn automatic_rollover_keeps_video_only_layout_during_microphone_outage() {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_bounds(true, 12, 2);
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+    let effects = Effects::default();
+    let detector = TestSource::new(effects.clone(), None);
+    let service = archived_fixture_with_input(
+        settings,
+        store,
+        detector.clone(),
+        SyntheticInput {
+            audio: crate::camera::SyntheticTrack {
+                first_run: Some(Duration::from_millis(2100)),
+                ..Default::default()
+            },
+            audio_reopen_delay: Duration::from_secs(3),
+            ..Default::default()
+        },
+    );
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    effects.wait("archive-open");
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(400, 1, 160);
+    let db = fixture.connect();
+    // Keep supplying the detector clock while capture reopens and the
+    // successor start and journal writes run on their own workers.
+    let resumed_av = || {
+        archive_checkpoint_journal(&fixture, &db, 3).is_some_and(|journal| {
+            journal.lines().any(|line| line.contains(" h264-idr "))
+                && journal.lines().any(|line| {
+                    line.contains(" aac-lc ")
+                        && line.split_ascii_whitespace().nth(3) == Some("2")
+                        && line.ends_with(" 0 0")
+                })
+        }) || archive_query(|| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media WHERE part = 3 AND phase = 'ready')",
+                [],
+                |r| r.get(0),
+            )
+        })
+    };
+    let mut last_sample = 0;
+    let deadline = Instant::now() + ARCHIVE_WAIT;
+    eventually_within(ARCHIVE_WAIT + Duration::from_secs(1), || {
+        let through = detector.state.lock().unwrap().latest_video_end_ns;
+        if let Some(through) = through
+            && let Ok(ms) = u64::try_from(through / 1_000_000)
+            && ms > last_sample
+        {
+            detector.gray(ms, 1, 200, true);
+            last_sample = ms + 400;
+            detector.gray(last_sample, 1, 40, true);
+        }
+        let committed = last_sample >= 9400 && resumed_av();
+        assert!(
+            committed || Instant::now() < deadline,
+            "microphone state: {:?}, status: {:?}, notices: {:?}",
+            archive_rollover_state(&db),
+            transport.state(),
+            transport.notices()
+        );
+        committed.then_some(())
+    });
+    detector.gray(last_sample + 600, 1, 40, true);
+    detector.gray(last_sample + 1200, 1, 40, true);
+    let deadline = Instant::now() + ARCHIVE_WAIT;
+    let adjacent = eventually_within(ARCHIVE_WAIT + Duration::from_secs(1), || {
+        let rows = archive_query(|| {
+            db.prepare(
+                "SELECT m.part, p.incident_id, o.capture_coverage FROM media m
+             JOIN event_parts p ON p.id = m.part JOIN recording_outcomes o ON o.media = m.id
+             WHERE m.phase = 'ready' ORDER BY m.part LIMIT 3",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()
+        });
+        assert!(
+            rows.len() == 3 || Instant::now() < deadline,
+            "microphone publication: {:?}, status: {:?}, notices: {:?}",
+            archive_rollover_state(&db),
+            transport.state(),
+            transport.notices()
+        );
+        (rows.len() == 3).then_some(rows)
+    });
+    for ((part, incident, report), audio) in adjacent.iter().zip([true, false, true]) {
+        assert_eq!(*incident, adjacent[0].1);
+        archived_file(&fixture, *part, audio);
+        if !audio {
+            let coverage: crate::recording::ArchiveCoverage =
+                serde_json::from_slice(report).unwrap();
+            assert_eq!(coverage.missing_audio_ns, [coverage.selected_ns]);
+        }
+    }
+    service.shutdown().unwrap();
+}
+
 #[test]
 fn archive_snapshot_pages_sparse_history_and_busy_delivery_queue() {
     use std::io::Write;
@@ -5689,6 +7781,7 @@ fn archive_snapshot_pages_sparse_history_and_busy_delivery_queue() {
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
 fn automatic_archive_stabilizes_after_pressure_and_keeps_ready_status_during_io() {
+    let _capture = real_time_archive_fixture();
     use crate::storage::{MediaProducer, RecordingLimits, RecordingStart};
 
     let fixture = Fixture::new();
@@ -5815,7 +7908,6 @@ fn automatic_archive_stabilizes_after_pressure_and_keeps_ready_status_during_io(
         assert_eq!(transport.state().recording, RecordingStatus::Active);
     }
     detector.gray(2600, 2, 170, true);
-    transport.wait_state(|status| status.recording == RecordingStatus::Sealing);
     assert_eq!(transport.state().last_event, None);
     drop(owner);
 
@@ -6096,6 +8188,79 @@ fn automatic_archive_recovers_interrupted_video_after_reopen() {
 
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
+fn checked_startup_drains_unlinked_service_writer_around_foreign_final_name() {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = || fixture.archive_settings(false);
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&settings().storage().scratch_path)
+        .unwrap();
+    let store = MediaStorage::open(&settings()).unwrap();
+    let detector = TestSource::new(Effects::default(), None);
+    let (db, incident, media, part) =
+        stage_interrupted_archive(&fixture, settings(), store, detector);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM recording_rollovers", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let foreign = fixture.0.join(format!("recordings/part-{part}.mp4"));
+    fs::write(&foreign, b"foreign").unwrap();
+
+    let settings = settings();
+    let mut startup = MediaStorage::prepare(
+        &settings,
+        crate::storage::StoragePreflight::check(&settings).unwrap(),
+    )
+    .unwrap()
+    .startup_replay();
+    while startup.progress() != crate::storage::StartupProgress::Complete {
+        startup.advance_durable(|| false).unwrap();
+    }
+    let writer: (String, bool) = db
+        .query_row(
+            "SELECT phase, rollover_layout_bytes IS NOT NULL AND replay_source_bytes > 0
+         FROM media WHERE id = ?",
+            [media],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(writer, ("writing".into(), true));
+    let (_, mut publisher) = recording::ports(Arc::new(settings), startup.shared_storage());
+    let shutdown = AtomicBool::new(false);
+    let ready = eventually_within(ARCHIVE_WAIT, || {
+        publisher.publish_next(&shutdown);
+        publisher.take_ready_event(&shutdown)
+    });
+    assert_eq!(ready.incident.id, incident.id);
+    let (successor, successor_incident): (i64, i64) = db.query_row(
+        "SELECT p.id, p.incident_id FROM event_parts p JOIN media m ON m.part = p.id WHERE m.phase = 'ready'",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_ne!(successor, part);
+    assert_eq!(successor_incident, incident.id.get());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM event_parts", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM media WHERE id = ?", [media], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+    assert_eq!(fs::read(foreign).unwrap(), b"foreign");
+    archived_file(&fixture, successor, false);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
 fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
     use crate::{
         service::runtime::{ArchiveRuntime, RuntimeError, StartupCancellation},
@@ -6170,6 +8335,13 @@ fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
         let effects = Effects::default();
         let detector = TestSource::new(effects.clone(), None);
         let (db, _, media, part) = stage_interrupted_archive(&fixture, settings(), store, detector);
+
+        // Recreate a legacy handoff with no service rollover layout.
+        db.execute(
+            "UPDATE media SET rollover_layout_bytes = NULL WHERE id = ?",
+            [media],
+        )
+        .unwrap();
 
         // Make writer classification page again after the first real handoff
         // in the fatal case. The live scheduler must leave these rows alone.

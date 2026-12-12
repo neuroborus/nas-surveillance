@@ -121,6 +121,7 @@ impl MediaStorage {
         }
         let media = self.get(id, "deleting")?;
         if media.automatic_preview
+            || media.pinned_source.is_some()
             || (!start
                 && media.closed_ms.is_none()
                 && self.handoff_recovery_deferred(id, media.handoff))
@@ -140,6 +141,7 @@ impl MediaStorage {
             match self.get(id, "ready") {
                 Ok(media)
                     if media.archive_pinned
+                        && media.pinned_source.is_none()
                         && !media.pin_archive
                         && media
                             .closed_ms
@@ -170,7 +172,9 @@ impl MediaStorage {
                      WHERE p.id = media.part
                        AND media.handoff = 1 AND media.replay_source_bytes > 0
                  ) AND (
-                 phase = 'writing' OR (phase = 'ready' AND (
+                 (phase = 'writing' AND NOT EXISTS (
+                     SELECT 1 FROM recording_rollovers r WHERE r.parent = media.id AND r.pinned = 1
+                 )) OR (phase = 'ready' AND (
                      (part IS NOT NULL AND closed_ms <= ?2) OR
                      (part IS NULL AND NOT EXISTS (
                          SELECT 1 FROM media_jobs WHERE media = ?1
@@ -209,6 +213,15 @@ impl MediaStorage {
 
     pub(super) fn commit_retirement(&mut self, media: &super::Media) -> Result<(), MediaError> {
         let tx = self.storage.db.transaction()?;
+        super::MediaProducer::settle_rollover_audio(&tx, media.id, false)?;
+        let abandoned = media.closed_ms.is_none() && media.journal_bytes() != 0;
+        if abandoned && media.handoff {
+            tx.execute(
+                "UPDATE media_jobs SET expiry = 'retired', retry_at_ms = 0
+                 WHERE media = ? AND EXISTS (SELECT 1 FROM pending_media_jobs p WHERE p.id = media_jobs.id)",
+                [media.id.0],
+            )?;
+        }
         let deleted = tx.execute(
             "DELETE FROM media WHERE id = ? AND phase = 'deleting'",
             [media.id.0],
@@ -217,7 +230,6 @@ impl MediaStorage {
             return Err(MediaError::Unavailable);
         }
         let mut incident = media.spool_incident;
-        let abandoned = media.closed_ms.is_none() && media.journal_bytes() != 0;
         if let Some(part) = media
             .part
             .filter(|_| media.closed_ms.is_some() || abandoned)

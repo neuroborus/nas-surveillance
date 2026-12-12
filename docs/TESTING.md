@@ -111,17 +111,12 @@ and scratch pressure. Synthetic VA-API failures exercise the supervisor
 without opening a render node. Target-device qualification uses the separate
 NAS pilot.
 
-The accepted capture component passed synthetic tests. Its focused
-workstation runs with FFmpeg and FFprobe 6.1.1 decoded three independent
-13 fps fragments bounded by a two-second GOP and
-decoded mono 32 kHz AAC before and after a microphone reopen. All four
-decoded flash and tone marker pairs were within 140 ms, with less than
-100 ms change in offset from the first to the last. A separate pressure
-case observed bounded staging, revoked held leases at stop and reacquired
-scratch on restart. A focused supervisor case observed explicit encoder
-failure, auto fallback at startup and during capture, camera recovery, and
-three-attempt exhaustion for each source. The full gate is run at Runner
-FINALIZE.
+Focused FFmpeg and FFprobe 6.1.1 runs decoded three independent 13 fps fragments
+with two-second GOPs and mono 32 kHz AAC across microphone reopen. Four marker
+pairs stayed within 140 ms, with under 100 ms change in offset. Pressure tests
+confirmed bounded staging, lease revocation and scratch reuse. Supervisor cases
+covered explicit encoder failure, automatic fallback, camera recovery and three
+attempts per source. Runner FINALIZE owns the full gate.
 
 The recorder media tests use the same synthetic capture entry point. A
 focused run for the accepted recorder with FFmpeg and FFprobe 6.1.1 decoded
@@ -763,8 +758,12 @@ ineligible until reopen verifies claims and settles accounting.
 
 #### Interrupted archive writers
 
-Fixtures recover the same playable original and delivery identity after pressure and
-restart, and cover manual source release, both intent states and owner custody.
+The v11 fixtures cover fixed cuts, link and seal faults, one-slot pressure and
+pinned expiry. Marked recovery compares complete A/V gaps with the capture
+journal and muxed packets. Reopen covers busy stop writes, foreign installs,
+predecessor damage and retry on the same store after verified headroom recovery.
+Focused tests cover upgrades, capture pressure, claim retry, microphone return and early delivery failure.
+Marked AAC survived journal pressure and a one-slot wait past history expiry.
 
 #### Checked interface lifecycle
 
@@ -778,8 +777,9 @@ passed 389 workspace and 62 media tests on Rust 1.100.1 and FFmpeg 6.1.1-3ubuntu
 
 ### Accepted release source receipts
 
-On parent `10ab4e7`, v10 passed 371 Native workspace tests with Rust 1.100.1
-and 17 media recording cases with FFmpeg 6.1.1-3ubuntu5.
+The v10 source on `10ab4e7` passed 371 Native and 17 media recording cases.
+Rollover source `40440b0f` passed Native FINALIZE. The checked runtime retest
+passed 14 of 14 cases on `9524685` under pinned Minimal Ubuntu 26.04.
 
 - The Ubuntu 26.04, FFmpeg 8, non-root, read-only and network-disabled profile passed
   two automatic archive cases with sealed A/V and restarted playback at

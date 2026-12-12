@@ -7,9 +7,9 @@ archive recording and publication, bounded recovery and hosted delivery. Offline
 tests use generated media and fake HTTP. The amd64 package pins the Rust builder
 and Ubuntu runtime with non-root Compose and scoped mounts.
 The production executable, diagnostic and HOST acceptance are pending.
-Schema v10 adds canonical owned-preview grants to the shared runtime.
-Hosted transfer workspaces share the checked spool budget. Production rollover
-and live early-preview binding follow in their reviewed stages.
+Schema v11 adds production rollover after the v10 owned-preview grants.
+Hosted transfer workspaces share the checked spool budget. The checked runtime
+owns capture and rollover. Live early-preview binding is the next stage.
 [Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
 [Initial target discovery](NAS_DISCOVERY.md#initial-findings)
 
@@ -168,23 +168,21 @@ deadline. In-flight users keep their scratch charge until they exit.
 Replacement waits for source stop, scratch reclaim and recorder release.
 [Quiescence fixtures](TESTING.md#behavioral-coverage)
 
-Pressure defers one admission while the same armed session remains active.
-Capacity reports match the session, camera generation and recording attempt.
-After reopen, the first valid current-generation frame can requalify the
-original trigger without reactivating detection. The recorder waits for
-confirmation before staging a retried admission. Superseded grants retire
-through storage. Stabilization or teardown clears deferral. A late successful start seals at the first stabilization cut.
+Pressure defers one admission within the armed session. Reports match the
+recording attempt, camera generation and detector activation. A valid frame
+after reopen can requalify capture without a new detector activation.
+Retried admission waits for confirmation. Stabilization saves its stop
+before acknowledging capture closure. The staging worker seals asynchronously.
 
 The coordinator can bind an opened `MediaStorage` to intent, history, recording
 and publication. A row-backed slot charges writing and waiting parts against
-`pending_parts`. Publication scans durable work by ID, handles one part per
-turn and checks shutdown between turns. Ready snapshots and event handles
-verify the registered file claim. Snapshot turns page incidents, parts and
-pending jobs. An unreadable claim leaves older candidates eligible for
-verification. Automatic recording notices carry metadata. The durable
-scheduler offers originals after the corresponding route's preview
-disposition. Transfers run downstream independently. Native FFmpeg 6.1.1
-fixtures decoded the sealed A/V and reopened video-only recordings.
+`pending_parts`. Publication scans durable work by ID. Each turn bounds input
+and output hashing, journal parsing and copying. Link admission verifies
+descriptors outside the shared owner and commits the exact binding.
+An unusable prefix leaves its committed resume floor on the linked successor.
+A foreign final name after acceptance returns the checked stage to rollover
+replay. Deferred AAC follows the drain, and journal exhaustion bounds loss.
+Ready snapshots verify registered claims. Original transfers follow each route's preview disposition.
 [Coordinator fixtures](TESTING.md#behavioral-coverage)
 
 Startup, shutdown, failure, recovery and pressure notices coalesce by kind
@@ -261,7 +259,7 @@ SQLite 3.37 for strict tables. Foreign keys enforce part ownership and full
 synchronous commits protect acknowledged intent. Storage verifies the application
 ID, version and canonical schema before migrating. One transaction extends
 accounting v3 through retention v4, readiness v5, delivery checkpoints v6,
-scheduler v7, recording grants v8, recording handoff v9 and owned previews v10.
+scheduler v7, grants v8, handoff v9, owned previews v10 and rollover v11.
 Mixed schemas and unreadable intent fail startup with typed errors. Fresh
 state starts disarmed. Short operations wait up to 100 ms for SQLite locks.
 
@@ -793,12 +791,14 @@ cleanup and pool settlement precede ready offers. When a preview requires
 archive coverage, archive publication releases the writer slot while the
 contributing files stay charged until checked custody or durable disposition.
 
-The archive recorder uses the same parser, selection and muxer with bounded
-storage-owned descriptors without whole-file copies. The service feeds
-leases into the shared recorder history, and the same bounded stager writes
-and seals the journal after admission. The recorder relinquishes staged claims after sealing,
-and publication can recover the same incident and part after reopen. Production
-rollover and live preview binding follow their reviewed imports.
+The recorder cuts at verified closed GOPs, assigns whole AAC packets and caps
+the span from earliest media to latest track end. The fixed stop survives seal and retry.
+One cut interval stays in byte-bounded history through a deferred slot wait
+and successor claim retries. The successor resumes the incident at the committed
+floor. Publication frees the writer slot and retains the prefix charge through
+expiry until disposition. Startup replays legacy writers. After startup, the
+publisher resumes service writers and reports replay pressure. Shutdown preserves
+guarded checkpoints and gives pending stop writes bounded retries on SQLite contention.
 [Publication coverage](TESTING.md#synthetic-media-gate) ·
 [Owned preview fixtures and source receipts](TESTING.md#bounded-startup-replay)
 

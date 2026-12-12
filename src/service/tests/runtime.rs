@@ -800,7 +800,9 @@ fn checked_runtime_capture_only_retries_the_replay_writer_after_pressure() {
         )
     };
     assert_eq!(row().unwrap(), ("writing".into(), part));
-    assert!(
+    // Service-owned v11 writers resume on the publisher after startup opens
+    // admission. Keep pressure in place until that worker observes it.
+    eventually_within(ARCHIVE_WAIT, || {
         store
             .lock()
             .unwrap()
@@ -810,7 +812,8 @@ fn checked_runtime_capture_only_retries_the_replay_writer_after_pressure() {
                 failure.error == MediaError::Pressure
                     && failure.transition == crate::storage::RecoveryTransition::Recording
             })
-    );
+            .then_some(())
+    });
     set_available(None);
     drop(set_available);
     drop(store);
@@ -1159,6 +1162,12 @@ fn fatal_delivery(panic: bool) -> Result<(), RuntimeError> {
     };
     let (peer_stopped, peer) = mpsc::channel();
     let session_effects = effects.clone();
+    // Let delivery poison the store before the coordinator can poll a stop.
+    let resume_coordinator = panic.then(|| {
+        let (resume, gate) = mpsc::channel();
+        COORDINATOR_START_GATE.set(Some(gate));
+        resume
+    });
     let runtime = ArchiveRuntime::start_checked(
         settings,
         preflight,
@@ -1188,6 +1197,9 @@ fn fatal_delivery(panic: bool) -> Result<(), RuntimeError> {
     }
     effects.wait("send-cancelled");
     peer.recv_timeout(WAIT).unwrap();
+    if let Some(resume) = resume_coordinator {
+        resume.send(()).unwrap();
+    }
     assert!(matches!(
         control.submit(ALICE, Command::Arm),
         Err(Admission::Stopped)

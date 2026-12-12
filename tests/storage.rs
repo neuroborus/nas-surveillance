@@ -140,7 +140,7 @@ fn storage_migrates_an_empty_database_and_rejects_a_future_schema() {
     };
     assert_eq!(version(), 0);
     let storage = f.open();
-    assert_eq!(version(), 10);
+    assert_eq!(version(), 11);
     let (mut core, effect) = f.restore(&storage);
     assert_eq!(desired(&mut core), DesiredState::Disarmed);
     assert_eq!(effect, None);
@@ -149,12 +149,12 @@ fn storage_migrates_an_empty_database_and_rejects_a_future_schema() {
     assert!(!f.root.join("spool").exists());
     drop(storage);
 
-    raw.pragma_update(None, "user_version", 11).unwrap();
+    raw.pragma_update(None, "user_version", 12).unwrap();
     assert_eq!(
         Storage::open(&f.settings).err(),
         Some(StorageError::IncompatibleDatabase)
     );
-    assert_eq!(version(), 11);
+    assert_eq!(version(), 12);
 }
 
 #[test]
@@ -566,10 +566,16 @@ fn storage_migration_recovers_owned_grants_and_publications() {
 }
 
 #[test]
-fn validated_store_creates_private_state_and_reopens_canonical_v10() {
+fn validated_store_creates_private_state_and_reopens_canonical_v11() {
     let f = Fixture::new();
     f.provision_media_roles();
+    let version = || {
+        f.connect()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
     let (mut store, intent) = f.prepare().unwrap();
+    assert_eq!(version(), 11);
     assert_eq!(intent, DesiredState::Disarmed);
     assert_eq!(
         fs::metadata(f.root.join("state/surveillance.db"))
@@ -587,12 +593,7 @@ fn validated_store_creates_private_state_and_reopens_canonical_v10() {
         store.storage().recent_incidents().unwrap()[0].id,
         part.incident
     );
-    assert_eq!(
-        f.connect()
-            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
-            .unwrap(),
-        10
-    );
+    assert_eq!(version(), 11);
 }
 
 #[test]
@@ -628,7 +629,7 @@ fn validated_store_migrates_old_state_and_refuses_incompatible_schema() {
                 connection
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                     .unwrap(),
-                10
+                11
             );
             assert_eq!(
                 connection

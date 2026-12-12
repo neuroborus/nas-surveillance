@@ -2167,19 +2167,19 @@ fn archive_startup_retries_the_same_replacement_after_headroom_returns() {
         .unwrap()
     };
 
-    // Consume a bounded amount in the fixture's filesystem. Set a floor
-    // between its constrained and released availability.
+    // Leave room on both sides of the floor for concurrent fixtures sharing
+    // the filesystem. Only the fixture's own file is allocated and released.
+    const MIB: u64 = 1024 * 1024;
     let directory = fs::File::open(&archive_path).unwrap();
     let filler = fixture.0.join("reserved-blocks");
     let file = fs::File::create(&filler).unwrap();
     // SAFETY: The descriptor is writable and the bounded range starts at zero.
     assert_eq!(
-        unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, 64 * 1024 * 1024) },
+        unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, (256 * MIB) as libc::off_t) },
         0
     );
     file.sync_all().unwrap();
-    drop(file);
-    let floor = available(&directory) + 32 * 1024 * 1024;
+    let floor = available(&directory) + 64 * MIB;
     let pressure = config(&floor.to_string());
     let prepare =
         || MediaStorage::prepare(&pressure, StoragePreflight::check(&pressure).unwrap()).unwrap();
@@ -2207,10 +2207,19 @@ fn archive_startup_retries_the_same_replacement_after_headroom_returns() {
     assert_eq!(saved(), original);
     assert_eq!(replacement(), (1, true, 0, reserved, 0, 0));
 
+    file.set_len(0).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    fs::remove_file(filler).unwrap();
+    let restored = available(&directory);
+    assert!(
+        restored > floor + reserved,
+        "released archive headroom: {restored} available, floor {floor}, grant {reserved}"
+    );
+
     let scheduler = DeliveryLoop::new(storage.clone(), HeldRoute).unwrap();
     let handle = scheduler.handle();
     let delivery = thread::spawn(move || scheduler.run());
-    let release = fs::remove_file(filler);
     handle.wake();
     let deadline = Instant::now() + seconds(12.0);
     let published = loop {
@@ -2225,8 +2234,6 @@ fn archive_startup_retries_the_same_replacement_after_headroom_returns() {
     };
     handle.stop();
     delivery.join().unwrap().unwrap();
-    release.unwrap();
-    assert!(available(&directory) > floor + reserved);
     assert!(published, "archive retry did not settle");
     assert!(!decode_frames(&ready).is_empty());
     let mut store = storage.lock().unwrap();

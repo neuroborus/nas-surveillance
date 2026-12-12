@@ -35,6 +35,7 @@ pub(super) struct Selection<'a> {
     pub end_ns: i64,
     pub cut_ns: i64,
     earlier_cut: Option<i64>,
+    rolling: bool,
 }
 
 pub(super) fn scale(value: i64, numerator: i64, denominator: i64) -> i64 {
@@ -51,6 +52,22 @@ fn video_tick(frame: i64, fps: u32) -> i64 {
     scale(frame, CLOCK, i64::from(fps))
 }
 
+pub(super) fn gop_end(start: i64, fps: u32, frames: u32) -> i64 {
+    let frame = scale(start, i64::from(fps), NS);
+    nanos(frame + i64::from(frames), i64::from(fps))
+}
+
+pub(super) fn gop_at_or_after(start: i64, fps: u32, floor: i64) -> bool {
+    // Transport timestamps can put the first frame just before its
+    // presentation boundary on the archive video grid.
+    start >= floor || nanos(scale(start, i64::from(fps), NS), i64::from(fps)) >= floor
+}
+
+pub(super) fn gop_fits(origin: i64, cap: i64, start: i64, fps: u32, frames: u32) -> bool {
+    let frame = scale(start, i64::from(fps), NS);
+    video_tick(frame + i64::from(frames), fps) <= sample_limit(scale(origin, CLOCK, NS), cap, CLOCK)
+}
+
 fn video_end(unit: Unit<'_>) -> i64 {
     let Format::Video { fps, .. } = unit.fragment.format else {
         unreachable!()
@@ -58,14 +75,19 @@ fn video_end(unit: Unit<'_>) -> i64 {
     video_tick(unit.tick + i64::from(unit.count), fps)
 }
 
-fn closed_cut(unit: Unit<'_>) -> Option<i64> {
+fn closed_cut(unit: Unit<'_>, rolling: bool) -> Option<i64> {
     let Format::Video { fps, frames, .. } = unit.fragment.format else {
         unreachable!()
     };
     (unit.count == frames).then(|| {
         // Use the source frame grid, rather than a sum of individually
         // rounded fragment times.
-        scale(unit.tick + i64::from(frames), NS, i64::from(fps))
+        let frame = unit.tick + i64::from(frames);
+        if rolling {
+            nanos(frame, i64::from(fps))
+        } else {
+            scale(frame, NS, i64::from(fps))
+        }
     })
 }
 
@@ -142,6 +164,7 @@ impl<'a> PreviewVideo<'a> {
         let end_ns = scale(tail, NS, cadence);
         Some(Self {
             source: Selection {
+                rolling: false,
                 video,
                 audio: Vec::new(),
                 video_origin: video_tick(decode_start, fps),
@@ -175,9 +198,37 @@ impl<'a> Selection<'a> {
         cap: i64,
         limit: i64,
     ) -> Option<Self> {
+        Self::select(fragments, window, cap, limit, false)
+    }
+
+    pub(super) fn archive(
+        fragments: &'a [Fragment],
+        window: &Range<i64>,
+        cap: i64,
+        limit: i64,
+    ) -> Option<Self> {
+        Self::select(fragments, window, cap, limit, true)
+    }
+
+    fn select(
+        fragments: &'a [Fragment],
+        window: &Range<i64>,
+        cap: i64,
+        limit: i64,
+        rolling: bool,
+    ) -> Option<Self> {
         let first = fragments
             .iter()
             .find(|f| f.video() && f.start < limit && f.end > window.start)?;
+        let Format::Video {
+            fps,
+            width,
+            height,
+            frames,
+        } = first.format
+        else {
+            unreachable!()
+        };
         let first_audio = fragments.iter().find(|f| {
             matches!(
                 f.format,
@@ -189,16 +240,11 @@ impl<'a> Selection<'a> {
             ) && f.start < limit
                 && f.end > window.start
                 && f.end <= limit
+                && (!rolling
+                    || limit <= f.start.min(first.start) + cap
+                    || gop_fits(f.start.min(first.start), cap, first.start, fps, frames))
         });
-        // Whole units can overlap the requested start. Count both leading
-        // tracks, including the distance to the first picture.
         let start = first_audio.map_or(first.start, |audio| first.start.min(audio.start));
-        let Format::Video {
-            fps, width, height, ..
-        } = first.format
-        else {
-            unreachable!()
-        };
         let video_origin = scale(start, CLOCK, NS);
         let horizon = start.saturating_add(cap);
         let mut cut = limit.min(horizon);
@@ -248,13 +294,17 @@ impl<'a> Selection<'a> {
             video_tail = video_end(unit);
             video.push(unit);
         }
-        video.last()?;
+        let last = *video.last()?;
         let video_tail_ns = start + ceil_scale(video_tail - video_origin, NS, CLOCK);
         if cap_cut {
-            cut = video_tail_ns.min(horizon);
+            cut = if rolling {
+                closed_cut(last, true)?
+            } else {
+                video_tail_ns.min(horizon)
+            };
         }
         let earlier_cut = video.iter().rev().find_map(|&unit| {
-            let end = closed_cut(unit)?;
+            let end = closed_cut(unit, rolling)?;
             // Each clock can round the same cut by up to one TS tick.
             (end + NS / CLOCK < cut).then_some(end)
         });
@@ -267,7 +317,7 @@ impl<'a> Selection<'a> {
         let audio_origin = scale(start, rate, NS);
         let mut audio_tail = audio_origin;
         let mut audio = Vec::new();
-        let audio_limit = sample_limit(audio_origin, cut - start, rate);
+        let audio_limit = sample_limit(audio_origin, cut.min(horizon) - start, rate);
         for fragment in fragments
             .iter()
             .filter(|f| f.start >= start && f.start < cut)
@@ -287,7 +337,10 @@ impl<'a> Selection<'a> {
             // AAC-LC decoders may return the whole access unit regardless
             // of the MP4 sample duration. A partially playable unit would
             // expose padded or out-of-window samples during ordinary decode.
-            if tick < audio_tail || tick + AAC_SAMPLES > audio_limit {
+            if tick < audio_tail
+                || tick + AAC_SAMPLES > audio_limit
+                || (rolling && fragment.end > cut)
+            {
                 continue;
             }
             audio.push(Unit {
@@ -312,6 +365,7 @@ impl<'a> Selection<'a> {
             end_ns: end,
             cut_ns: cut,
             earlier_cut,
+            rolling,
         })
     }
 
@@ -1015,7 +1069,7 @@ pub(super) fn write_checked(
                     &video.payload,
                 )
                 .map_err(|error| error.with_cut(written_cut))?;
-            written_cut = closed_cut(unit).or(written_cut);
+            written_cut = closed_cut(unit, selection.rolling).or(written_cut);
         } else {
             let boundary = videos.peek().map_or(i64::MAX, |v| v.fragment.start);
             let count = audio
@@ -1092,6 +1146,12 @@ mod tests {
                 matches!(result, Err(WriteError::Input(error)) if error.raw_os_error() == Some(libc::EIO))
             );
         }
+    }
+
+    #[test]
+    fn gop_on_the_resume_boundary_survives_transport_rounding() {
+        assert!(gop_at_or_after(2_099_995_834, 10, 2_100_000_000));
+        assert!(!gop_at_or_after(1_099_995_834, 10, 2_100_000_000));
     }
 
     #[test]

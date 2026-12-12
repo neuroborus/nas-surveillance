@@ -12,7 +12,7 @@ use super::{
 use crate::storage::{EventPartId, Incident, StorageError, insert_part};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     sync::{Arc, Mutex, Weak},
@@ -283,6 +283,12 @@ pub struct RecordingGrant {
 }
 
 impl RecordingGrant {
+    pub(crate) fn has_committed_source(&self) -> bool {
+        self.prefixes
+            .as_ref()
+            .is_some_and(|prefix| prefix.source_end != 0)
+    }
+
     pub(super) fn new(
         source: MediaWriter,
         output: MediaWriter,
@@ -367,7 +373,49 @@ impl Write for JournalWriter {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RecordingReservation {
+    Standalone,
+    Handoff,
+    Rollover,
+}
+
 impl MediaStorage {
+    pub(crate) fn queue_rollover_stop(&mut self, id: MediaId, stop: i64) {
+        self.pending_rollover_stops.entry(id).or_insert(stop);
+    }
+
+    pub(crate) fn has_pending_rollover_stops(&self) -> bool {
+        !self.pending_rollover_stops.is_empty()
+    }
+
+    pub(crate) fn persist_next_rollover_stop(&mut self) -> Result<bool, MediaError> {
+        if let Some((&id, &stop)) = self.pending_rollover_stops.first_key_value() {
+            // An error leaves the original timestamp queued. A missing row
+            // or a released pin has already ended this rollover.
+            self.write_handoff_stop(id, stop)?;
+            self.pending_rollover_stops.remove(&id);
+        }
+        Ok(self.has_pending_rollover_stops())
+    }
+
+    fn write_handoff_stop(&self, id: MediaId, stop: i64) -> Result<usize, MediaError> {
+        Ok(self.storage.db.execute(
+            "UPDATE media SET recording_stop_ns = min(coalesce(recording_stop_ns, ?2), ?2)
+             WHERE id = ?1 AND handoff = 1 AND (phase = 'writing' OR EXISTS (
+                 SELECT 1 FROM recording_rollovers WHERE parent = ?1 AND pinned = 1
+             ))",
+            (id.0, stop),
+        )?)
+    }
+
+    fn require_saved_rollover_stop(&self, id: MediaId) -> Result<(), MediaError> {
+        if self.pending_rollover_stops.contains_key(&id) {
+            return Err(StorageError::Busy.into());
+        }
+        Ok(())
+    }
+
     /// Sweep eligible retention, then durably allocate the part and its entire
     /// grant in one transaction. File setup is retried separately by media ID.
     pub fn reserve_recording(
@@ -450,12 +498,16 @@ impl MediaStorage {
         &self,
         sweep: &mut super::Sweep,
     ) -> Result<Vec<MediaId>, MediaError> {
-        // Page the existing index before filtering by phase and handoff so
-        // a sparse match cannot scan the whole range under the store lock.
+        // Page the existing index before filtering so a sparse match cannot
+        // scan the whole range under the lock. A frozen rollover layout marks
+        // service writers whose recovery belongs to the archive publisher.
         let page = sweep.page_through(
             &self.storage.db,
             self.writer_recovery_through,
-            "SELECT id, phase = 'writing' AND handoff FROM media INDEXED BY media_writers
+            "SELECT id, phase = 'writing' AND handoff
+                AND rollover_layout_bytes IS NULL
+                AND NOT EXISTS (SELECT 1 FROM recording_rollovers r WHERE r.parent = media.id AND r.pinned = 1)
+             FROM media INDEXED BY media_writers
              WHERE id > ? AND id <= ? AND phase != 'ready'
                AND (phase != 'deleting' OR closed_ms IS NULL)
              ORDER BY id LIMIT ?",
@@ -474,10 +526,19 @@ impl MediaStorage {
         sweep.page(
             &self.storage.db,
             super::LAST_MEDIA,
-            "SELECT id, phase FROM media INDEXED BY media_writers WHERE id > ? AND id <= ?
-             AND phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL) AND part IS NOT NULL
-             AND journal_fragment_bytes > 0 AND writeback_failed = 0 AND writeback_pending = 0
-             ORDER BY id LIMIT ?",
+            "WITH writers AS (
+                 SELECT id FROM media INDEXED BY media_writers
+                 WHERE id > ?1 AND id <= ?2 AND phase != 'ready'
+                   AND (phase != 'deleting' OR closed_ms IS NULL) AND part IS NOT NULL
+                   AND journal_fragment_bytes > 0 AND writeback_failed = 0 AND writeback_pending = 0
+                 ORDER BY id LIMIT ?3
+             ), retained AS (
+                 SELECT parent AS id FROM recording_rollovers
+                 WHERE pinned = 1 AND parent > ?1 AND parent <= ?2
+                 ORDER BY parent LIMIT ?3
+             ), candidates AS (SELECT id FROM writers UNION SELECT id FROM retained)
+             SELECT m.id, m.phase FROM candidates c JOIN media m ON m.id = c.id
+             ORDER BY m.id LIMIT ?3",
             |row| row.get(1),
         )
     }
@@ -528,7 +589,9 @@ impl MediaStorage {
         start: RecordingStart,
         limits: RecordingLimits,
         total: u64,
-        handoff: bool,
+        reservation: RecordingReservation,
+        parent: Option<(ArchiveParent, BoundPrefix)>,
+        eligible: impl Fn() -> bool,
     ) -> Result<RecordingAllocation, MediaError> {
         // Both limits can change while the pool lock is being acquired.
         self.check_recording_capacity(total)?;
@@ -539,6 +602,7 @@ impl MediaStorage {
         // Check after acquiring the transaction so a start delayed in the
         // pool or SQLite cannot allocate after the shutdown fence closes.
         check_cancelled(&|| self.owner.admission.is_closed())?;
+        let handoff = !matches!(reservation, RecordingReservation::Standalone);
         let part = match start {
             RecordingStart::Incident { triggered_at_ms } => {
                 Storage::insert_incident(&tx, triggered_at_ms, &self.storage.delivery_routes)?
@@ -573,6 +637,41 @@ impl MediaStorage {
             ),
         )?;
         let media = MediaId(tx.last_insert_rowid());
+        if let Some((parent, proof)) = &parent {
+            let linked = tx.execute(
+                "UPDATE recording_rollovers SET successor = ?2
+                 WHERE parent = ?1 AND successor IS NULL AND pinned = 1 AND cut_ns = ?5
+                   AND source_claim = ?6 AND journal_claim = ?7 AND source_end = ?8
+                   AND journal_end = ?9 AND digest = ?10 AND admitted_source = ?11
+                   AND admitted_journal = ?12 AND output_limit = ?13
+                   AND EXISTS (SELECT 1 FROM media m JOIN event_parts p ON p.id = m.part
+                     WHERE m.id = ?1 AND m.handoff = 1 AND p.incident_id = ?3 AND p.id = ?4
+                       AND m.source_identity = source_claim AND m.journal_identity = journal_claim
+                       AND m.replay_source_bytes >= source_end AND m.replay_journal_bytes >= journal_end)",
+                rusqlite::params![parent.allocation.media.0, media.0, part.incident.0,
+                    parent.allocation.part.id.0, parent.cut, &proof.source.identity,
+                    &proof.journal.identity, proof.ends.0, proof.ends.1, &proof.digest,
+                    proof.limits.0, proof.limits.1, proof.limits.2],
+            )?;
+            if linked != 1 {
+                return Err(MediaError::Unavailable);
+            }
+        }
+        if matches!(reservation, RecordingReservation::Rollover) {
+            tx.execute(
+                "UPDATE media SET rollover_layout_bytes = ?2 WHERE id = ?1",
+                (
+                    media.0,
+                    limits.source + limits.journal_fragments + limits.journal_terminal,
+                ),
+            )?;
+        }
+        if !eligible() {
+            return Err(MediaError::Unavailable);
+        }
+        if let Some((_, proof)) = &parent {
+            proof.check_paths()?;
+        }
         tx.commit()?;
         Ok(RecordingAllocation { part, media })
     }
@@ -642,6 +741,23 @@ impl Owner<'_> {
         now_ms: i64,
         handoff: bool,
     ) -> Result<RecordingAllocation, MediaError> {
+        let reservation = if handoff {
+            RecordingReservation::Handoff
+        } else {
+            RecordingReservation::Standalone
+        };
+        self.reserve_recording_for(start, limits, now_ms, reservation, None, || true)
+    }
+
+    fn reserve_recording_for(
+        &mut self,
+        start: RecordingStart,
+        limits: RecordingLimits,
+        now_ms: i64,
+        reservation: RecordingReservation,
+        parent: Option<(ArchiveParent, BoundPrefix)>,
+        eligible: impl Fn() -> bool,
+    ) -> Result<RecordingAllocation, MediaError> {
         let total = limits.total()?;
         if now_ms < 0
             || matches!(start, RecordingStart::Incident { triggered_at_ms } if triggered_at_ms < 0)
@@ -662,14 +778,28 @@ impl Owner<'_> {
             limits.journal_fragments + limits.journal_terminal,
             budget.unit,
         );
-        let reservation = PoolReservation::reserve(&space, &budget, blocks, None)?;
+        let pool = PoolReservation::reserve(&space, &budget, blocks, None)?;
         #[cfg(test)]
         if let Some(stall) = self.access(|store| Ok(store.stall_admission.take()))? {
             stall();
         }
-        let allocation =
-            self.access(|store| store.allocate_recording(start, limits, total, handoff))?;
-        reservation.commit();
+        if !eligible() {
+            return Err(MediaError::Unavailable);
+        }
+        let parent = parent
+            .map(|(parent, proof)| {
+                #[cfg(test)]
+                if let Some(stall) = self.access(|store| Ok(store.stall_rollover_binding.take()))? {
+                    stall();
+                }
+                proof.check_entries()?;
+                Ok::<_, MediaError>((parent, proof))
+            })
+            .transpose()?;
+        let allocation = self.access(|store| {
+            store.allocate_recording(start, limits, total, reservation, parent, eligible)
+        })?;
+        pool.commit();
         Ok(allocation)
     }
 
@@ -931,7 +1061,11 @@ impl RecordingCredit {
 
         let mut tracked = false;
         for (kind, claim, limit) in [
-            (WriterFile::Source, &io.source, media.source_bytes),
+            (
+                WriterFile::Source,
+                &io.source,
+                media.pinned_source.unwrap_or(media.source_bytes),
+            ),
             (WriterFile::Output, &io.output, media.output_bytes),
             (WriterFile::Journal, &io.journal, media.journal_bytes()),
         ] {
@@ -1181,11 +1315,17 @@ impl WriteSpace {
         operation: io::Result<()>,
     ) -> io::Result<()> {
         #[cfg(test)]
-        let setup_error = (key.1 == WriterFile::Journal)
-            .then(|| self.fail_next_handoff_journal_sync.take())
-            .flatten();
-        let tracked = self.files.get_mut(&key).expect("guarded descriptor");
+        let setup_error = if self
+            .fail_next_handoff_sync
+            .is_some_and(|(file, _)| file == key.1)
+        {
+            self.fail_next_handoff_sync.take().map(|(_, errno)| errno)
+        } else {
+            None
+        };
+        let tracked = self.files.get_mut(&key).ok_or(io::ErrorKind::Other)?;
         let result = operation.and_then(|()| {
+            same_entry(claim, file)?;
             #[cfg(test)]
             if let Some(errno) = setup_error {
                 return Err(io::Error::from_raw_os_error(errno));
@@ -1232,6 +1372,57 @@ impl RecordingGrant {
         Ok(())
     }
 
+    pub(super) fn resume_prefix(
+        &mut self,
+        ends: (u64, u64),
+        digest: Option<&[u8]>,
+        verified: Option<&HandoffVerification>,
+    ) -> Result<(), MediaError> {
+        let prefixes = if let Some(verified) = verified.filter(|_| ends.1 != 0) {
+            let proof = &verified.prefix;
+            let source = &self.source.file;
+            let journal = &self.journal.writer.file;
+            if proof.limits != ends
+                || proof.files
+                    != Some((
+                        FileVersion::read(source)?,
+                        Some(FileVersion::read(journal)?),
+                    ))
+                || digest != Some(proof.hashes.digest().as_slice())
+            {
+                return Err(MediaError::File);
+            }
+            proof.hashes.clone()
+        } else {
+            let mut prefixes = Prefixes::default();
+            prefixes.extend(&self.source.file, &self.journal.writer.file, ends)?;
+            if ends.1 != 0 && digest != Some(prefixes.digest().as_slice()) {
+                return Err(MediaError::File);
+            }
+            prefixes
+        };
+        self.source.seek(SeekFrom::Start(ends.0))?;
+        self.journal.seek(SeekFrom::Start(ends.1))?;
+        self.prefixes = Some(prefixes);
+        Ok(())
+    }
+
+    pub(crate) fn remember_checkpoint(
+        &self,
+        verified: &mut HandoffVerification,
+    ) -> Result<(FileVersion, u64), MediaError> {
+        let hashes = self.prefixes.clone().ok_or(MediaError::Unavailable)?;
+        let source = FileVersion::read(&self.source.file)?;
+        let journal = FileVersion::read(&self.journal.writer.file)?;
+        let end = hashes.journal_end;
+        verified.prefix = HashProgress {
+            files: Some((source, Some(journal))),
+            limits: (hashes.source_end, end),
+            hashes,
+        };
+        Ok((journal, end))
+    }
+
     pub(crate) fn seal_handoff(&mut self, record: &[u8]) -> Result<(), MediaError> {
         let end = self
             .prefixes
@@ -1269,7 +1460,232 @@ pub(crate) struct HandoffInputs {
     pub seal: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveParent {
+    pub allocation: RecordingAllocation,
+    pub cut: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RolloverState {
+    pub cut: i64,
+    pub floor: Option<i64>,
+    pub successor: Option<MediaId>,
+    pub no_prefix: bool,
+    pub pinned: bool,
+    pub transferred: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileVersion {
+    device: u64,
+    inode: u64,
+    length: u64,
+    changed: (i64, i64),
+    modified: (i64, i64),
+}
+
+impl FileVersion {
+    pub(crate) fn read(file: &File) -> io::Result<Self> {
+        Ok(Self::from_metadata(&file.metadata()?))
+    }
+
+    fn from_metadata(stat: &fs::Metadata) -> Self {
+        Self {
+            device: stat.dev(),
+            inode: stat.ino(),
+            length: stat.len(),
+            changed: (stat.ctime(), stat.ctime_nsec()),
+            modified: (stat.mtime(), stat.mtime_nsec()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HandoffVerification {
+    installed: HashProgress,
+    bound: HashProgress,
+    prefix: HashProgress,
+}
+
+#[derive(Clone, Default)]
+struct HashProgress {
+    files: Option<(FileVersion, Option<FileVersion>)>,
+    limits: (u64, u64),
+    hashes: Prefixes,
+}
+
+impl HashProgress {
+    fn verify(
+        &mut self,
+        source: &File,
+        journal: Option<&File>,
+        limits: (u64, u64),
+        expected: &[u8],
+        budget: &mut u64,
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> Result<bool, MediaError> {
+        let files = (
+            FileVersion::read(source)?,
+            journal.map(FileVersion::read).transpose()?,
+        );
+        if self.files != Some(files) || self.limits != limits {
+            self.files = Some(files);
+            self.limits = limits;
+            self.hashes = Prefixes::default();
+        }
+        let mut hashes = self.hashes.clone();
+        let source_end = limits.0.min(hashes.source_end.saturating_add(*budget));
+        let consumed = source_end - hashes.source_end;
+        let read = |file: &File, start, end, hash: &mut Sha256| match hash_range(
+            file, start, end, hash, check,
+        ) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(error) => Err(MediaError::from(error)),
+        };
+        if !read(source, hashes.source_end, source_end, &mut hashes.source)? {
+            return Ok(false);
+        }
+        hashes.source_end = source_end;
+        *budget -= consumed;
+        if let Some(journal) = journal {
+            let end = limits.1.min(hashes.journal_end.saturating_add(*budget));
+            let consumed = end - hashes.journal_end;
+            if !read(journal, hashes.journal_end, end, &mut hashes.journal)? {
+                return Ok(false);
+            }
+            hashes.journal_end = end;
+            *budget -= consumed;
+        }
+        self.hashes = hashes;
+        if files
+            != (
+                FileVersion::read(source)?,
+                journal.map(FileVersion::read).transpose()?,
+            )
+        {
+            self.files = None;
+            return Err(MediaError::State(StorageError::Busy));
+        }
+        if (self.hashes.source_end, self.hashes.journal_end) != limits {
+            return Err(MediaError::State(StorageError::Busy));
+        }
+        Ok(if journal.is_some() {
+            self.hashes.digest().as_slice() == expected
+        } else {
+            self.hashes.source.clone().finalize().as_slice() == expected
+        })
+    }
+}
+
+struct BoundPrefix {
+    source: SourceClaim,
+    journal: SourceClaim,
+    ends: (u64, u64),
+    digest: Vec<u8>,
+    limits: (u64, u64, u64),
+    checked: Option<[FileVersion; 2]>,
+}
+
+impl BoundPrefix {
+    fn entries(&self) -> Result<[FileVersion; 2], MediaError> {
+        let stat = |claim: &SourceClaim| {
+            let file = FileIo::open(claim)?.ok_or(MediaError::File)?;
+            let m = file.metadata()?;
+            if m.nlink() != 1 {
+                return Err(MediaError::File);
+            }
+            Ok(FileVersion::read(&file)?)
+        };
+        Ok([stat(&self.source)?, stat(&self.journal)?])
+    }
+
+    fn bind_entries(&mut self, checked: Option<&HashProgress>) -> Result<(), MediaError> {
+        let entries = self.entries()?;
+        if let Some(checked) = checked {
+            if checked.files != Some((entries[0], Some(entries[1])))
+                || (checked.hashes.source_end, checked.hashes.journal_end) != self.ends
+                || checked.hashes.digest().as_slice() != self.digest
+            {
+                return Err(MediaError::State(StorageError::Busy));
+            }
+        } else {
+            self.verify()?;
+            if entries != self.entries()? {
+                return Err(MediaError::Unavailable);
+            }
+        }
+        self.checked = Some(entries);
+        Ok(())
+    }
+
+    fn check_entries(&self) -> Result<(), MediaError> {
+        if self.checked == Some(self.entries()?) {
+            Ok(())
+        } else {
+            Err(MediaError::Unavailable)
+        }
+    }
+
+    // Recheck the named inodes at commit, after waiting for the owner and
+    // SQLite. The earlier descriptor pass verifies their claims and bytes.
+    fn check_paths(&self) -> Result<(), MediaError> {
+        let expected = self.checked.ok_or(MediaError::Unavailable)?;
+        for (claim, version) in [&self.source, &self.journal].into_iter().zip(expected) {
+            let stat = fs::symlink_metadata(&claim.path)?;
+            if !stat.is_file() || stat.nlink() != 1 || FileVersion::from_metadata(&stat) != version
+            {
+                return Err(MediaError::Unavailable);
+            }
+        }
+        Ok(())
+    }
+
+    fn verify(&self) -> Result<(), MediaError> {
+        if self.matches()? {
+            Ok(())
+        } else {
+            Err(MediaError::File)
+        }
+    }
+
+    fn matches(&self) -> Result<bool, MediaError> {
+        let (Some(source), Some(journal)) =
+            (FileIo::open(&self.source)?, FileIo::open(&self.journal)?)
+        else {
+            return Ok(false);
+        };
+        if source.metadata()?.nlink() != 1 || journal.metadata()?.nlink() != 1 {
+            return Ok(false);
+        }
+        let mut prefixes = Prefixes::default();
+        match prefixes.extend(&source, &journal, self.ends) {
+            Ok(()) => Ok(self.digest == prefixes.digest()),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+pub(crate) struct OutputDigest {
+    version: FileVersion,
+    generation: Option<u64>,
+    offset: u64,
+    hash: Sha256,
+}
+
+impl OutputDigest {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.version.length
+    }
+
+    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
+        (self.offset == self.bytes()).then(|| self.hash.clone().finalize().into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ValidatedOutput {
     pub bytes: u64,
     pub start_ns: i64,
@@ -1280,6 +1696,13 @@ pub(crate) struct ValidatedOutput {
 }
 
 impl ValidatedOutput {
+    pub(crate) fn matches_digest(&self, digest: &OutputDigest) -> bool {
+        self.bytes == digest.bytes()
+            && digest
+                .digest()
+                .is_some_and(|digest| digest.as_slice() == self.digest)
+    }
+
     fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             bytes: row.get(0)?,
@@ -1304,6 +1727,64 @@ pub(crate) struct Handoff<'a> {
 }
 
 impl MediaStorage {
+    pub(super) fn rollover(&self, id: MediaId) -> Result<Option<RolloverState>, MediaError> {
+        Ok(self
+            .storage
+            .db
+            .query_row(
+                "SELECT cut_ns, floor_ns, successor, no_prefix, pinned, transferred
+             FROM recording_rollovers WHERE parent = ?",
+                [id.0],
+                |row| {
+                    Ok(RolloverState {
+                        cut: row.get(0)?,
+                        floor: row.get(1)?,
+                        successor: row.get::<_, Option<i64>>(2)?.map(MediaId),
+                        no_prefix: row.get(3)?,
+                        pinned: row.get(4)?,
+                        transferred: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    fn rollover_prefix(&self, id: MediaId) -> Result<BoundPrefix, MediaError> {
+        self.storage
+            .db
+            .query_row(
+                "SELECT r.source_claim, r.journal_claim, r.source_end, r.journal_end, r.digest,
+                    r.admitted_source, r.admitted_journal, r.output_limit
+             FROM recording_rollovers r JOIN media m ON m.id = r.parent
+             WHERE r.parent = ? AND r.pinned = 1 AND r.source_claim = m.source_identity
+               AND r.journal_claim = m.journal_identity AND r.source_end <= m.replay_source_bytes
+               AND r.journal_end <= m.replay_journal_bytes",
+                [id.0],
+                |row| {
+                    Ok(BoundPrefix {
+                        source: SourceClaim {
+                            path: self.archive.path.join(format!("media-{}.stage", id.0)),
+                            identity: row.get(0)?,
+                            digest: None,
+                            observe_identity: self.observe_identity,
+                        },
+                        journal: SourceClaim {
+                            path: self.journal_path(id),
+                            identity: row.get(1)?,
+                            digest: None,
+                            observe_identity: self.observe_identity,
+                        },
+                        ends: (row.get(2)?, row.get(3)?),
+                        digest: row.get(4)?,
+                        limits: (row.get(5)?, row.get(6)?, row.get(7)?),
+                        checked: None,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(MediaError::Unavailable)
+    }
+
     pub(crate) fn handoff_incident(&self, id: MediaId) -> Result<Option<Incident>, MediaError> {
         Ok(self
             .storage
@@ -1331,16 +1812,28 @@ impl MediaStorage {
         after: Option<MediaId>,
     ) -> Result<Vec<(MediaId, Option<RecoveryTransition>)>, MediaError> {
         let mut query = self.storage.db.prepare(
-            "SELECT id, phase = 'deleting'
-                        OR (phase = 'writing' AND replay_journal_bytes = 0 AND handoff_failed != 0)
-             FROM media INDEXED BY media_writers
-             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL)
-                 AND handoff = 1 AND id > ? ORDER BY id LIMIT ?",
+            "WITH writers AS (
+                 SELECT id FROM media INDEXED BY media_writers
+                 WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL)
+                   AND handoff = 1 AND id > ?1 AND (
+                       id > ?3 OR rollover_layout_bytes IS NOT NULL
+                   ) ORDER BY id LIMIT ?2
+             ), retained AS (
+                 SELECT parent AS id FROM recording_rollovers
+                 WHERE pinned = 1 AND parent > ?1 ORDER BY parent LIMIT ?2
+             ), candidates AS (SELECT id FROM writers UNION SELECT id FROM retained)
+             SELECT m.id, (m.phase = 'deleting' AND NOT EXISTS (
+                           SELECT 1 FROM recording_rollovers r WHERE r.parent = m.id AND r.pinned = 1))
+                        OR (m.phase = 'writing' AND m.replay_journal_bytes = 0 AND m.handoff_failed != 0),
+                    EXISTS (SELECT 1 FROM recording_rollovers r WHERE r.successor = m.id AND r.pinned = 1)
+             FROM candidates c JOIN media m ON m.id = c.id
+             ORDER BY m.id LIMIT ?2",
         )?;
-        let after = after.map_or(0, |id| id.0).max(self.writer_recovery_through);
-        let rows = query.query_map((after, super::BATCH), |row| {
+        let after = after.map_or(0, |id| id.0);
+        let rows = query.query_map((after, super::BATCH, self.writer_recovery_through), |row| {
             let id = MediaId(row.get(0)?);
             let deleting: bool = row.get(1)?;
+            let waiting_on_parent: bool = row.get(2)?;
             let transition = if deleting {
                 RecoveryTransition::Retirement
             } else {
@@ -1348,7 +1841,10 @@ impl MediaStorage {
             };
             Ok((
                 id,
-                self.require_idle_writer(id).is_ok().then_some(transition),
+                (!waiting_on_parent
+                    && self.require_saved_rollover_stop(id).is_ok()
+                    && self.require_idle_writer(id).is_ok())
+                .then_some(transition),
             ))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1356,6 +1852,344 @@ impl MediaStorage {
 }
 
 impl<'a> MediaProducer<'a> {
+    pub(crate) fn prepare_rollover(&self, parent: ArchiveParent) -> Result<(), MediaError> {
+        self.prepare_rollover_checked(parent, None)
+    }
+
+    fn prepare_rollover_checked(
+        &self,
+        parent: ArchiveParent,
+        checked: Option<&HashProgress>,
+    ) -> Result<(), MediaError> {
+        if !(0..i64::MAX / 2).contains(&parent.cut) {
+            return Err(MediaError::Unavailable);
+        }
+        let id = parent.allocation.media;
+        let mut owner = Owner::Shared(self.storage);
+        let (media, mut prefix) = owner.access(|store| {
+            let media = store.get(id, "writing")?;
+            if !media.handoff
+                || store.recording_state(id)?.map(|s| s.allocation) != Some(parent.allocation)
+            {
+                return Err(MediaError::Unavailable);
+            }
+            let io = store.file_io(&media);
+            let digest = store
+                .storage
+                .db
+                .query_row(
+                    "SELECT prefix_digest FROM media WHERE id = ?
+                 AND replay_journal_bytes > 0 AND prefix_digest IS NOT NULL
+                 AND handoff_pending = 0 AND (handoff_failed = 0 OR handoff_pressure = 1)",
+                    [id.0],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()?
+                .ok_or(MediaError::Unavailable)?;
+            let prefix = BoundPrefix {
+                source: io.source,
+                journal: io.journal,
+                ends: (
+                    media.replay_source_bytes.unwrap_or(0),
+                    media.replay_journal_bytes.unwrap_or(0),
+                ),
+                digest,
+                limits: (
+                    media.source_bytes,
+                    media.journal_bytes(),
+                    media.output_bytes,
+                ),
+                checked: None,
+            };
+            if prefix.ends.0 > media.source_bytes || prefix.ends.1 > media.journal_fragment_bytes {
+                return Err(MediaError::Unavailable);
+            }
+            Ok((media, prefix))
+        })?;
+        prefix.bind_entries(checked)?;
+        owner.access(|store| {
+            let tx = store.storage.db.transaction()?;
+            let changed = tx.execute(
+                "INSERT INTO recording_rollovers(parent, source_claim, journal_claim,
+                     source_end, journal_end, digest, cut_ns, output_limit,
+                     admitted_source, admitted_journal, source_limit, journal_limit)
+                 SELECT id, source_identity, journal_identity, ?2, ?3, ?4, ?5, output_bytes,
+                        source_bytes, journal_fragment_bytes + journal_terminal_bytes,
+                        source_bytes, journal_fragment_bytes + journal_terminal_bytes
+                 FROM media WHERE id = ?1 AND phase = 'writing' AND handoff = 1
+                   AND source_identity = ?6 AND journal_identity = ?7
+                   AND replay_source_bytes = ?2 AND replay_journal_bytes = ?3
+                   AND prefix_digest = ?4 AND handoff_pending = 0
+                   AND source_bytes = ?8 AND journal_fragment_bytes + journal_terminal_bytes = ?9
+                 ON CONFLICT(parent) DO NOTHING",
+                (
+                    id.0,
+                    prefix.ends.0,
+                    prefix.ends.1,
+                    &prefix.digest,
+                    parent.cut,
+                    &prefix.source.identity,
+                    &prefix.journal.identity,
+                    media.source_bytes,
+                    media.journal_bytes(),
+                ),
+            )?;
+            if changed == 0 {
+                tx.rollback()?;
+                if !store.rollover(id)?.is_some_and(|r| r.cut == parent.cut) {
+                    return Err(MediaError::Unavailable);
+                }
+                return Ok(());
+            }
+            tx.execute(
+                "UPDATE media SET rollover_layout_bytes = coalesce(rollover_layout_bytes, ?2)
+                 WHERE id = ?1",
+                (id.0, media.source_bytes + media.journal_bytes()),
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn rollover(&self, id: MediaId) -> Result<Option<RolloverState>, MediaError> {
+        Owner::Shared(self.storage).access(|store| store.rollover(id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_rollover(
+        &self,
+        parent: ArchiveParent,
+        limits: RecordingLimits,
+        now_ms: i64,
+    ) -> Result<RecordingAllocation, MediaError> {
+        self.reserve_rollover_if(parent, limits, now_ms, || true)
+    }
+
+    pub(crate) fn reserve_rollover_if(
+        &self,
+        parent: ArchiveParent,
+        limits: RecordingLimits,
+        now_ms: i64,
+        eligible: impl Fn() -> bool,
+    ) -> Result<RecordingAllocation, MediaError> {
+        self.reserve_checked_rollover(parent, limits, now_ms, None, eligible)
+    }
+
+    pub(crate) fn reserve_checked_rollover(
+        &self,
+        parent: ArchiveParent,
+        limits: RecordingLimits,
+        now_ms: i64,
+        checked: Option<&HandoffVerification>,
+        eligible: impl Fn() -> bool,
+    ) -> Result<RecordingAllocation, MediaError> {
+        if !eligible() {
+            return Err(MediaError::Unavailable);
+        }
+        if limits.journal_terminal < SEAL_MAX || limits.journal_fragments < 512 {
+            return Err(MediaError::Unavailable);
+        }
+        let id = parent.allocation.media;
+        let mut owner = Owner::Shared(self.storage);
+        let existing = owner.access(|store| {
+            let state = store.rollover(id)?.ok_or(MediaError::Unavailable)?;
+            if state.cut != parent.cut
+                || store.recording_state(id)?.map(|s| s.allocation) != Some(parent.allocation)
+            {
+                return Err(MediaError::Unavailable);
+            }
+            state
+                .successor
+                .map(|id| {
+                    store
+                        .recording_state(id)?
+                        .map(|state| state.allocation)
+                        .ok_or(MediaError::Unavailable)
+                })
+                .transpose()
+        })?;
+        let mut prefix = owner.access(|store| store.rollover_prefix(id))?;
+        prefix.bind_entries(checked.map(|progress| &progress.bound))?;
+        if let Some(existing) = existing {
+            return if eligible() {
+                Ok(existing)
+            } else {
+                Err(MediaError::Unavailable)
+            };
+        }
+        #[cfg(test)]
+        let limits =
+            owner.access(|store| Ok(store.next_rollover_limits.take().unwrap_or(limits)))?;
+        owner.reserve_recording_for(
+            RecordingStart::Successor(parent.allocation.part.incident),
+            limits,
+            now_ms,
+            RecordingReservation::Rollover,
+            Some((parent, prefix)),
+            eligible,
+        )
+    }
+
+    pub(crate) fn rollover_admission(
+        &self,
+        parent: ArchiveParent,
+    ) -> Result<Option<(RecordingAllocation, i64)>, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            Ok(store
+                .storage
+                .db
+                .query_row(
+                    "SELECT s.id, s.part, r.floor_ns
+             FROM recording_rollovers r JOIN media m ON m.id = r.parent
+             JOIN event_parts p ON p.id = m.part
+             JOIN media s ON s.id = r.successor JOIN event_parts q ON q.id = s.part
+             WHERE r.parent = ?1 AND m.part = ?2 AND p.incident_id = ?3 AND q.incident_id = ?3
+               AND r.cut_ns = ?4 AND r.pinned = 1 AND r.transferred = 0 AND r.floor_ns IS NOT NULL
+               AND (r.no_prefix = 1 OR m.phase IN ('ready', 'deleting'))
+               AND s.phase = 'writing' AND s.replay_journal_bytes = 0",
+                    (
+                        parent.allocation.media.0,
+                        parent.allocation.part.id.0,
+                        parent.allocation.part.incident.0,
+                        parent.cut,
+                    ),
+                    |row| {
+                        Ok((
+                            RecordingAllocation {
+                                media: MediaId(row.get(0)?),
+                                part: EventPart {
+                                    id: EventPartId(row.get(1)?),
+                                    incident: parent.allocation.part.incident,
+                                },
+                            },
+                            row.get(2)?,
+                        ))
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    pub(crate) fn resume_floor(&self, id: MediaId) -> Result<Option<i64>, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            Ok(store
+                .storage
+                .db
+                .query_row(
+                    "SELECT floor_ns FROM recording_rollovers r JOIN media m ON m.id = r.parent
+             WHERE r.parent = ? AND (r.no_prefix = 1 OR m.phase IN ('ready', 'deleting'))",
+                    [id.0],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    pub(crate) fn rollover_loss_end(&self, id: MediaId) -> Result<Option<i64>, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            Ok(store
+                .storage
+                .db
+                .query_row(
+                    "SELECT rollover_loss_end_ns FROM media WHERE id = ?",
+                    [id.0],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    pub(crate) fn successor_floor(&self, id: MediaId) -> Result<Option<i64>, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            Ok(store
+                .storage
+                .db
+                .query_row(
+                    "SELECT rollover_start_ns FROM media WHERE id = ?",
+                    [id.0],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    pub(crate) fn rollover_allocation(
+        &self,
+        id: MediaId,
+    ) -> Result<RecordingAllocation, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            store
+                .recording_state(id)?
+                .map(|state| state.allocation)
+                .ok_or(MediaError::Unavailable)
+        })
+    }
+
+    pub(crate) fn uninitialized_handoff(&self, id: MediaId) -> Result<bool, MediaError> {
+        Owner::Shared(self.storage).access(|store| Ok(store.storage.db.query_row(
+            "SELECT replay_journal_bytes = 0 AND handoff_failed IN (0, 1, 3)
+                    AND handoff_pending IN (0, 1, 3) FROM media WHERE id = ? AND phase = 'writing' AND handoff = 1",
+            [id.0], |row| row.get(0),
+        ).optional()?.unwrap_or(false)))
+    }
+
+    pub(crate) fn successor_endpoint(
+        &self,
+        id: MediaId,
+        end: i64,
+        stop: Option<i64>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<i64, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            store.require_idle_writer(id)?;
+            let tx = store.storage.db.transaction()?;
+            check_cancelled(cancelled)?;
+            let endpoint = tx.query_row(
+                "UPDATE recording_rollovers SET successor_end_ns = min(
+                     coalesce(successor_end_ns, ?2), coalesce(?3, successor_end_ns, ?2))
+                 WHERE successor = ?1 AND pinned = 1 AND transferred = 0
+                 RETURNING successor_end_ns",
+                (id.0, end, stop),
+                |row| row.get::<_, i64>(0),
+            )?;
+            if let Some(stop) = stop {
+                tx.execute(
+                    "UPDATE media SET recording_stop_ns = min(coalesce(recording_stop_ns, ?2), ?2)
+                     WHERE id = ?1 AND phase = 'writing'",
+                    (id.0, stop),
+                )?;
+            }
+            tx.commit()?;
+            Ok(endpoint)
+        })
+    }
+
+    pub(crate) fn rollover_outcome(
+        &self,
+        id: MediaId,
+        floor: i64,
+        no_prefix: bool,
+    ) -> Result<(), MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            let changed = store.storage.db.execute(
+                "UPDATE recording_rollovers SET floor_ns = ?2, no_prefix = ?3
+                 WHERE parent = ?1 AND pinned = 1 AND floor_ns IS NULL",
+                (id.0, floor, no_prefix),
+            )?;
+            if changed == 0
+                && !store
+                    .rollover(id)?
+                    .is_some_and(|r| r.floor == Some(floor) && r.no_prefix == no_prefix)
+            {
+                return Err(MediaError::Unavailable);
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn reserve_handoff(
         &self,
         start: RecordingStart,
@@ -1368,8 +2202,85 @@ impl<'a> MediaProducer<'a> {
         Owner::Shared(self.storage).reserve_recording(start, limits, now_ms, true)
     }
 
+    pub(crate) fn reserve_service_handoff(
+        &self,
+        start: RecordingStart,
+        limits: RecordingLimits,
+        now_ms: i64,
+    ) -> Result<RecordingAllocation, MediaError> {
+        if limits.journal_terminal < SEAL_MAX {
+            return Err(MediaError::Unavailable);
+        }
+        Owner::Shared(self.storage).reserve_recording_for(
+            start,
+            limits,
+            now_ms,
+            RecordingReservation::Rollover,
+            None,
+            || true,
+        )
+    }
+
     pub(crate) fn open_handoff_writer(&self, media: MediaId) -> Result<RecordingGrant, MediaError> {
         Owner::Shared(self.storage).open_recording(media, || false, true)
+    }
+
+    pub(crate) fn reserve_successor_writer(&self, media: MediaId) -> Result<Arc<()>, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            store.require_idle_writer(media)?;
+            let ticket = Arc::new(());
+            store.writers.insert(media, Arc::downgrade(&ticket));
+            Ok(ticket)
+        })
+    }
+
+    pub(crate) fn open_successor_writer(
+        &self,
+        media: MediaId,
+        ticket: &Arc<()>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<RecordingGrant, MediaError> {
+        #[cfg(test)]
+        {
+            let stall = Owner::Shared(self.storage).access(|store| {
+                let successor = store.storage.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM recording_rollovers WHERE successor = ?)",
+                    [media.0],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                Ok(successor
+                    .then(|| store.stall_successor_init.take())
+                    .flatten())
+            })?;
+            if let Some(stall) = stall {
+                stall();
+            }
+        }
+        let mut owner = Owner::Shared(self.storage);
+        // Claim registration can contend with other SQLite writers.
+        // The ticket and pending claims survive this retry, before any header is written.
+        for _ in 0..3 {
+            check_cancelled(&cancelled)?;
+            match owner.open_recording_with_ticket(media, &cancelled, true, Some(ticket)) {
+                Err(MediaError::State(StorageError::Busy)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+        check_cancelled(&cancelled)?;
+        owner.open_recording_with_ticket(media, cancelled, true, Some(ticket))
+    }
+
+    pub(crate) fn persist_handoff_stop(&self, id: MediaId, stop: i64) -> Result<(), MediaError> {
+        Owner::Shared(self.storage).access(|store| match store.write_handoff_stop(id, stop) {
+            Ok(1) => Ok(()),
+            Ok(_) => Err(MediaError::Unavailable),
+            Err(error) => {
+                store.queue_rollover_stop(id, stop);
+                Err(error)
+            }
+        })
     }
 
     pub(crate) fn set_handoff_closure(
@@ -1377,11 +2288,25 @@ impl<'a> MediaProducer<'a> {
         id: MediaId,
         cap_ns: i64,
         closed_ms: i64,
+        stop: Option<i64>,
     ) -> Result<(), MediaError> {
         let space = Owner::Shared(self.storage).access(|store| {
             let budget = store.writer_budget(Volume::Archive);
             Ok(Arc::clone(&store.spaces[budget.pool]))
         })?;
+        // Serialize with the staging writer through the pool, after releasing
+        // the owner mutex shared with intent and delivery.
+        let space = space.lock().map_err(|_| MediaError::File)?;
+        let changed = space.failure_db.execute(
+            "UPDATE media SET handoff_cap_ns = ?2, handoff_closed_ms = ?3,
+                              recording_stop_ns = min(coalesce(recording_stop_ns, ?4), coalesce(?4, recording_stop_ns))
+             WHERE id = ?1 AND handoff = 1 AND phase = 'writing' AND seal_bytes = 0",
+            (id.0, cap_ns, closed_ms, stop),
+        )?;
+        if changed != 1 {
+            return Err(MediaError::Unavailable);
+        }
+        drop(space);
         #[cfg(test)]
         {
             let stall = Owner::Shared(self.storage).access(|store| Ok(store.stall_seal.take()))?;
@@ -1389,18 +2314,105 @@ impl<'a> MediaProducer<'a> {
                 stall();
             }
         }
-        // Serialize with the staging writer through the pool, after releasing
-        // the owner mutex shared with intent and delivery.
-        let space = space.lock().map_err(|_| MediaError::File)?;
-        let changed = space.failure_db.execute(
-            "UPDATE media SET handoff_cap_ns = ?2, handoff_closed_ms = ?3
-             WHERE id = ?1 AND handoff = 1 AND phase = 'writing' AND seal_bytes = 0",
-            (id.0, cap_ns, closed_ms),
+        Ok(())
+    }
+
+    pub(crate) fn requested_recording_stop(&self, id: MediaId) -> Result<Option<i64>, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            store.require_saved_rollover_stop(id)?;
+            Ok(store
+                .storage
+                .db
+                .query_row(
+                    "SELECT recording_stop_ns FROM media WHERE id = ?",
+                    [id.0],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    pub(super) fn settle_rollover_audio(
+        db: &rusqlite::Connection,
+        successor: MediaId,
+        installed: bool,
+    ) -> Result<(), MediaError> {
+        let mut query = db.prepare(
+            "SELECT r.parent, o.capture_coverage FROM recording_rollovers r
+             JOIN recording_outcomes o ON o.media = r.parent
+             WHERE r.successor = ?1 AND o.coverage_successor IS NULL
+               AND o.capture_coverage IS NOT NULL
+             UNION ALL
+             SELECT media, capture_coverage FROM recording_outcomes
+             WHERE coverage_successor = ?1 AND capture_coverage IS NOT NULL",
         )?;
-        if changed != 1 {
-            return Err(MediaError::Unavailable);
+        let bindings = query
+            .query_map([successor.0], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let audio = if installed {
+            let bytes = db
+                .query_row(
+                    "SELECT capture_coverage FROM recording_outcomes WHERE media = ?",
+                    [successor.0],
+                    |row| row.get::<_, Option<Vec<u8>>>(0),
+                )
+                .optional()?
+                .flatten();
+            bytes
+                .map(|bytes| {
+                    serde_json::from_slice::<crate::recording::ArchiveCoverage>(&bytes)
+                        .map(|report| report.published_audio_ns)
+                        .map_err(|_| MediaError::File)
+                })
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for (parent, bytes) in bindings {
+            Self::settle_audio_record(db, parent, &bytes, &audio, None)?;
         }
         Ok(())
+    }
+
+    fn settle_audio_record(
+        db: &rusqlite::Connection,
+        parent: i64,
+        bytes: &[u8],
+        audio: &[std::ops::Range<i64>],
+        stop: Option<i64>,
+    ) -> Result<(), MediaError> {
+        let mut report: crate::recording::ArchiveCoverage =
+            serde_json::from_slice(bytes).map_err(|_| MediaError::File)?;
+        if report.deferred_audio_ns.is_empty()
+            && stop.is_none_or(|stop| stop <= report.selected_ns.end)
+        {
+            return Ok(());
+        }
+        if let Some(stop) = stop {
+            report.extend_unavailable(stop);
+        }
+        report.settle_audio(audio);
+        let bytes = serde_json::to_vec(&report).map_err(|_| MediaError::File)?;
+        db.execute(
+            "UPDATE recording_outcomes SET capture_coverage = ?2, coverage_successor = NULL WHERE media = ?1",
+            (parent, bytes),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn publication_coverage(&self, id: MediaId) -> Result<Option<Vec<u8>>, MediaError> {
+        Owner::Shared(self.storage).access(|store| Ok(store.storage.db.query_row(
+            "SELECT r.capture_coverage FROM recording_outcomes r JOIN media m ON m.id = r.media
+             WHERE r.media = ? AND r.claim = m.output_identity AND r.generation = m.output_generation",
+            [id.0], |row| row.get::<_, Option<Vec<u8>>>(0),
+        ).optional()?.flatten()))
     }
 
     pub(crate) fn handoff_state(
@@ -1441,8 +2453,18 @@ impl<'a> MediaProducer<'a> {
     }
 
     pub(crate) fn retry_handoff_install(&self, id: MediaId) -> Result<(), MediaError> {
+        self.retry_handoff_install_checked(id, &|| false)
+    }
+
+    pub(crate) fn retry_handoff_install_checked(
+        &self,
+        id: MediaId,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), MediaError> {
+        let check = || check_cancelled(cancelled);
         let mut owner = Owner::Shared(self.storage);
         let file = owner.access(|store| {
+            check()?;
             store.require_idle_writer(id)?;
             let media = store.get(id, "publishing")?;
             if !media.handoff {
@@ -1450,12 +2472,325 @@ impl<'a> MediaProducer<'a> {
             }
             Ok(store.select_file_transition(media, RecoveryTransition::Publication))
         })?;
-        owner.run_file_transition(file)
+        owner.run_file_transition_checked(file, &check)
+    }
+
+    pub(crate) fn reopen_foreign_archive_install(
+        &self,
+        id: MediaId,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<bool, MediaError> {
+        let check = || check_cancelled(cancelled);
+        let mut owner = Owner::Shared(self.storage);
+        let file = owner.access(|store| {
+            check()?;
+            store.require_idle_writer(id)?;
+            let media = store.get(id, "publishing")?;
+            if !media.handoff {
+                return Err(MediaError::Unavailable);
+            }
+            Ok(store.select_file_transition(media, RecoveryTransition::Publication))
+        })?;
+        let claim = &file.io.ready;
+        let observe = || match fs::symlink_metadata(&claim.path) {
+            Ok(stat) => Ok(Some(FileVersion::from_metadata(&stat))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(MediaError::from(error)),
+        };
+        let Some(occupied) = observe()? else {
+            return Ok(false);
+        };
+        if FileIo::open_checked(claim, &check)?.is_some() || observe()? != Some(occupied) {
+            return Ok(false);
+        }
+
+        // Acceptance has saved the jobs, but the foreign entry prevented
+        // readiness. Reopen the guarded stage for the normal no-prefix drain.
+        owner.access(|store| {
+            let tx = store.storage.db.transaction()?;
+            check()?;
+            let changed = tx.execute(
+                "UPDATE media SET phase = 'writing', closed_ms = NULL, publication_started_ms = NULL
+                 WHERE id = ? AND phase = 'publishing' AND handoff = 1",
+                [id.0],
+            )?;
+            if changed != 1 {
+                return Err(MediaError::Unavailable);
+            }
+            tx.execute(
+                "UPDATE recording_rollovers SET floor_ns = NULL
+                 WHERE parent = ? AND pinned = 1 AND transferred = 0",
+                [id.0],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    pub(crate) fn handoff_install_pending(&self, id: MediaId) -> Result<bool, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            Ok(store.storage.db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM media
+                                WHERE id = ? AND handoff = 1 AND phase = 'publishing')",
+                [id.0],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_retained_handoff(&'a self, id: MediaId) -> Result<Handoff<'a>, MediaError> {
+        self.select_retained_handoff(id, &|| false)
+    }
+
+    pub(crate) fn select_retained_handoff(
+        &'a self,
+        id: MediaId,
+        cancelled: &'a impl Fn() -> bool,
+    ) -> Result<Handoff<'a>, MediaError> {
+        self.handoff(id, true, None, cancelled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acknowledge_no_prefix(&self, id: MediaId) -> Result<(), MediaError> {
+        self.acknowledge_no_prefix_checked(id, &|| false)
+    }
+
+    pub(crate) fn acknowledge_no_prefix_checked(
+        &self,
+        id: MediaId,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), MediaError> {
+        let mut owner = Owner::Shared(self.storage);
+        let file = owner.access(|store| {
+            check_cancelled(cancelled)?;
+            store.require_idle_writer(id)?;
+            let media = store.get(id, "writing")?;
+            if media.output_bytes == 0 {
+                return Ok(None);
+            }
+            if !store.rollover(id)?.is_some_and(|r| r.no_prefix && r.pinned) {
+                return Err(MediaError::Unavailable);
+            }
+            Ok(Some(store.select_file_transition(
+                media,
+                RecoveryTransition::Publication,
+            )))
+        })?;
+        let Some(file) = file else {
+            return Ok(());
+        };
+        let (source, journal) = file
+            .io
+            .retained_sizes(&file.media, &|| check_cancelled(cancelled))?;
+        file.io
+            .unlink_checked(&file.io.output, &|| check_cancelled(cancelled))?;
+        file.io.directory.sync_all()?;
+        let release = owner.access(|store| {
+            let mut release = store.grant_release(&file.media);
+            release.keep_stage(source, journal, store.writer_budget(Volume::Archive).unit);
+            let tx = store.storage.db.transaction()?;
+            tx.execute(
+                "UPDATE media SET source_bytes = ?2, journal_fragment_bytes = ?3,
+                                  journal_terminal_bytes = 0, output_bytes = 0, output_identity = NULL
+                 WHERE id = ?1 AND phase = 'writing'",
+                (id.0, source, journal),
+            )?;
+            tx.execute(
+                "UPDATE recording_rollovers SET source_limit = ?2, journal_limit = ?3
+                 WHERE parent = ?1 AND pinned = 1",
+                (id.0, source, journal),
+            )?;
+            tx.commit()?;
+            Ok(release)
+        })?;
+        release.run()
+    }
+
+    pub(crate) fn no_prefix_drained(&self, id: MediaId) -> Result<bool, MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            Ok(store.storage.db.query_row(
+                "SELECT no_prefix_drained FROM media WHERE id = ?",
+                [id.0],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rollover_transferred(
+        &self,
+        id: MediaId,
+        recovered_start: Option<i64>,
+        loss_end: Option<i64>,
+    ) -> Result<(), MediaError> {
+        self.rollover_transferred_checked(id, recovered_start, loss_end, &|| false)
+    }
+
+    pub(crate) fn rollover_transferred_checked(
+        &self,
+        id: MediaId,
+        recovered_start: Option<i64>,
+        loss_end: Option<i64>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            store.require_saved_rollover_stop(id)?;
+            let tx = store.storage.db.transaction()?;
+            check_cancelled(cancelled)?;
+            if let Some(start) = recovered_start {
+                tx.execute(
+                    "UPDATE media SET rollover_start_ns = ?2, rollover_loss_end_ns = ?3,
+                        no_prefix_drained = max(no_prefix_drained, (
+                            SELECT no_prefix FROM recording_rollovers WHERE parent = ?1))
+                     WHERE id = (SELECT successor FROM recording_rollovers
+                         WHERE parent = ?1 AND pinned = 1)",
+                    (id.0, start, loss_end),
+                )?;
+                tx.execute(
+                    "UPDATE recording_outcomes
+                     SET coverage_successor = (SELECT successor FROM recording_rollovers WHERE parent = ?1)
+                     WHERE EXISTS (SELECT 1 FROM recording_rollovers WHERE parent = ?1
+                                    AND pinned = 1 AND no_prefix = 1 AND successor IS NOT NULL)
+                       AND (coverage_successor = ?1 OR (coverage_successor IS NULL
+                            AND media = (SELECT parent FROM recording_rollovers WHERE successor = ?1)))",
+                    [id.0],
+                )?;
+            } else {
+                // A linked writer may start at the tentative cut even when
+                // no retained fragment can fill the committed resume floor.
+                tx.execute(
+                    "UPDATE media SET rollover_start_ns = (
+                         SELECT floor_ns FROM recording_rollovers WHERE parent = ?1)
+                     WHERE id = (SELECT successor FROM recording_rollovers
+                         WHERE parent = ?1 AND pinned = 1)",
+                    [id.0],
+                )?;
+            }
+            let changed = tx.execute(
+                "UPDATE recording_rollovers SET transferred = 1
+                 WHERE parent = ? AND pinned = 1 AND floor_ns IS NOT NULL",
+                [id.0],
+            )?;
+            if changed != 1 {
+                return Err(MediaError::Unavailable);
+            }
+            let unlinked = tx
+                .query_row(
+                    "SELECT o.capture_coverage, coalesce(m.recording_stop_ns, m.rollover_loss_end_ns) FROM recording_rollovers r
+                     JOIN recording_outcomes o ON o.media = r.parent
+                     JOIN media m ON m.id = r.parent
+                     WHERE r.parent = ? AND r.successor IS NULL AND o.capture_coverage IS NOT NULL",
+                    [id.0],
+                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()?;
+            if let Some((bytes, stop)) = unlinked {
+                Self::settle_audio_record(&tx, id.0, &bytes, &[], stop)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_rollover(&self, id: MediaId, now_ms: i64) -> Result<(), MediaError> {
+        self.finish_rollover_checked(id, now_ms, &|| false)
+    }
+
+    pub(crate) fn finish_rollover_checked(
+        &self,
+        id: MediaId,
+        now_ms: i64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), MediaError> {
+        let mut owner = Owner::Shared(self.storage);
+        let (file, release, state) = owner.access(|store| {
+            store.require_saved_rollover_stop(id)?;
+            check_cancelled(cancelled)?;
+            store.require_idle_writer(id)?;
+            if store.is_leased(id) {
+                return Err(MediaError::Unavailable);
+            }
+            let state = store
+                .rollover(id)?
+                .filter(|r| r.transferred && r.pinned)
+                .ok_or(MediaError::Unavailable)?;
+            let media = if state.no_prefix {
+                store.get(id, "writing")?
+            } else {
+                store
+                    .get(id, "ready")
+                    .or_else(|_| store.get(id, "deleting"))?
+            };
+            if state.no_prefix && media.pin_archive {
+                return Err(MediaError::Unavailable);
+            }
+            let mut release = store.grant_release(&media);
+            let budget = store.writer_budget(Volume::Archive);
+            release.blocks = grant_blocks(
+                media.pinned_source.ok_or(MediaError::Unavailable)?,
+                0,
+                media.journal_bytes(),
+                budget.unit,
+            );
+            release.files = &[WriterFile::Source, WriterFile::Journal];
+            let file = store.select_file_transition(media, RecoveryTransition::Publication);
+            Ok((file, release, state))
+        })?;
+        // A no-prefix row still owns its ordinary grant. Canonical retirement
+        // removes the stage and releases all of its accounting.
+        check_cancelled(cancelled)?;
+        if state.no_prefix {
+            owner.access(|store| {
+                let tx = store.storage.db.transaction()?;
+                check_cancelled(cancelled)?;
+                tx.execute("UPDATE media SET phase = 'deleting' WHERE id = ? AND phase = 'writing'", [id.0])?;
+                tx.execute(
+                    "UPDATE recording_rollovers SET pinned = 0 WHERE parent = ? AND transferred = 1",
+                    [id.0],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })?;
+            drop(file);
+            check_cancelled(cancelled)?;
+            return self.retire_at(id, now_ms);
+        }
+        // The v10 preview hold can outlive the rollover hold on the same pair.
+        // Leave its existing durable charge and claims for preview cleanup.
+        let keep_for_preview = file.media.archive_pinned && file.media.pin_archive;
+        if !keep_for_preview {
+            file.io
+                .unlink_checked(&file.io.source, &|| check_cancelled(cancelled))?;
+            // Once removal starts, settle the pair and its durable charge together.
+            file.io.unlink_checked(&file.io.journal, &|| Ok(()))?;
+            file.io.directory.sync_all()?;
+        }
+        owner.access(|store| {
+            let tx = store.storage.db.transaction()?;
+            if !keep_for_preview {
+                tx.execute(
+                    "UPDATE media SET journal_fragment_bytes = 0, journal_terminal_bytes = 0,
+                                      journal_identity = NULL, source_identity = NULL,
+                                      archive_preview_pinned = 0, output_bytes = 0
+                     WHERE id = ? AND phase IN ('ready', 'deleting')",
+                    [id.0],
+                )?;
+            }
+            tx.execute(
+                "UPDATE recording_rollovers SET pinned = 0 WHERE parent = ? AND transferred = 1",
+                [id.0],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        release.run()
     }
 
     #[cfg(test)]
     pub(crate) fn begin_handoff(&'a self, id: MediaId) -> Result<Handoff<'a>, MediaError> {
-        self.select_handoff(id, false, &|| false)
+        self.handoff(id, false, Some(false), &|| false)
     }
 
     pub(crate) fn select_handoff(
@@ -1464,14 +2799,41 @@ impl<'a> MediaProducer<'a> {
         recovering: bool,
         cancelled: &'a impl Fn() -> bool,
     ) -> Result<Handoff<'a>, MediaError> {
+        self.handoff(id, false, Some(recovering), cancelled)
+    }
+
+    pub(crate) fn select_service_handoff(
+        &'a self,
+        id: MediaId,
+        cancelled: &'a impl Fn() -> bool,
+    ) -> Result<Handoff<'a>, MediaError> {
+        self.handoff(id, false, None, cancelled)
+    }
+
+    fn handoff(
+        &'a self,
+        id: MediaId,
+        retained: bool,
+        recovering: Option<bool>,
+        cancelled: &'a impl Fn() -> bool,
+    ) -> Result<Handoff<'a>, MediaError> {
         let (file, budget, space) = Owner::Shared(self.storage).access(|store| {
-            super::producer::check_cancelled(cancelled)?;
-            if recovering != (id.0 <= store.writer_recovery_through) {
+            check_cancelled(cancelled)?;
+            if recovering
+                .is_some_and(|recovering| recovering != (id.0 <= store.writer_recovery_through))
+            {
                 return Err(MediaError::Unavailable);
             }
             store.require_idle_writer(id)?;
-            let media = store.get(id, "writing")?;
-            if !media.handoff {
+            let media = if retained {
+                store
+                    .get(id, "ready")
+                    .or_else(|_| store.get(id, "deleting"))
+                    .or_else(|_| store.get(id, "writing"))?
+            } else {
+                store.get(id, "writing")?
+            };
+            if !media.handoff || (retained && media.pinned_source.is_none()) {
                 return Err(MediaError::Unavailable);
             }
             let budget = store.writer_budget(Volume::Archive);
@@ -1486,6 +2848,19 @@ impl<'a> MediaProducer<'a> {
             space,
             output_writer: Weak::new(),
             cancelled,
+        })
+    }
+
+    pub(crate) fn report_writer_replay_pressure(&self, id: MediaId) -> Result<(), MediaError> {
+        Owner::Shared(self.storage).access(|store| {
+            if id.0 <= store.writer_recovery_through && store.get(id, "writing").is_ok() {
+                store.record_recovery_failure(
+                    id,
+                    RecoveryTransition::Recording,
+                    MediaError::Pressure,
+                );
+            }
+            Ok(())
         })
     }
 
@@ -1524,7 +2899,11 @@ impl<'a> Handoff<'a> {
         self.cancelled
     }
 
-    fn id(&self) -> MediaId {
+    pub(crate) fn producer(&self) -> &'a MediaProducer<'a> {
+        self.producer
+    }
+
+    pub(crate) fn id(&self) -> MediaId {
         self.file.media.id
     }
 
@@ -1556,6 +2935,24 @@ impl<'a> Handoff<'a> {
     }
 
     pub(crate) fn inputs(&self) -> Result<Option<HandoffInputs>, MediaError> {
+        let mut budget = u64::MAX;
+        self.checked_inputs(false, &mut HandoffVerification::default(), &mut budget)
+    }
+
+    pub(crate) fn rollover_inputs(
+        &self,
+        progress: &mut HandoffVerification,
+        budget: &mut u64,
+    ) -> Result<Option<HandoffInputs>, MediaError> {
+        self.checked_inputs(true, progress, budget)
+    }
+
+    pub(crate) fn checked_inputs(
+        &self,
+        linked: bool,
+        progress: &mut HandoffVerification,
+        budget: &mut u64,
+    ) -> Result<Option<HandoffInputs>, MediaError> {
         let (digest, seal_bytes, seal_digest, failed, exhausted) =
             self.owner().access(|store| {
                 Ok(store.storage.db.query_row(
@@ -1576,14 +2973,27 @@ impl<'a> Handoff<'a> {
             })?;
         let check = || self.check();
         check()?;
-        if exhausted || matches!(failed, 1 | 3) {
+        if exhausted || (!linked && matches!(failed, 1 | 3)) {
             return Ok(None);
         }
         let media = &self.file.media;
+        let source_limit = media.pinned_source.unwrap_or(media.source_bytes);
+        let bound = if media.pinned_source.is_some() {
+            match self
+                .owner()
+                .access(|store| store.rollover_prefix(self.id()))
+            {
+                Ok(prefix) => Some(prefix),
+                Err(MediaError::Unavailable) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let source_end = media.replay_source_bytes.unwrap_or(0);
         let journal_end = media.replay_journal_bytes.unwrap_or(0);
         if journal_end == 0
-            || source_end > media.source_bytes
+            || source_end > source_limit
             || journal_end > media.journal_fragment_bytes
         {
             return Ok(None);
@@ -1600,20 +3010,40 @@ impl<'a> Handoff<'a> {
         check()?;
         if source_stat.nlink() != 1
             || journal_stat.nlink() != 1
-            || !(source_end..=media.source_bytes).contains(&source_stat.len())
+            || !(source_end..=source_limit).contains(&source_stat.len())
             || !(journal_end..=media.journal_bytes()).contains(&journal_stat.len())
         {
             return Ok(None);
         }
-        let mut prefixes = Prefixes::default();
-        let verified =
-            prefixes.extend_checked(&source, &journal, (source_end, journal_end), &check);
-        check()?;
+        let verified = (|| {
+            if let Some(bound) = bound
+                && !progress.bound.verify(
+                    &source,
+                    Some(&journal),
+                    bound.ends,
+                    &bound.digest,
+                    budget,
+                    &check,
+                )?
+            {
+                return Ok(false);
+            }
+            let Some(digest) = digest else {
+                return Ok(false);
+            };
+            progress.prefix.verify(
+                &source,
+                Some(&journal),
+                (source_end, journal_end),
+                &digest,
+                budget,
+                &check,
+            )
+        })();
         match verified {
-            Ok(()) if digest.as_deref() == Some(prefixes.digest().as_slice()) => {}
-            Ok(()) => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error) => return Err(error),
         }
         let mut seal = vec![0; seal_bytes];
         let seal = if seal_bytes != 0 && journal_end + seal_bytes as u64 <= journal_stat.len() {
@@ -1627,7 +3057,7 @@ impl<'a> Handoff<'a> {
         };
         let mut space = self.space.lock().map_err(|_| MediaError::File)?;
         for (kind, file, end, ceiling) in [
-            (WriterFile::Source, &source, source_end, media.source_bytes),
+            (WriterFile::Source, &source, source_end, source_limit),
             (
                 WriterFile::Journal,
                 &journal,
@@ -1650,6 +3080,85 @@ impl<'a> Handoff<'a> {
             journal_end,
             seal,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_installed_prefix(&self) -> Result<(), MediaError> {
+        let mut budget = u64::MAX;
+        self.verify_rollover_install(&mut HandoffVerification::default(), &mut budget)?
+            .then_some(())
+            .ok_or(MediaError::File)
+    }
+
+    pub(crate) fn revalidate_rollover_proof(
+        &self,
+        progress: &HandoffVerification,
+        installed: bool,
+    ) -> Result<(), MediaError> {
+        let media = &self.file.media;
+        let mut budget = 0;
+        if self
+            .rollover_inputs(
+                &mut HandoffVerification {
+                    installed: progress.installed.clone(),
+                    bound: progress.bound.clone(),
+                    prefix: progress.prefix.clone(),
+                },
+                &mut budget,
+            )?
+            .is_none()
+        {
+            return Err(MediaError::File);
+        }
+        if installed {
+            let mut proof = HandoffVerification {
+                installed: progress.installed.clone(),
+                ..Default::default()
+            };
+            if !self.verify_rollover_install(&mut proof, &mut budget)? {
+                return Err(MediaError::File);
+            }
+        }
+        if media.pinned_source.is_none() {
+            return Err(MediaError::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_rollover_install(
+        &self,
+        progress: &mut HandoffVerification,
+        budget: &mut u64,
+    ) -> Result<bool, MediaError> {
+        #[cfg(test)]
+        if let Some(stall) = self
+            .owner()
+            .access(|store| Ok(store.stall_rollover_install_check.take()))?
+        {
+            stall();
+        }
+        let outcome = self.saved_outcome()?.ok_or(MediaError::Unavailable)?;
+        let claim = &self.file.io.ready;
+        let Some(file) = FileIo::open_checked(claim, &|| self.check())? else {
+            return Ok(false);
+        };
+        if file.metadata()?.len() != outcome.bytes
+            || !progress.installed.verify(
+                &file,
+                None,
+                (outcome.bytes, 0),
+                &outcome.digest,
+                budget,
+                &|| self.check(),
+            )?
+        {
+            return Ok(false);
+        }
+        let Some(entry) = FileIo::open_checked(claim, &|| self.check())? else {
+            return Ok(false);
+        };
+        Ok(file.metadata()?.nlink() == 1
+            && progress.installed.files == Some((FileVersion::read(&entry)?, None)))
     }
 
     pub(crate) fn publication_intent(
@@ -1682,11 +3191,74 @@ impl<'a> Handoff<'a> {
     pub(crate) fn limits(&self) -> RecordingLimits {
         let media = &self.file.media;
         RecordingLimits {
-            source: media.source_bytes,
+            source: media.pinned_source.unwrap_or(media.source_bytes),
             output: media.output_bytes,
             journal_fragments: media.journal_fragment_bytes,
             journal_terminal: media.journal_terminal_bytes,
         }
+    }
+
+    pub(crate) fn layout_limits(&self) -> Result<(RecordingAllocation, u64, u64), MediaError> {
+        let limits = self.limits();
+        let allocation = self.allocation()?;
+        let (staged, output) = self.owner().access(|store| {
+            let staged = store.storage.db.query_row(
+                "SELECT rollover_layout_bytes FROM media WHERE id = ?",
+                [self.id().0],
+                |row| row.get::<_, Option<u64>>(0),
+            )?;
+            let parent_output = store
+                .storage
+                .db
+                .query_row(
+                    "SELECT output_limit FROM recording_rollovers WHERE parent = ?",
+                    [self.id().0],
+                    |row| row.get::<_, u64>(0),
+                )
+                .optional()?;
+            Ok((
+                staged
+                    .unwrap_or(limits.source + limits.journal_fragments + limits.journal_terminal),
+                parent_output.unwrap_or(limits.output),
+            ))
+        })?;
+        Ok((allocation, staged, output))
+    }
+
+    // Installing a writing part requires a vacant archive name. An occupied name
+    // cannot be fixed by allocating a different staging output.
+    pub(crate) fn archive_path_occupied(&self) -> Result<bool, MediaError> {
+        match std::fs::symlink_metadata(&self.file.io.ready.path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn rollover_output_conflict(&self) -> Result<bool, MediaError> {
+        let pending = self.owner().access(|store| {
+            Ok(store.storage.db.query_row(
+                "SELECT replacement_pending FROM media WHERE id = ?",
+                [self.id().0],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })?;
+        if pending {
+            return Ok(true);
+        }
+        let claim = &self.file.io.output;
+        if claim.identity.is_none() {
+            return match std::fs::symlink_metadata(&claim.path) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            };
+        }
+        let Some(file) = FileIo::open(claim)? else {
+            return Ok(true);
+        };
+        let stat = file.metadata()?;
+        Ok(stat.nlink() != 1 || stat.len() > self.file.media.output_bytes)
     }
 
     pub(crate) fn needs_replacement(&self) -> Result<bool, MediaError> {
@@ -1993,6 +3565,51 @@ impl<'a> Handoff<'a> {
             && self.output_digest(file, outcome.bytes)?.as_slice() == outcome.digest)
     }
 
+    pub(crate) fn begin_output_digest(&self, file: &File) -> Result<OutputDigest, MediaError> {
+        same_entry(&self.file.io.output, file)?;
+        Ok(OutputDigest {
+            version: FileVersion::read(file)?,
+            generation: self.file.media.output_generation,
+            offset: 0,
+            hash: Sha256::new(),
+        })
+    }
+
+    pub(crate) fn output_digest_current(
+        &self,
+        file: &File,
+        digest: &OutputDigest,
+    ) -> Result<bool, MediaError> {
+        same_entry(&self.file.io.output, file)?;
+        Ok(self.file.media.output_generation == digest.generation
+            && FileVersion::read(file)? == digest.version)
+    }
+
+    pub(crate) fn advance_output_digest(
+        &self,
+        file: &File,
+        digest: &mut OutputDigest,
+        budget: u64,
+    ) -> Result<(), MediaError> {
+        if !self.output_digest_current(file, digest)? {
+            return Err(MediaError::File);
+        }
+        let end = digest.offset.saturating_add(budget).min(digest.bytes());
+        let mut hash = digest.hash.clone();
+        if end > digest.offset {
+            hash_range(file, digest.offset, end, &mut hash, &|| self.check())?;
+        }
+        if !self.output_digest_current(file, digest)? {
+            return Err(MediaError::File);
+        }
+        digest.hash = hash;
+        digest.offset = end;
+        if end < digest.bytes() {
+            return Err(MediaError::State(StorageError::Busy));
+        }
+        Ok(())
+    }
+
     pub(crate) fn output_digest(&self, file: &File, bytes: u64) -> Result<[u8; 32], MediaError> {
         let mut hash = Sha256::new();
         let result = hash_range(file, 0, bytes, &mut hash, &|| self.check());
@@ -2057,34 +3674,126 @@ impl<'a> Handoff<'a> {
         Ok(result?)
     }
 
-    pub(crate) fn accept(
-        mut self,
+    #[cfg(test)]
+    pub(crate) fn take_forced_archive_probe_cut(&self) -> Result<bool, MediaError> {
+        self.owner().access(|store| {
+            Ok(store.reject_archive_media == Some(self.id())
+                || std::mem::take(&mut store.force_earlier_archive_cut))
+        })
+    }
+
+    pub(crate) fn save_coverage(
+        &self,
+        outcome: &ValidatedOutput,
+        coverage: &[u8],
+    ) -> Result<(), MediaError> {
+        self.owner().access(|store| {
+            let changed = store.storage.db.execute(
+                "UPDATE recording_outcomes SET capture_coverage = ?2
+                 WHERE media = ?1 AND claim = ?3 AND generation = ?4 AND digest = ?5",
+                (
+                    self.id().0,
+                    coverage,
+                    &self.file.media.output,
+                    self.file.media.output_generation,
+                    &outcome.digest,
+                ),
+            )?;
+            if changed != 1 {
+                return Err(MediaError::Unavailable);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn retain_tail(
+        &mut self,
+        parent: ArchiveParent,
+        checked: &HandoffVerification,
+    ) -> Result<(), MediaError> {
+        self.producer
+            .prepare_rollover_checked(parent, Some(&checked.prefix))?;
+        self.file.media.pinned_source = Some(self.file.media.source_bytes);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accept(self, file: &File, outcome: &ValidatedOutput) -> Result<bool, MediaError> {
+        self.accept_archive(file, outcome, None)
+    }
+
+    pub(crate) fn accept_archive(
+        self,
         file: &File,
         outcome: &ValidatedOutput,
+        rollover_floor: Option<i64>,
     ) -> Result<bool, MediaError> {
         if !self.verify_outcome(file, outcome)? {
             return Err(MediaError::File);
         }
+        self.commit_archive(outcome, rollover_floor)
+    }
+
+    pub(crate) fn accept_verified_archive(
+        self,
+        file: &File,
+        outcome: &ValidatedOutput,
+        rollover_floor: Option<i64>,
+        digest: &OutputDigest,
+    ) -> Result<bool, MediaError> {
+        if !outcome.matches_digest(digest)
+            || !self.output_digest_current(file, digest)?
+            || self.saved_outcome()?.as_ref() != Some(outcome)
+        {
+            return Err(MediaError::File);
+        }
+        self.commit_archive(outcome, rollover_floor)
+    }
+
+    fn commit_archive(
+        mut self,
+        outcome: &ValidatedOutput,
+        rollover_floor: Option<i64>,
+    ) -> Result<bool, MediaError> {
         self.file.media.validated_bytes = Some(outcome.bytes);
-        let mut owner = Owner::Shared(self.producer.storage);
-        owner.access(|store| {
+        self.owner().access(|store| {
             self.check()?;
-            store.accept_publication(&self.file.media, outcome.closed_ms, &[])
+            store.accept_publication_with_floor(
+                &self.file.media,
+                outcome.closed_ms,
+                &[],
+                rollover_floor,
+            )
         })?;
-        // Acceptance is durable independently of installation. Shutdown
-        // after acceptance leaves the exact output for publication replay.
+        // Durable acceptance acknowledges the recording. The same transition
+        // stays discoverable for maintenance if the install encounters I/O.
+        let mut owner = Owner::Shared(self.producer.storage);
+        let id = self.id();
         let cancelled = self.cancelled;
         let check = || super::producer::check_cancelled(&cancelled);
-        let id = self.id();
-        if let Err(error) =
-            check().and_then(|()| owner.run_file_transition_checked(self.file, &check))
-        {
-            if !cancelled() {
-                let _ = owner.access(|store| {
-                    store.record_recovery_failure(id, RecoveryTransition::Publication, error);
-                    Ok(())
-                });
+        #[cfg(test)]
+        let fail = if rollover_floor.is_some() {
+            owner.access(|store| Ok(store.fail_next_rollover_install.take()))?
+        } else {
+            None
+        };
+        #[cfg(test)]
+        let result = if let Some(fail) = fail {
+            fail();
+            Err(MediaError::File)
+        } else {
+            owner.run_file_transition_checked(self.file, &check)
+        };
+        #[cfg(not(test))]
+        let result = owner.run_file_transition_checked(self.file, &check);
+        if let Err(error) = result {
+            if cancelled() {
+                return Ok(false);
             }
+            let _ = owner.access(|store| {
+                store.record_recovery_failure(id, RecoveryTransition::Publication, error);
+                Ok(())
+            });
             return Ok(false);
         }
         Ok(true)
@@ -2092,7 +3801,7 @@ impl<'a> Handoff<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::storage::{
         APPLICATION_ID, MIGRATIONS, StoragePreflight,
@@ -2164,6 +3873,1751 @@ mod tests {
         journal.sync_all().unwrap();
         grant.commit_prefixes().unwrap();
         allocation
+    }
+
+    const ROLLOVER_LIMITS: RecordingLimits = RecordingLimits {
+        source: 16,
+        output: 16,
+        journal_fragments: 512,
+        journal_terminal: 256,
+    };
+
+    #[test]
+    fn pending_rollover_stop_fences_replay_until_saved() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        let id = allocation.media;
+        let cut = 900_000_000;
+        let stop = 1_500_000_000;
+        producer
+            .prepare_rollover(ArchiveParent { allocation, cut })
+            .unwrap();
+        producer.rollover_outcome(id, cut, true).unwrap();
+        {
+            let mut store = storage.lock().unwrap();
+            store.queue_rollover_stop(id, stop);
+            store.queue_rollover_stop(id, stop + 1);
+            assert_eq!(store.handoff_work_after(None).unwrap(), [(id, None)]);
+        }
+        let busy = MediaError::State(StorageError::Busy);
+        assert_eq!(producer.requested_recording_stop(id), Err(busy));
+        assert_eq!(producer.rollover_transferred(id, None, None), Err(busy));
+        assert!(
+            !storage
+                .lock()
+                .unwrap()
+                .persist_next_rollover_stop()
+                .unwrap()
+        );
+        assert_eq!(producer.requested_recording_stop(id).unwrap(), Some(stop));
+        assert_eq!(
+            storage.lock().unwrap().handoff_work_after(None).unwrap(),
+            [(id, Some(RecoveryTransition::Publication))]
+        );
+        producer.rollover_transferred(id, None, None).unwrap();
+    }
+
+    #[test]
+    fn rollover_one_slot_retains_charge_and_route_expiry_through_reopen() {
+        let fixture = Fixture::new();
+        let settings = crate::config::Settings::parse(
+            &fixture
+                .settings_text("delivery_routes = [2001, 2002]")
+                .replace("pending_parts = 16", "pending_parts = 1"),
+        )
+        .unwrap();
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 900_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                producer.reserve_rollover(parent, ROLLOVER_LIMITS, 2),
+                Err(MediaError::Pressure)
+            );
+        }
+        let store = storage.lock().unwrap();
+        assert_eq!(
+            store
+                .storage
+                .db
+                .query_row("SELECT count(*) FROM event_parts", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(store);
+
+        let mut handoff = producer.begin_handoff(allocation.media).unwrap();
+        assert!(handoff.inputs().unwrap().is_some());
+        let mut writer = handoff.reset_output().unwrap();
+        writer.write_all(b"playable").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let output = handoff.output().unwrap();
+        let digest = handoff.output_digest(&output, 8).unwrap();
+        let outcome = handoff
+            .save_outcome(&output, 8, 0..800_000_000, parent.cut, 2, digest)
+            .unwrap();
+        assert!(
+            handoff
+                .accept_archive(&output, &outcome, Some(800_000_000))
+                .unwrap()
+        );
+        drop(output);
+        let stage = fixture.0.join("recordings/media-1.stage");
+        let archive = fixture.0.join("recordings/part-1.mp4");
+        assert_eq!(fs::read(&archive).unwrap(), b"playable");
+        assert_eq!(fs::read(&stage).unwrap(), b"verified");
+        let used = usage(&storage.lock().unwrap(), false);
+        assert_ledger(&storage.lock().unwrap());
+        assert!(used > 8);
+        let expiry = DAY_MS * 31;
+        assert_eq!(
+            producer.retire_at(allocation.media, expiry),
+            Err(MediaError::Unavailable)
+        );
+        assert_eq!(fs::read(&archive).unwrap(), b"playable");
+        let expired = storage
+            .lock()
+            .unwrap()
+            .storage
+            .db
+            .query_row(
+                "SELECT count(*) FROM media_jobs WHERE expiry = 'retention' AND notice_pending = 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(expired, 2);
+        drop(storage);
+
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        assert_eq!(usage(&storage.lock().unwrap(), false), used);
+        assert_eq!(
+            producer.resume_floor(allocation.media).unwrap(),
+            Some(800_000_000)
+        );
+        let next = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, expiry)
+            .unwrap();
+        assert_eq!(next.part.incident, allocation.part.incident);
+        assert_eq!(
+            producer.rollover_admission(parent).unwrap(),
+            Some((next, 800_000_000))
+        );
+        assert_eq!(
+            producer
+                .reserve_rollover(parent, ROLLOVER_LIMITS, expiry)
+                .unwrap(),
+            next
+        );
+        producer
+            .successor_endpoint(next.media, 1_000_000_000, None, &|| false)
+            .unwrap();
+        {
+            let store = storage.lock().unwrap();
+            let budget = store.writer_budget(Volume::Archive);
+            store.spaces[budget.pool].lock().unwrap().available_override = Some(budget.floor);
+        }
+        let needed = (8192, 768);
+        assert_eq!(
+            producer
+                .open_rollover_append(next.media, (0, 0), needed)
+                .map(|_| ()),
+            Err(MediaError::Pressure)
+        );
+        drop(storage);
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        assert_eq!(producer.rollover_allocation(next.media).unwrap(), next);
+        let retained = producer.begin_retained_handoff(allocation.media).unwrap();
+        retained.verify_installed_prefix().unwrap();
+        assert_eq!(retained.inputs().unwrap().unwrap().source_end, 8);
+        drop(retained);
+
+        let mut grant = producer
+            .open_rollover_append(next.media, (0, 0), needed)
+            .unwrap();
+        let (source, _, journal) = grant.files();
+        source.write_all(&[1; 8192]).unwrap();
+        source.sync_all().unwrap();
+        journal.write_all(b"new checkpoint").unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        drop(grant);
+        producer
+            .rollover_transferred(allocation.media, Some(800_000_000), None)
+            .unwrap();
+        assert_eq!(fs::read(&archive).unwrap(), b"playable");
+        drop(storage);
+
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        producer.finish_rollover(allocation.media, expiry).unwrap();
+        assert!(!stage.exists());
+        assert_eq!(
+            producer.finish_rollover(allocation.media, expiry),
+            Err(MediaError::Unavailable)
+        );
+        assert_eq!(fs::read(&archive).unwrap(), b"playable");
+        producer.retire_at(allocation.media, expiry).unwrap();
+        assert_eq!(
+            producer.successor_floor(next.media).unwrap(),
+            Some(800_000_000)
+        );
+        assert_ledger(&storage.lock().unwrap());
+    }
+
+    #[test]
+    fn rollover_cancellation_before_link_commit_releases_reservation() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 800_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        assert_eq!(
+            producer.reserve_rollover_if(parent, ROLLOVER_LIMITS, 2, || false),
+            Err(MediaError::Unavailable),
+        );
+        let owner = storage.lock().unwrap();
+        assert_ledger(&owner);
+        assert!(
+            owner
+                .rollover(allocation.media)
+                .unwrap()
+                .unwrap()
+                .successor
+                .is_none()
+        );
+        drop(owner);
+        let next = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+            .unwrap();
+        assert_eq!(next.media, MediaId(2));
+        assert_eq!(
+            producer
+                .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+                .unwrap(),
+            next
+        );
+    }
+
+    #[test]
+    fn rollover_successor_writer_retries_busy_claim_registration() {
+        thread_local! {
+            static BUSY: Cell<bool> = const { Cell::new(false) };
+        }
+
+        let fixture = Fixture::new();
+        let settings = fixture.settings("delivery_routes = [2001, 2002]");
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 800_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        let next = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+            .unwrap();
+        let ticket = producer.reserve_successor_writer(next.media).unwrap();
+
+        let other = Storage::open(&settings).unwrap();
+        other.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        storage.lock().unwrap().set_test_busy_handler(|_| {
+            BUSY.set(true);
+            false
+        });
+        let retried = Cell::new(false);
+        let mut grant = producer
+            .open_successor_writer(next.media, &ticket, || {
+                if BUSY.replace(false) {
+                    other.db.execute_batch("ROLLBACK").unwrap();
+                    retried.set(true);
+                }
+                false
+            })
+            .unwrap();
+        assert!(retried.get());
+        let (_, _, journal) = grant.files();
+        journal.write_all(b"successor").unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        drop(grant);
+        assert_eq!(producer.rollover_allocation(next.media).unwrap(), next);
+        assert_ledger(&storage.lock().unwrap());
+    }
+
+    #[test]
+    fn rollover_rejects_proof_or_file_changes_at_link_commit() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 800_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        let path = fixture.0.join("recordings/media-1.stage");
+        let observed = std::cell::Cell::new(false);
+        assert_eq!(
+            producer.reserve_rollover_if(parent, ROLLOVER_LIMITS, 2, || {
+                if observed.replace(true) {
+                    let staged = OpenOptions::new().write(true).open(&path).unwrap();
+                    staged.write_at(b"X", 0).unwrap();
+                    staged.sync_all().unwrap();
+                }
+                true
+            }),
+            Err(MediaError::Unavailable),
+        );
+        let owner = storage.lock().unwrap();
+        assert_ledger(&owner);
+        assert!(
+            owner
+                .rollover(allocation.media)
+                .unwrap()
+                .unwrap()
+                .successor
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rollover_reservation_rolls_back_if_link_commit_fails() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 800_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        storage
+            .lock()
+            .unwrap()
+            .storage
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_link BEFORE UPDATE OF successor ON recording_rollovers
+             BEGIN SELECT RAISE(ABORT, 'fixture link failure'); END;",
+            )
+            .unwrap();
+        assert!(
+            producer
+                .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+                .is_err()
+        );
+        let owner = storage.lock().unwrap();
+        assert_eq!(
+            owner
+                .storage
+                .db
+                .query_row("SELECT count(*) FROM event_parts", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(
+            owner
+                .rollover(allocation.media)
+                .unwrap()
+                .unwrap()
+                .successor
+                .is_none()
+        );
+        assert_ledger(&owner);
+        owner
+            .storage
+            .db
+            .execute_batch("DROP TRIGGER fail_link")
+            .unwrap();
+        drop(owner);
+        let successor = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+            .unwrap();
+        assert_eq!(successor.part.incident, allocation.part.incident);
+        assert_eq!(successor.media, MediaId(2));
+    }
+
+    #[test]
+    fn rollover_rejects_journal_change_after_descriptor_check() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 800_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        let journal = storage.lock().unwrap().journal_path(allocation.media);
+        let calls = Cell::new(0);
+        assert_eq!(
+            producer.reserve_rollover_if(parent, ROLLOVER_LIMITS, 2, || {
+                calls.set(calls.get() + 1);
+                // The final eligibility check runs inside the transaction
+                // after the descriptor pass and provisional allocation.
+                if calls.get() == 3 {
+                    let file = OpenOptions::new().write(true).open(&journal).unwrap();
+                    file.write_at(b"X", 0).unwrap();
+                    file.sync_all().unwrap();
+                }
+                true
+            }),
+            Err(MediaError::Unavailable),
+        );
+        assert_eq!(calls.get(), 3);
+        let store = storage.lock().unwrap();
+        for table in ["event_parts", "media"] {
+            assert_eq!(
+                store
+                    .storage
+                    .db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+        }
+        assert!(
+            store
+                .rollover(allocation.media)
+                .unwrap()
+                .unwrap()
+                .successor
+                .is_none()
+        );
+        assert_ledger(&store);
+    }
+
+    #[test]
+    fn rollover_unsealed_link_replays_under_original_ids_and_rejects_changed_prefix() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 1_000_000_000,
+        };
+        let wrong_part = EventPart {
+            id: EventPartId(99),
+            incident: allocation.part.incident,
+        };
+        let invalid = ArchiveParent {
+            allocation: RecordingAllocation {
+                part: wrong_part,
+                ..allocation
+            },
+            ..parent
+        };
+        assert_eq!(
+            producer.prepare_rollover(invalid),
+            Err(MediaError::Unavailable)
+        );
+        producer.prepare_rollover(parent).unwrap();
+        let next = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 5)
+            .unwrap();
+        drop(storage);
+
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        assert_eq!(
+            producer
+                .reserve_rollover(parent, ROLLOVER_LIMITS, 5)
+                .unwrap(),
+            next
+        );
+        assert!(producer.uninitialized_handoff(next.media).unwrap());
+        let handoff = producer.begin_handoff(allocation.media).unwrap();
+        let inputs = handoff.inputs().unwrap().unwrap();
+        assert_eq!(inputs.source_end, 8);
+        assert!(inputs.seal.is_none());
+        let path = fixture.0.join("recordings/media-1.stage");
+        let altered = OpenOptions::new().write(true).open(path).unwrap();
+        altered.write_at(b"X", 0).unwrap();
+        altered.sync_all().unwrap();
+        assert!(handoff.inputs().unwrap().is_none());
+        drop(handoff);
+        assert_eq!(producer.prepare_rollover(parent), Err(MediaError::File));
+        assert_ledger(&storage.lock().unwrap());
+    }
+
+    fn rollover_gop(producer: &MediaProducer<'_>) -> (RecordingAllocation, RecordingGrant) {
+        let allocation = producer.reserve_handoff(FIRST, ROLLOVER_LIMITS, 1).unwrap();
+        let mut grant = producer.open_handoff_writer(allocation.media).unwrap();
+        let (source, _, journal) = grant.files();
+        source.write_all(b"firstgop").unwrap();
+        source.sync_all().unwrap();
+        journal.write_all(
+            b"part 1 1 1 500000000 500000000 0 part-1.mp4 784 16 200000\nintent 0 8 1 0 0 1000000000 0 1000000000 h264-idr 160 90 1 1\ncommit 0\n",
+        ).unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        (allocation, grant)
+    }
+
+    fn install_rollover_fixture(
+        producer: &MediaProducer<'_>,
+        media: MediaId,
+        floor: Option<i64>,
+        coverage: Option<&crate::recording::ArchiveCoverage>,
+    ) {
+        let mut handoff = producer.begin_handoff(media).unwrap();
+        let mut writer = handoff.reset_output().unwrap();
+        writer.write_all(b"playable").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let output = handoff.output().unwrap();
+        let digest = handoff.output_digest(&output, 8).unwrap();
+        let outcome = handoff
+            .save_outcome(&output, 8, 0..800_000_000, 900_000_000, 2, digest)
+            .unwrap();
+        if let Some(coverage) = coverage {
+            handoff
+                .save_coverage(&outcome, &serde_json::to_vec(coverage).unwrap())
+                .unwrap();
+        }
+        assert!(handoff.accept_archive(&output, &outcome, floor).unwrap());
+    }
+
+    #[test]
+    fn rollover_shutdown_during_verification_leaves_the_link_for_reopen() {
+        use crate::recording::{HandoffProgress, RolloverReplay, publish_rollover_turn};
+        use std::sync::atomic::AtomicBool;
+
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let (allocation, grant) = rollover_gop(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 800_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        drop(grant);
+        let next = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+            .unwrap();
+        install_rollover_fixture(&producer, allocation.media, Some(0), None);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        storage.lock().unwrap().stall_rollover_install_check = Some(Box::new({
+            let shutdown = Arc::clone(&shutdown);
+            move || shutdown.store(true, Ordering::Release)
+        }));
+        let cancelled = || shutdown.load(Ordering::Acquire);
+        assert!(
+            publish_rollover_turn(
+                &producer,
+                allocation.media,
+                ROLLOVER_LIMITS,
+                3,
+                || false,
+                &cancelled,
+                &mut RolloverReplay::default(),
+            )
+            .is_err()
+        );
+        let state = producer.rollover(allocation.media).unwrap().unwrap();
+        assert_eq!(state.successor, Some(next.media));
+        assert!(state.pinned && !state.transferred);
+        assert!(producer.uninitialized_handoff(next.media).unwrap());
+        assert!(!fixture.0.join("recordings/media-2.stage").exists());
+        drop(storage);
+
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        assert!(matches!(
+            crate::recording::publish_rollover(
+                &producer,
+                allocation.media,
+                ROLLOVER_LIMITS,
+                4,
+                || false,
+            )
+            .unwrap(),
+            HandoffProgress::Advanced
+        ));
+        assert_eq!(producer.rollover_allocation(next.media).unwrap(), next);
+        assert!(!producer.rollover(allocation.media).unwrap().unwrap().pinned);
+        assert_eq!(
+            fs::read(fixture.0.join("recordings/media-2.stage")).unwrap(),
+            b"firstgop"
+        );
+        assert_ledger(&storage.lock().unwrap());
+    }
+
+    #[test]
+    fn rollover_reopen_disposes_a_missing_or_changed_install_without_appending() {
+        for missing in [true, false] {
+            let fixture = Fixture::new();
+            let storage = Mutex::new(fixture.open());
+            let producer = MediaProducer::new(&storage);
+            let allocation = production_prefix(&producer);
+            let parent = ArchiveParent {
+                allocation,
+                cut: 900_000_000,
+            };
+            producer.prepare_rollover(parent).unwrap();
+            let next = producer
+                .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+                .unwrap();
+            install_rollover_fixture(&producer, allocation.media, Some(800_000_000), None);
+            let mut independent = producer.open_handoff_writer(next.media).unwrap();
+            let (source, _, journal) = independent.files();
+            source.write_all(b"successor").unwrap();
+            source.sync_all().unwrap();
+            journal.write_all(b"checkpoint").unwrap();
+            journal.sync_all().unwrap();
+            independent.commit_prefixes().unwrap();
+            drop(independent);
+            HASH_READ_ERROR.set(Some(io::ErrorKind::Other));
+            assert!(matches!(
+                crate::recording::publish_rollover(
+                    &producer,
+                    allocation.media,
+                    ROLLOVER_LIMITS,
+                    3,
+                    || false
+                ),
+                Err(crate::recording::ArchivePublicationError::Storage(
+                    MediaError::File
+                ))
+            ));
+            assert!(producer.rollover(allocation.media).unwrap().unwrap().pinned);
+            let original = fixture.0.join("recordings/part-1.mp4");
+            if missing {
+                fs::remove_file(original).unwrap();
+            } else {
+                fs::write(original, b"tampered").unwrap();
+            }
+            drop(storage);
+
+            let storage = Mutex::new(fixture.open());
+            let producer = MediaProducer::new(&storage);
+            assert!(matches!(
+                crate::recording::publish_rollover(
+                    &producer,
+                    allocation.media,
+                    ROLLOVER_LIMITS,
+                    3,
+                    || false
+                ),
+                Ok(crate::recording::HandoffProgress::Advanced)
+            ));
+            assert!(!producer.rollover(allocation.media).unwrap().unwrap().pinned);
+            assert!(!fixture.0.join("recordings/media-1.stage").exists());
+            assert_eq!(
+                fs::read(fixture.0.join("recordings/media-2.stage")).unwrap(),
+                b"successor"
+            );
+            assert_eq!(producer.rollover_allocation(next.media).unwrap(), next);
+            assert_eq!(
+                producer.successor_floor(next.media).unwrap(),
+                Some(800_000_000)
+            );
+            assert_ledger(&storage.lock().unwrap());
+        }
+    }
+
+    #[test]
+    fn rollover_output_digest_yields_and_reuses_only_the_verified_version() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        let mut handoff = producer.begin_handoff(allocation.media).unwrap();
+        let mut writer = handoff.reset_output().unwrap();
+        writer.write_all(b"playable").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let file = handoff.output().unwrap();
+        let mut digest = handoff.begin_output_digest(&file).unwrap();
+        assert_eq!(
+            handoff.advance_output_digest(&file, &mut digest, 4),
+            Err(MediaError::State(StorageError::Busy)),
+        );
+        assert!(digest.digest().is_none());
+        HASH_READ_ERROR.set(Some(io::ErrorKind::Other));
+        assert_eq!(
+            handoff.advance_output_digest(&file, &mut digest, 4),
+            Err(MediaError::File)
+        );
+        handoff
+            .advance_output_digest(&file, &mut digest, 4)
+            .unwrap();
+        let expected = handoff.output_digest(&file, 8).unwrap();
+        assert_eq!(digest.digest(), Some(expected));
+        let outcome = handoff
+            .save_outcome(&file, 8, 0..800_000_000, 900_000_000, 2, expected)
+            .unwrap();
+        HASH_READ_ERROR.set(Some(io::ErrorKind::Other));
+        let accepted = handoff.accept_verified_archive(&file, &outcome, None, &digest);
+        assert!(
+            HASH_READ_ERROR.take().is_some(),
+            "acceptance reread the verified payload"
+        );
+        assert!(accepted.unwrap());
+
+        let allocation = production_prefix(&producer);
+        let mut handoff = producer.begin_handoff(allocation.media).unwrap();
+        let mut writer = handoff.reset_output().unwrap();
+        writer.write_all(b"playable").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let old = handoff.output().unwrap();
+        let mut digest = handoff.begin_output_digest(&old).unwrap();
+        assert_eq!(
+            handoff.advance_output_digest(&old, &mut digest, 4),
+            Err(MediaError::State(StorageError::Busy)),
+        );
+        let mut writer = handoff.reset_output().unwrap();
+        writer.write_all(b"replaced").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let replacement = handoff.output().unwrap();
+        assert!(
+            !handoff
+                .output_digest_current(&replacement, &digest)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn rollover_initial_publication_yields_while_scanning_a_long_checkpoint() {
+        use crate::recording::{RolloverReplay, publish_archive_service_turn};
+        use std::{fmt::Write as _, io::Write as _};
+        let fixture = Fixture::new();
+        let settings = crate::config::Settings::parse(
+            &fixture.settings_text("delivery_routes = [2001, 2002]"),
+        )
+        .unwrap();
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let limits = RecordingLimits {
+            source: 4096,
+            output: 524_288,
+            journal_fragments: 300_000,
+            journal_terminal: 256,
+        };
+        let allocation = producer.reserve_handoff(FIRST, limits, 1).unwrap();
+        let mut grant = producer.open_handoff_writer(allocation.media).unwrap();
+        let (source, _, journal) = grant.files();
+        source.write_all(&[0; 2050]).unwrap();
+        source.sync_all().unwrap();
+        let staged = limits.source + limits.journal_fragments + limits.journal_terminal;
+        let mut records = format!(
+            "part 1 1 1 0 0 0 part-1.mp4 {staged} {} 200000\n",
+            limits.output
+        );
+        for offset in 0..2050 {
+            let at = offset * 1_000_000_000_u64;
+            writeln!(
+                records,
+                "intent {offset} 1 1 {at} {at} 1000000000 0 0 h264-idr 160 90 1 1"
+            )
+            .unwrap();
+            writeln!(records, "commit {offset}").unwrap();
+        }
+        journal.write_all(records.as_bytes()).unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        drop(grant);
+        let mut progress = RolloverReplay::default();
+        assert!(matches!(
+            publish_archive_service_turn(
+                &producer,
+                allocation.media,
+                &settings,
+                2,
+                &mut progress,
+                &std::sync::atomic::AtomicBool::new(false)
+            ),
+            Err(crate::recording::ArchivePublicationError::Storage(
+                MediaError::State(StorageError::Busy)
+            ))
+        ));
+        assert!(progress.pending_scan);
+        assert!(producer.rollover(allocation.media).unwrap().is_none());
+        assert!(matches!(
+            publish_archive_service_turn(
+                &producer,
+                allocation.media,
+                &settings,
+                2,
+                &mut progress,
+                &std::sync::atomic::AtomicBool::new(false)
+            ),
+            Ok(crate::recording::ArchiveServicePublication::Deferred)
+        ));
+        assert!(!progress.pending_scan);
+    }
+
+    #[test]
+    fn rollover_boundary_coverage_survives_retirement_of_a_no_prefix_successor() {
+        use crate::recording::ArchiveCoverage;
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let first = production_prefix(&producer);
+        let parent = ArchiveParent {
+            allocation: first,
+            cut: 900_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        let second = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+            .unwrap();
+        let before = ArchiveCoverage {
+            audio_expected: true,
+            selected_ns: 0..800_000_000,
+            missing_video_ns: Vec::new(),
+            missing_audio_ns: Vec::new(),
+            deferred_audio_ns: std::iter::once(780_000_000..800_000_000).collect(),
+            published_audio_ns: Vec::new(),
+        };
+        install_rollover_fixture(&producer, first.media, Some(800_000_000), Some(&before));
+        producer
+            .rollover_transferred(first.media, Some(800_000_000), None)
+            .unwrap();
+        producer.finish_rollover(first.media, 3).unwrap();
+        assert!(!producer.no_prefix_drained(second.media).unwrap());
+
+        let mut grant = producer.open_handoff_writer(second.media).unwrap();
+        let (source, _, journal) = grant.files();
+        source.write_all(b"second").unwrap();
+        source.sync_all().unwrap();
+        journal.write_all(b"checkpoint").unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        drop(grant);
+        let parent = ArchiveParent {
+            allocation: second,
+            cut: 1_000_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        producer
+            .rollover_outcome(second.media, 800_000_000, true)
+            .unwrap();
+        producer.acknowledge_no_prefix(second.media).unwrap();
+        let third = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 3)
+            .unwrap();
+        producer
+            .rollover_transferred(second.media, Some(800_000_000), None)
+            .unwrap();
+        producer.finish_rollover(second.media, 4).unwrap();
+        assert!(producer.no_prefix_drained(third.media).unwrap());
+        let report = |producer: &MediaProducer<'_>| -> ArchiveCoverage {
+            serde_json::from_slice(&producer.publication_coverage(first.media).unwrap().unwrap())
+                .unwrap()
+        };
+        assert_eq!(report(&producer), before);
+        drop(storage);
+
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let mut grant = producer.open_handoff_writer(third.media).unwrap();
+        let (source, _, journal) = grant.files();
+        source.write_all(b"third").unwrap();
+        source.sync_all().unwrap();
+        journal.write_all(b"checkpoint").unwrap();
+        journal.sync_all().unwrap();
+        grant.commit_prefixes().unwrap();
+        drop(grant);
+        let third_report = ArchiveCoverage {
+            deferred_audio_ns: Vec::new(),
+            published_audio_ns: std::iter::once(790_000_000..810_000_000).collect(),
+            ..before
+        };
+        install_rollover_fixture(&producer, third.media, None, Some(&third_report));
+        let settled = report(&producer);
+        assert!(settled.deferred_audio_ns.is_empty());
+        assert_eq!(settled.missing_audio_ns.len(), 1);
+        assert_eq!(settled.missing_audio_ns[0], 780_000_000..790_000_000);
+        assert_ledger(&storage.lock().unwrap());
+    }
+
+    #[test]
+    fn rollover_publication_recovers_the_checked_checkpoint_after_seal_sync_failure() {
+        use crate::recording::{
+            ArchiveServicePublication, RolloverReplay, publish_archive_service_turn,
+        };
+        let fixture = Fixture::new();
+        let settings = fixture.settings("delivery_routes = [2001, 2002]");
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let (allocation, mut grant) = rollover_gop(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 1_000_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        let successor = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+            .unwrap();
+        storage
+            .lock()
+            .unwrap()
+            .fail_next_handoff_journal_sync(libc::EIO);
+        assert!(grant.seal_handoff(b"end 1000000000\n").is_err());
+        drop(grant);
+        drop(storage);
+
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        assert!(matches!(
+            publish_archive_service_turn(
+                &producer,
+                allocation.media,
+                &settings,
+                3,
+                &mut RolloverReplay::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            ),
+            Ok(ArchiveServicePublication::Deferred)
+        ));
+        assert_eq!(
+            producer
+                .rollover(allocation.media)
+                .unwrap()
+                .unwrap()
+                .successor,
+            Some(successor.media)
+        );
+        assert!(matches!(
+            crate::recording::publish_rollover(
+                &producer,
+                allocation.media,
+                ROLLOVER_LIMITS,
+                3,
+                || false
+            ),
+            Ok(crate::recording::HandoffProgress::Advanced)
+        ));
+        let stage = producer.begin_handoff(successor.media).unwrap();
+        let inputs = stage.inputs().unwrap().unwrap();
+        assert_eq!(inputs.source_end, 8);
+        let mut bytes = Vec::new();
+        inputs
+            .source
+            .take(inputs.source_end)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"firstgop");
+    }
+
+    #[test]
+    fn rollover_replaces_foreign_successor_output_without_discarding_its_checkpoint() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let (allocation, grant) = rollover_gop(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 900_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        drop(grant);
+        let next = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+            .unwrap();
+        producer
+            .rollover_outcome(allocation.media, 500_000_000, true)
+            .unwrap();
+        let mut writer = producer.open_handoff_writer(next.media).unwrap();
+        let (source, _, journal) = writer.files();
+        source.write_all(b"next").unwrap();
+        source.sync_all().unwrap();
+        journal.write_all(
+            b"part 1 1 2 500000000 500000000 0 part-2.mp4 784 16 200000\nintent 0 4 1 1100000000 1100000000 1000000000 0 0 h264-idr 160 90 1 1\ncommit 0\n",
+        ).unwrap();
+        journal.sync_all().unwrap();
+        writer.commit_prefixes().unwrap();
+        drop(writer);
+        let archive = fixture.0.join("recordings");
+        let output = archive.join("media-2.output");
+        let displaced = archive.join("displaced");
+        fs::rename(&output, &displaced).unwrap();
+        fs::write(&output, b"foreign").unwrap();
+        drop(storage);
+
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        assert!(matches!(
+            crate::recording::publish_rollover(
+                &producer,
+                allocation.media,
+                ROLLOVER_LIMITS,
+                3,
+                || false
+            ),
+            Ok(crate::recording::HandoffProgress::Advanced)
+        ));
+        assert!(producer.rollover(allocation.media).unwrap().is_none());
+        let successor = producer.begin_handoff(next.media).unwrap();
+        assert!(successor.output().is_err()); // Replacement is empty until mux.
+        assert!(!successor.rollover_output_conflict().unwrap());
+        let inputs = successor.inputs().unwrap().unwrap();
+        let mut bytes = Vec::new();
+        inputs
+            .source
+            .take(inputs.source_end)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"nextfirstgop");
+        assert_eq!(fs::read(&output).unwrap(), b"foreign");
+        assert!(displaced.exists());
+        assert_ledger(&storage.lock().unwrap());
+    }
+
+    #[test]
+    fn rollover_foreign_final_path_drains_both_checkpoints_with_one_slot() {
+        use crate::recording::{
+            ArchiveServicePublication, HandoffProgress, RolloverReplay,
+            publish_archive_service_turn, publish_rollover,
+        };
+        let fixture = Fixture::new();
+        let settings = crate::config::Settings::parse(
+            &fixture
+                .settings_text("delivery_routes = [2001, 2002]")
+                .replace("pending_parts = 16", "pending_parts = 1"),
+        )
+        .unwrap();
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let (allocation, grant) = rollover_gop(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 900_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        drop(grant);
+        producer
+            .rollover_outcome(allocation.media, 500_000_000, true)
+            .unwrap();
+        producer.acknowledge_no_prefix(allocation.media).unwrap();
+        let next = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+            .unwrap();
+        let mut writer = producer.open_handoff_writer(next.media).unwrap();
+        let (source, _, journal) = writer.files();
+        source.write_all(b"next").unwrap();
+        source.sync_all().unwrap();
+        journal.write_all(
+            b"part 1 1 2 500000000 500000000 0 part-2.mp4 784 16 200000\nintent 0 4 1 1000000000 1000000000 1000000000 0 0 h264-idr 160 90 1 1\ncommit 0\n",
+        ).unwrap();
+        journal.sync_all().unwrap();
+        writer.commit_prefixes().unwrap();
+        drop(writer);
+        let foreign = fixture.0.join("recordings/part-2.mp4");
+        fs::write(&foreign, b"foreign").unwrap();
+        drop(storage);
+
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        assert!(matches!(
+            publish_rollover(&producer, allocation.media, ROLLOVER_LIMITS, 3, || false),
+            Ok(HandoffProgress::Advanced)
+        ));
+        assert!(producer.rollover(allocation.media).unwrap().is_none());
+        assert!(producer.no_prefix_drained(next.media).unwrap());
+        let successor = producer.begin_handoff(next.media).unwrap();
+        assert_eq!(successor.inputs().unwrap().unwrap().source_end, 12);
+        drop(successor);
+        assert!(matches!(
+            publish_archive_service_turn(
+                &producer,
+                next.media,
+                &settings,
+                3,
+                &mut RolloverReplay::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap(),
+            ArchiveServicePublication::Deferred
+        ));
+        drop(storage);
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        assert!(matches!(
+            publish_rollover(&producer, next.media, ROLLOVER_LIMITS, 4, || false),
+            Ok(HandoffProgress::Advanced)
+        ));
+        assert!(producer.rollover(next.media).unwrap().is_none());
+        let drained = producer.rollover_allocation(MediaId(3)).unwrap();
+        assert_eq!(drained.part.incident, allocation.part.incident);
+        let drain = producer.begin_handoff(drained.media).unwrap();
+        let inputs = drain.inputs().unwrap().unwrap();
+        let mut transferred = Vec::new();
+        inputs
+            .source
+            .take(inputs.source_end)
+            .read_to_end(&mut transferred)
+            .unwrap();
+        assert_eq!(transferred, b"firstgopnext");
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+        assert_ledger(&storage.lock().unwrap());
+    }
+
+    #[test]
+    fn rollover_full_successor_journal_settles_without_retrying_byte_admission() {
+        rollover_full_successor_journal(None);
+    }
+
+    pub(crate) fn rollover_full_middle_journal_does_not_stop_later_publication() {
+        let video = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=160x90:rate=1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-output_ts_offset",
+                "3",
+                "-muxdelay",
+                "0",
+                "-f",
+                "mpegts",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            video.status.success(),
+            "{}",
+            String::from_utf8_lossy(&video.stderr)
+        );
+        rollover_full_successor_journal(Some(&video.stdout));
+    }
+
+    fn rollover_full_successor_journal(later_video: Option<&[u8]>) {
+        use crate::recording::{
+            ArchiveServicePublication, HandoffProgress, RolloverReplay,
+            publish_archive_service_turn, publish_rollover_turn,
+        };
+        use std::fmt::Write as _;
+        let fixture = Fixture::new();
+        let settings = crate::config::Settings::parse(
+            &fixture
+                .settings_text("delivery_routes = [2001, 2002]")
+                .replace(
+                    "max_archive_bytes = 1048576",
+                    "max_archive_bytes = 67108864",
+                ),
+        )
+        .unwrap();
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let (allocation, grant) = rollover_gop(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 900_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        drop(grant);
+        let limits = RecordingLimits {
+            source: 200_000,
+            journal_fragments: 25_000_000,
+            ..ROLLOVER_LIMITS
+        };
+        let next = producer.reserve_rollover(parent, limits, 2).unwrap();
+        producer
+            .rollover_outcome(allocation.media, 500_000_000, true)
+            .unwrap();
+        let mut writer = producer.open_handoff_writer(next.media).unwrap();
+        let (source, _, journal) = writer.files();
+        source.write_all(&vec![1; 200_000]).unwrap();
+        source.sync_all().unwrap();
+        let staged = limits.source + limits.journal_fragments + limits.journal_terminal;
+        let mut records =
+            format!("part 1 1 2 500000000 500000000 0 part-2.mp4 {staged} 16 200000\n");
+        for offset in 0..200_000 {
+            let at = 1_100_000_000 + offset * 1_000_u64;
+            writeln!(
+                records,
+                "intent {offset} 1 1 {at} {at} 1000000000 0 0 h264-idr 160 90 1 1",
+            )
+            .unwrap();
+            writeln!(records, "commit {offset}").unwrap();
+        }
+        journal.write_all(records.as_bytes()).unwrap();
+        journal.sync_all().unwrap();
+        writer.commit_prefixes().unwrap();
+        writer.seal_handoff(b"end 2400000000\n").unwrap();
+        drop(writer);
+        let last = later_video.map(|video| {
+            let middle = ArchiveParent { allocation: next, cut: 2_400_000_000 };
+            producer.prepare_rollover(middle).unwrap();
+            let limits = RecordingLimits { source: 4096, output: 524_288, ..ROLLOVER_LIMITS };
+            let last = producer.reserve_rollover(middle, limits, 2).unwrap();
+            let mut writer = producer.open_handoff_writer(last.media).unwrap();
+            let (source, _, journal) = writer.files();
+            source.write_all(video).unwrap();
+            source.sync_all().unwrap();
+            let staged = limits.source + limits.journal_fragments + limits.journal_terminal;
+            write!(journal,
+                "part 1 1 3 2400000000 2400000000 0 part-3.mp4 {staged} 524288 200000\nintent 0 {} 1 3000000000 3000000000 1000000000 0 0 h264-idr 160 90 1 1\ncommit 0\n",
+                video.len(),
+            ).unwrap();
+            journal.sync_all().unwrap();
+            writer.commit_prefixes().unwrap();
+            writer.seal_handoff(b"end 4000000000\n").unwrap();
+            last
+        });
+        drop(storage);
+
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let mut progress = RolloverReplay::default();
+        for turn in 0..128 {
+            match publish_rollover_turn(
+                &producer,
+                allocation.media,
+                limits,
+                3,
+                || false,
+                &|| false,
+                &mut progress,
+            ) {
+                Ok(HandoffProgress::Advanced) => break,
+                Err(_) if progress.pending_scan && turn < 127 => continue,
+                _ => panic!("full journal did not settle on turn {turn}"),
+            }
+        }
+        assert!(producer.rollover(allocation.media).unwrap().is_none());
+        assert_eq!(
+            producer.rollover_loss_end(next.media).unwrap(),
+            Some(2_400_000_000)
+        );
+        let successor = producer.begin_handoff(next.media).unwrap();
+        let inputs = successor.inputs().unwrap().unwrap();
+        assert_eq!(inputs.source_end, 200_000);
+        assert_eq!(inputs.journal_end, records.len() as u64);
+        assert_eq!(inputs.seal.as_deref(), Some("end 2400000000\n"));
+        assert_eq!(producer.requested_recording_stop(next.media).unwrap(), None);
+        drop(successor);
+        assert_ledger(&storage.lock().unwrap());
+        if let Some(last) = last {
+            // Establish the middle publication so its outgoing link can run.
+            install_rollover_fixture(&producer, next.media, Some(2_400_000_000), None);
+            drop(storage);
+
+            let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+            let producer = MediaProducer::new(&storage);
+            let mut progress = RolloverReplay::default();
+            for turn in 0..128 {
+                match publish_rollover_turn(
+                    &producer,
+                    next.media,
+                    limits,
+                    4,
+                    || false,
+                    &|| false,
+                    &mut progress,
+                ) {
+                    Ok(HandoffProgress::Advanced) => break,
+                    Err(_) if progress.pending_scan && turn < 127 => continue,
+                    _ => panic!("middle handoff did not settle on turn {turn}"),
+                }
+            }
+            assert_eq!(producer.requested_recording_stop(last.media).unwrap(), None);
+            let mut progress = RolloverReplay::default();
+            for turn in 0..128 {
+                match publish_archive_service_turn(
+                    &producer,
+                    last.media,
+                    &settings,
+                    5,
+                    &mut progress,
+                    &std::sync::atomic::AtomicBool::new(false),
+                ) {
+                    Ok(ArchiveServicePublication::Accepted {
+                        playable_ns,
+                        ready: true,
+                        ..
+                    }) => {
+                        assert_eq!(playable_ns, 3_000_000_000..4_000_000_000);
+                        break;
+                    }
+                    Err(_) if progress.pending_scan && turn < 127 => continue,
+                    Err(error) => panic!("the final part could not publish: {error:?}"),
+                    Ok(ArchiveServicePublication::Accepted { ready: false, .. }) => {
+                        panic!("the final part did not install")
+                    }
+                    Ok(ArchiveServicePublication::Deferred) => {
+                        panic!("the last part was rejected and deferred")
+                    }
+                    Ok(ArchiveServicePublication::NoPrefix { gaps }) => {
+                        panic!("the last part was rejected: {gaps:?}")
+                    }
+                    Ok(ArchiveServicePublication::NoPlayablePrefix) => {
+                        panic!("the last part had an invalid checkpoint")
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rollover_terminal_unlinked_tail_reports_loss_to_fixed_stop() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let allocation = production_prefix(&producer);
+        producer
+            .prepare_rollover(ArchiveParent {
+                allocation,
+                cut: 900_000_000,
+            })
+            .unwrap();
+        producer
+            .set_handoff_closure(allocation.media, 5_000_000_000, 2, Some(1_200_000_000))
+            .unwrap();
+        let before = crate::recording::ArchiveCoverage {
+            audio_expected: true,
+            selected_ns: 0..800_000_000,
+            missing_video_ns: Vec::new(),
+            missing_audio_ns: Vec::new(),
+            deferred_audio_ns: std::iter::once(780_000_000..800_000_000).collect(),
+            published_audio_ns: Vec::new(),
+        };
+        install_rollover_fixture(
+            &producer,
+            allocation.media,
+            Some(800_000_000),
+            Some(&before),
+        );
+        producer
+            .rollover_transferred(allocation.media, None, None)
+            .unwrap();
+        let bytes = producer
+            .publication_coverage(allocation.media)
+            .unwrap()
+            .unwrap();
+        let settled: crate::recording::ArchiveCoverage = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(settled.selected_ns, 0..1_200_000_000);
+        assert_eq!(
+            settled.missing_video_ns,
+            std::iter::once(800_000_000..1_200_000_000).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            settled.missing_audio_ns,
+            std::iter::once(780_000_000..1_200_000_000).collect::<Vec<_>>()
+        );
+        assert!(settled.deferred_audio_ns.is_empty());
+    }
+
+    #[test]
+    fn rollover_uninitialized_successor_stop_bounds_replayed_gop() {
+        let fixture = Fixture::new();
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let (allocation, grant) = rollover_gop(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 800_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        drop(grant);
+        let next = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+            .unwrap();
+        producer
+            .rollover_outcome(allocation.media, 500_000_000, true)
+            .unwrap();
+        // The successor was closed without a header. The only checked GOP ends
+        // at one second, after the successor's known stop.
+        producer
+            .persist_handoff_stop(next.media, 900_000_000)
+            .unwrap();
+        drop(storage);
+
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        assert!(matches!(
+            crate::recording::publish_rollover(
+                &producer,
+                allocation.media,
+                ROLLOVER_LIMITS,
+                3,
+                || false
+            ),
+            Ok(crate::recording::HandoffProgress::Advanced)
+        ));
+        let successor = producer.begin_handoff(next.media).unwrap();
+        let recovered = successor.inputs().unwrap().unwrap();
+        assert_eq!(recovered.source_end, 8);
+        assert_eq!(recovered.seal.as_deref(), Some("end 900000000\n"));
+    }
+
+    #[test]
+    fn rollover_checked_no_prefix_drain_uses_the_freed_slot() {
+        let fixture = Fixture::new();
+        let settings = crate::config::Settings::parse(
+            &fixture
+                .settings_text("delivery_routes = [2001, 2002]")
+                .replace("pending_parts = 16", "pending_parts = 1"),
+        )
+        .unwrap();
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let (allocation, grant) = rollover_gop(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 900_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        drop(grant);
+        assert_eq!(
+            producer.reserve_rollover(parent, ROLLOVER_LIMITS, 2),
+            Err(MediaError::Pressure)
+        );
+        producer
+            .set_handoff_closure(allocation.media, 5_000_000_000, 2, Some(900_000_000))
+            .unwrap();
+        producer
+            .rollover_outcome(allocation.media, 500_000_000, true)
+            .unwrap();
+        drop(storage);
+
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        assert!(matches!(
+            crate::recording::publish_rollover(
+                &producer,
+                allocation.media,
+                ROLLOVER_LIMITS,
+                3,
+                || false,
+            )
+            .unwrap(),
+            crate::recording::HandoffProgress::Advanced
+        ));
+        assert!(producer.rollover(allocation.media).unwrap().is_none());
+        let next = producer.rollover_allocation(MediaId(2)).unwrap();
+        assert_eq!(next.part.incident, allocation.part.incident);
+        assert_eq!(producer.successor_floor(next.media).unwrap(), Some(0));
+        let successor = producer.begin_handoff(next.media).unwrap();
+        let recovered = successor.inputs().unwrap().unwrap();
+        assert_eq!(recovered.source_end, 8);
+        assert_eq!(recovered.seal.as_deref(), Some("end 900000000\n"));
+        drop(successor);
+        let store = storage.lock().unwrap();
+        assert_eq!(
+            store
+                .storage
+                .db
+                .query_row("SELECT count(*) FROM event_parts", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_ledger(&store);
+    }
+
+    #[test]
+    fn rollover_replays_overlapping_gop_from_checked_no_prefix_after_reopen() {
+        let fixture = Fixture::new();
+        let settings = validated_settings(&fixture, "delivery_routes = [2001, 2002]");
+        let storage = Mutex::new(MediaStorage::open(&settings).unwrap());
+        let producer = MediaProducer::new(&storage);
+        let (allocation, mut grant) = rollover_gop(&producer);
+        let parent = ArchiveParent {
+            allocation,
+            cut: 900_000_000,
+        };
+        producer.prepare_rollover(parent).unwrap();
+        let next = producer
+            .reserve_rollover(parent, ROLLOVER_LIMITS, 2)
+            .unwrap();
+        // Leave bytes past the guarded checkpoint, like an interrupted writer.
+        grant.files().0.write_all(b"unsaved").unwrap();
+        drop(grant);
+        let mut initializing = producer.open_handoff_writer(next.media).unwrap();
+        initializing.files().2.write_all(b"partial header").unwrap();
+        storage
+            .lock()
+            .unwrap()
+            .fail_next_handoff_journal_sync(libc::EIO);
+        assert!(initializing.files().2.sync_all().is_err());
+        drop(initializing);
+        producer
+            .rollover_outcome(allocation.media, 500_000_000, true)
+            .unwrap();
+        drop(storage);
+
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        assert!(producer.uninitialized_handoff(next.media).unwrap());
+        {
+            let store = storage.lock().unwrap();
+            let budget = store.writer_budget(Volume::Archive);
+            store.spaces[budget.pool]
+                .lock()
+                .unwrap()
+                .fail_next_handoff_sync = Some((WriterFile::Source, libc::EIO));
+        }
+        assert!(
+            crate::recording::publish_rollover(
+                &producer,
+                allocation.media,
+                ROLLOVER_LIMITS,
+                3,
+                || false,
+            )
+            .is_err()
+        );
+        drop(storage);
+        let storage = Mutex::new(fixture.open());
+        let producer = MediaProducer::new(&storage);
+        let successor = producer.begin_handoff(next.media).unwrap();
+        let mut budget = u64::MAX;
+        let checkpoint = successor
+            .rollover_inputs(&mut HandoffVerification::default(), &mut budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint.source_end, 0);
+        assert!(checkpoint.journal_end > 0);
+        drop(successor);
+        storage
+            .lock()
+            .unwrap()
+            .storage
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_ack BEFORE UPDATE OF transferred ON recording_rollovers
+             BEGIN SELECT RAISE(ABORT, 'fixture acknowledgement failure'); END;",
+            )
+            .unwrap();
+        assert!(
+            crate::recording::publish_rollover(
+                &producer,
+                allocation.media,
+                ROLLOVER_LIMITS,
+                3,
+                || false,
+            )
+            .is_err()
+        );
+        assert!(producer.rollover(allocation.media).unwrap().unwrap().pinned);
+        assert_ledger(&storage.lock().unwrap());
+        drop(storage);
+
+        let mut replay =
+            MediaStorage::prepare(&settings, StoragePreflight::check(&settings).unwrap())
+                .unwrap()
+                .startup_replay();
+        while replay.progress() != crate::storage::StartupProgress::Complete {
+            replay.advance_durable(|| false).unwrap();
+        }
+        let storage = replay.shared_storage();
+        let publication_page = || storage.lock().unwrap().handoff_work_after(None).unwrap();
+        assert_eq!(
+            publication_page(),
+            [
+                (allocation.media, Some(RecoveryTransition::Publication)),
+                (next.media, None),
+            ],
+        );
+        let producer = MediaProducer::new(&storage);
+        assert!(matches!(
+            crate::recording::publish_rollover(
+                &producer,
+                allocation.media,
+                ROLLOVER_LIMITS,
+                3,
+                || false,
+            )
+            .unwrap(),
+            crate::recording::HandoffProgress::Advanced
+        ));
+        assert!(producer.rollover(allocation.media).unwrap().is_none());
+        assert_eq!(producer.successor_floor(next.media).unwrap(), Some(0));
+        assert_eq!(
+            publication_page(),
+            [(next.media, Some(RecoveryTransition::Publication))],
+        );
+        let successor = producer
+            .select_service_handoff(next.media, &|| false)
+            .unwrap();
+        let inputs = successor.inputs().unwrap().unwrap();
+        assert_eq!(inputs.source_end, 8);
+        assert_eq!(inputs.seal.as_deref(), Some("end 1000000000\n"));
+        let mut transferred = Vec::new();
+        inputs
+            .source
+            .take(inputs.source_end)
+            .read_to_end(&mut transferred)
+            .unwrap();
+        assert_eq!(transferred, b"firstgop");
+        drop(successor);
+        assert_ledger(&storage.lock().unwrap());
+    }
+
+    #[test]
+    fn rollover_migrates_populated_v10_and_preserves_checkpoint_and_routes() {
+        let fixture = Fixture::new();
+        for dir in ["state", "recordings", "spool"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(fixture.0.join(dir))
+                .unwrap();
+        }
+        let db = rusqlite::Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+        db.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        db.pragma_update(None, "user_version", 10).unwrap();
+        for migration in &MIGRATIONS[..10] {
+            db.execute_batch(migration).unwrap();
+        }
+        let claim = |path, bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            let file = File::open(path).unwrap();
+            file.sync_all().unwrap();
+            observe_identity(&file, &file.metadata().unwrap())
+                .unwrap()
+                .encode()
+                .unwrap()
+        };
+        let source = claim(fixture.0.join("recordings/media-19.stage"), b"video");
+        let journal = claim(fixture.0.join("recordings/media-19.journal"), b"record");
+        let preview = claim(fixture.0.join("spool/media-20.spool"), b"clip");
+        db.execute_batch(
+            "UPDATE intent SET armed = 1;
+             INSERT INTO incidents VALUES (13, 1);
+             INSERT INTO event_parts VALUES (17, 13);
+             INSERT INTO preview_intents(incident, route) VALUES (13, 2001), (13, 2002);
+             INSERT INTO media(id, part, phase, handoff, source_bytes, output_bytes,
+                               journal_fragment_bytes, journal_terminal_bytes, replay_source_bytes,
+                               replay_journal_bytes, output_generation, handoff_guard_generation,
+                               prefix_digest)
+             VALUES (19, 17, 'writing', 1, 9, 10, 512, 256, 5, 6, 1, 1, zeroblob(32));
+             INSERT INTO owned_preview_requests(incident, first_part, epoch, trigger_ns,
+                 end_ns, clock_ns, clock_ms, source_limit, journal_limit, output_limit, custody)
+             VALUES (13, 17, 7, 1, 5000000001, 1, 1, 4096, 4096, 4096, 1);
+             INSERT INTO media(id, spool_incident, phase, source_bytes, closed_ms, automatic_preview)
+             VALUES (20, 13, 'ready', 4, 1, 1);
+             INSERT INTO media_jobs(id, media, media_key, incident_key, route, kind)
+             VALUES (31, 20, 20, 13, 2001, 'preview');
+             UPDATE preview_intents SET job = 31 WHERE incident = 13 AND route = 2001;",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE media SET source_identity = ?1, journal_identity = ?2 WHERE id = 19",
+            (&source[..], &journal[..]),
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE media SET source_identity = ?1 WHERE id = 20",
+            [&preview[..]],
+        )
+        .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let storage = fixture.open();
+            assert_eq!(
+                storage.storage.restore_intent().unwrap(),
+                crate::orchestrator::DesiredState::Armed
+            );
+            let id = MediaId(19);
+            let state = storage.recording_state(id).unwrap().unwrap();
+            assert_eq!(state.allocation.media, id);
+            assert_eq!(state.allocation.part.incident, IncidentId(13));
+            assert_eq!(state.allocation.part.id, EventPartId(17));
+            assert_eq!(
+                state.checkpoint,
+                Some(RecordingCheckpoint {
+                    source_bytes: 5,
+                    journal_bytes: 6,
+                    output_generation: 1,
+                })
+            );
+            assert!(!state.output_checkpoint_valid);
+            assert!(storage.rollover(id).unwrap().is_none());
+            let db = &storage.storage.db;
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                11
+            );
+            assert_eq!(
+                db.query_row(
+                    "SELECT handoff_guard_generation, prefix_digest FROM media WHERE id = ?",
+                    [id.0],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                )
+                .unwrap(),
+                (1, vec![0; 32])
+            );
+            let mut query = db
+                .prepare(
+                    "SELECT route FROM pending_preview_intents WHERE incident = 13 ORDER BY route",
+                )
+                .unwrap();
+            let routes = query
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(routes, [2001, 2002]);
+            assert_eq!(usage(&storage, false), 9 + 10 + 512 + 256);
+            let media = storage.get(id, "writing").unwrap();
+            assert_eq!(media.source.as_deref(), Some(source.as_slice()));
+            assert_eq!(media.journal.as_deref(), Some(journal.as_slice()));
+            let files = storage.file_io(&media);
+            assert!(FileIo::open(&files.source).unwrap().is_some());
+            assert!(FileIo::open(&files.journal).unwrap().is_some());
+            let job = db
+                .query_row(
+                    "SELECT id, route, media_key FROM media_jobs WHERE incident_key = 13",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(job, (31, 2001, 20));
+            let policy = db.query_row(
+                "SELECT count(*) FROM delivery_route_policy WHERE route IN (2001, 2002) AND allowed = 1",
+                [], |row| row.get::<_, i64>(0),
+            ).unwrap();
+            assert_eq!(policy, 2);
+            assert!(media.pin_archive);
+            assert_eq!(usage(&storage, true), 4);
+            assert_ledger(&storage);
+        }
     }
 
     #[test]
@@ -4419,7 +7873,7 @@ mod tests {
                     .db
                     .pragma_query_value(None, "user_version", |row| row.get::<_, u64>(0))
                     .unwrap(),
-                10
+                11
             );
             assert!(store.storage.restore_orchestrator(&[]).unwrap().1.is_some());
             assert_eq!(store.writers_after(None).unwrap(), [MediaId(1)]);

@@ -22,9 +22,15 @@ mod delivery_policy;
 pub(crate) use delivery_policy::{DeliveryRoutePolicy, PolicyObserver};
 mod media;
 mod preflight;
+#[cfg(test)]
+pub(crate) use media::rollover_full_middle_journal_does_not_stop_later_publication;
 pub(crate) use media::{
     AdmissionPass, DeliverySelection, FileCandidate, Maintenance, PendingSource, StartupAdmission,
     TransferCharge, TransferPlacement,
+};
+pub(crate) use media::{
+    ArchiveParent, FileVersion, Handoff, HandoffInputs, HandoffVerification, OutputDigest,
+    ReadyMedia, ValidatedOutput,
 };
 pub use media::{
     EventReader, ExpiryNotice, JournalWriter, MediaError, MediaId, MediaJobId, MediaProducer,
@@ -34,7 +40,6 @@ pub use media::{
     StartupProgress, StartupReplay, TransferLane, TransferReservation, TransferSpool,
     TransferWriter, UploadLease, WriteGrant,
 };
-pub(crate) use media::{Handoff, HandoffInputs, ReadyMedia, ValidatedOutput};
 pub use preflight::{PreflightError, PreflightFailure, StoragePreflight, StorageRole};
 
 const DATABASE_NAME: &std::ffi::CStr = c"surveillance.db";
@@ -68,6 +73,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("storage/recording_grants.sql"),
     include_str!("storage/recording_handoff.sql"),
     include_str!("storage/owned_previews.sql"),
+    include_str!("storage/recording_rollover.sql"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -9,7 +9,8 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -22,8 +23,8 @@ use crate::{
     encoding::nanos,
     orchestrator::RecordingId,
     storage::{
-        JournalWriter, MediaError, MediaProducer, MediaWriter, RecordingAllocation, RecordingGrant,
-        RecordingLimits, RecordingStart,
+        ArchiveParent, JournalWriter, MediaError, MediaProducer, MediaStorage, MediaWriter,
+        RecordingAllocation, RecordingGrant, RecordingLimits, RecordingStart,
     },
 };
 
@@ -32,6 +33,7 @@ const MAX_QUEUE_SLOTS: usize = 1024;
 const MAX_FRAGMENTS: usize = 200_000;
 pub(super) const SEAL_ALLOWANCE: u64 = 256;
 type WriterResult = Result<Option<StageLoss>, StageError>;
+pub(crate) type ArchiveLinkReply = Receiver<Result<RecordingAllocation, MediaError>>;
 
 /// One exclusive, durably allocated pending-part slot. The caller budgets
 /// concurrent slots and owns the reservation until it reclaims the part.
@@ -112,7 +114,51 @@ impl From<MediaError> for ArchiveStageError {
 struct ArchiveStage {
     allocation: RecordingAllocation,
     limits: RecordingLimits,
-    finished_grant: Receiver<RecordingGrant>,
+    video_ends: Vec<i64>,
+    committed: Arc<AtomicBool>,
+    stopped: Arc<OnceLock<ArchiveIntake>>,
+    seal: SyncSender<ArchiveSeal>,
+    result: Receiver<Result<(), ArchiveStageError>>,
+}
+
+pub(crate) struct ArchiveClosure {
+    pub storage: Arc<Mutex<MediaStorage>>,
+    pub cap_ns: i64,
+    pub closed_ms: i64,
+    pub requested_stop: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveIntake {
+    Cancelled,
+    Failed(StageError),
+}
+
+struct ArchiveSeal {
+    end: i64,
+    loss: Option<StageLoss>,
+    closure: Option<ArchiveClosure>,
+}
+
+pub(crate) struct PendingArchiveSeal {
+    committed: Arc<AtomicBool>,
+    worker: JoinHandle<WriterResult>,
+    result: Receiver<Result<(), ArchiveStageError>>,
+}
+
+impl PendingArchiveSeal {
+    pub(crate) fn finished(&self) -> bool {
+        self.worker.is_finished()
+    }
+
+    pub(crate) fn committed(&self) -> bool {
+        self.committed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn wait(self) -> Result<(), ArchiveStageError> {
+        self.worker.join().map_err(|_| StageError::Worker)??;
+        self.result.recv().map_err(|_| StageError::Worker)?
+    }
 }
 
 pub(super) fn archive_layout(
@@ -143,7 +189,7 @@ pub(super) struct JournalLayout {
 }
 
 impl JournalLayout {
-    fn header(&self, start: i64, trigger: i64, audio: bool) -> String {
+    pub(super) fn header(&self, start: i64, trigger: i64, audio: bool) -> String {
         format!(
             "part 1 {} {} {start} {trigger} {} {} {} {} {}\n",
             self.incident,
@@ -230,9 +276,10 @@ pub struct PartStager {
     archive: Option<ArchiveStage>,
     recording: RecordingId,
     start_ns: i64,
+    strict_start: bool,
     through_ns: i64,
     collected_through_ns: i64,
-    sender: Option<SyncSender<Fragment>>,
+    sender: Option<SyncSender<StageInput>>,
     worker: Option<JoinHandle<WriterResult>>,
     worker_error: Option<StageError>,
     loss: Option<StageLoss>,
@@ -298,6 +345,7 @@ impl PartStager {
                 archive: None,
                 recording,
                 start_ns,
+                strict_start: false,
                 through_ns: trigger_ns,
                 collected_through_ns: i64::MIN,
                 sender: Some(sender),
@@ -326,46 +374,199 @@ impl PartStager {
         producer: &MediaProducer<'_>,
         request: ArchiveStageRequest,
     ) -> Result<Self, ArchiveStageError> {
-        if recording.session() != monitor.session {
-            return Err(StageError::WrongSession.into());
+        Self::start_archive_with_rollover(recording, monitor, trigger, producer, request, false)
+    }
+
+    pub(crate) fn start_archive_with_rollover(
+        recording: RecordingId,
+        monitor: &RecordingMonitor,
+        trigger: Duration,
+        producer: &MediaProducer<'_>,
+        request: ArchiveStageRequest,
+        rollover: bool,
+    ) -> Result<Self, ArchiveStageError> {
+        let start = monitor.pre_roll_window(trigger).start;
+        Self::validate_archive_start(recording, monitor, start, ns(trigger), &request)?;
+        let allocation = if rollover {
+            producer.reserve_service_handoff(request.start, request.limits, request.now_ms)?
+        } else {
+            producer.reserve_handoff(request.start, request.limits, request.now_ms)?
+        };
+        Self::open_archive(
+            recording,
+            monitor,
+            start..ns(trigger),
+            false,
+            producer,
+            request,
+            allocation,
+        )
+    }
+
+    pub(crate) fn start_archive_successor(
+        recording: RecordingId,
+        monitor: &RecordingMonitor,
+        floor: i64,
+        storage: Arc<Mutex<MediaStorage>>,
+        request: ArchiveStageRequest,
+        allocation: RecordingAllocation,
+        eligible: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, ArchiveStageError> {
+        Self::validate_archive_start(recording, monitor, floor, floor, &request)?;
+        if !eligible() {
+            return Err(MediaError::Unavailable.into());
         }
-        let start_ns = monitor.pre_roll_window(trigger).start;
-        let trigger_ns = ns(trigger);
-        if !(start_ns..i64::MAX / 2).contains(&trigger_ns)
+        let ticket = MediaProducer::new(&storage).reserve_successor_writer(allocation.media)?;
+        Self::spawn_archive(
+            recording,
+            floor..floor,
+            true,
+            monitor.history.audio,
+            request,
+            allocation,
+            move |header| {
+                let grant = MediaProducer::new(&storage).open_successor_writer(
+                    allocation.media,
+                    &ticket,
+                    || !eligible(),
+                );
+                match grant {
+                    Ok(grant) => Self::initialize_archive(grant, header)
+                        .map_err(|_| (ArchiveIntake::Failed(StageError::Io), ticket)),
+                    Err(MediaError::Unavailable) if !eligible() => {
+                        Err((ArchiveIntake::Cancelled, ticket))
+                    }
+                    Err(_) => Err((ArchiveIntake::Failed(StageError::Io), ticket)),
+                }
+            },
+        )
+    }
+
+    fn validate_archive_start(
+        recording: RecordingId,
+        monitor: &RecordingMonitor,
+        start: i64,
+        trigger: i64,
+        request: &ArchiveStageRequest,
+    ) -> Result<(), StageError> {
+        if recording.session() != monitor.session {
+            return Err(StageError::WrongSession);
+        }
+        if !(start..i64::MAX / 2).contains(&trigger)
             || !(1..=MAX_QUEUE_SLOTS).contains(&request.queue_slots)
             || request.limits.journal_fragments < 512
         {
-            return Err(StageError::InvalidReservation.into());
+            return Err(StageError::InvalidReservation);
         }
         if let RecordingStart::OwnedPreview(preview) = request.start
-            && (preview.epoch != recording.session() || preview.trigger_ns != trigger_ns)
+            && (preview.epoch != recording.session() || preview.trigger_ns != trigger)
         {
-            return Err(StageError::InvalidReservation.into());
+            return Err(StageError::InvalidReservation);
         }
-        let allocation = producer.reserve_handoff(request.start, request.limits, request.now_ms)?;
-        let mut grant = producer.open_handoff_writer(allocation.media)?;
+        Ok(())
+    }
+
+    fn open_archive(
+        recording: RecordingId,
+        monitor: &RecordingMonitor,
+        window: Range<i64>,
+        strict_start: bool,
+        producer: &MediaProducer<'_>,
+        request: ArchiveStageRequest,
+        allocation: RecordingAllocation,
+    ) -> Result<Self, ArchiveStageError> {
         let header = archive_layout(allocation, request.limits).header(
-            start_ns,
-            trigger_ns,
+            window.start,
+            window.end,
             monitor.history.audio,
         );
-        let (_, _, journal) = grant.files();
-        journal
-            .write_all(header.as_bytes())
-            .map_err(MediaError::from)?;
-        journal.sync_all().map_err(MediaError::from)?;
-        grant.commit_prefixes()?;
+        let grant =
+            Self::initialize_archive(producer.open_handoff_writer(allocation.media)?, &header)?;
+        Self::spawn_archive(
+            recording,
+            window,
+            strict_start,
+            monitor.history.audio,
+            request,
+            allocation,
+            move |_| Ok(grant),
+        )
+    }
 
+    fn initialize_archive(
+        mut grant: RecordingGrant,
+        header: &str,
+    ) -> Result<RecordingGrant, MediaError> {
+        let (_, _, journal) = grant.files();
+        journal.write_all(header.as_bytes())?;
+        journal.sync_all()?;
+        grant.commit_prefixes()?;
+        Ok(grant)
+    }
+
+    fn spawn_archive(
+        recording: RecordingId,
+        window: Range<i64>,
+        strict_start: bool,
+        audio: bool,
+        request: ArchiveStageRequest,
+        allocation: RecordingAllocation,
+        initialize: impl FnOnce(&str) -> Result<RecordingGrant, (ArchiveIntake, Arc<()>)>
+        + Send
+        + 'static,
+    ) -> Result<Self, ArchiveStageError> {
+        let (start_ns, trigger_ns) = (window.start, window.end);
+        let header = archive_layout(allocation, request.limits).header(start_ns, trigger_ns, audio);
+        let journal_used = header.len() as u64;
         let (sender, receiver) = mpsc::sync_channel(request.queue_slots);
-        let (return_grant, finished_grant) = mpsc::channel();
+        let (seal, sealing) = mpsc::sync_channel::<ArchiveSeal>(1);
+        let (report, result) = mpsc::sync_channel(1);
+        let committed = Arc::new(AtomicBool::new(false));
+        let writer_committed = Arc::clone(&committed);
+        let stopped = Arc::new(OnceLock::new());
+        let writer_stopped = Arc::clone(&stopped);
         let worker = thread::Builder::new()
             .name("recording-stage".into())
             .spawn(move || {
-                let result = write_archive_fragments(receiver, &mut grant);
-                if result.is_ok() {
-                    let _ = return_grant.send(grant);
+                let (mut grant, _ticket, init_error) = match initialize(&header) {
+                    Ok(grant) => (Some(grant), None, None),
+                    Err((outcome, ticket)) => {
+                        let _ = writer_stopped.set(outcome);
+                        let error = match outcome {
+                            ArchiveIntake::Cancelled => None,
+                            ArchiveIntake::Failed(error) => Some(error),
+                        };
+                        (None, Some(ticket), error)
+                    }
+                };
+                let loss = if let Some(grant) = &mut grant {
+                    let result = write_archive_fragments(receiver, grant);
+                    writer_committed.store(grant.has_committed_source(), Ordering::Release);
+                    result?
+                } else {
+                    drop(receiver);
+                    None
+                };
+                if let Ok(seal) = sealing.recv() {
+                    let sealed = (|| {
+                        if let Some(closure) = seal.closure {
+                            MediaProducer::new(&closure.storage).set_handoff_closure(
+                                allocation.media,
+                                closure.cap_ns,
+                                closure.closed_ms,
+                                closure.requested_stop,
+                            )?;
+                        }
+                        if let Some(grant) = &mut grant {
+                            let record = seal_record(seal.end, loss.or(seal.loss));
+                            grant.seal_handoff(record.as_bytes())?;
+                        }
+                        init_error.map_or(Ok(()), |error| Err(error.into()))
+                    })();
+                    drop(grant);
+                    let _ = report.send(sealed);
                 }
-                result
+                Ok(loss)
             })
             .map_err(|_| StageError::Worker)?;
         Ok(Self {
@@ -373,10 +574,15 @@ impl PartStager {
             archive: Some(ArchiveStage {
                 allocation,
                 limits: request.limits,
-                finished_grant,
+                video_ends: Vec::new(),
+                committed,
+                stopped,
+                seal,
+                result,
             }),
             recording,
             start_ns,
+            strict_start,
             through_ns: trigger_ns,
             collected_through_ns: i64::MIN,
             sender: Some(sender),
@@ -386,12 +592,26 @@ impl PartStager {
             submitted: HashSet::new(),
             charged: 0,
             offset: 0,
-            journal_used: header.len() as u64,
+            journal_used,
         })
     }
 
     pub fn archive_allocation(&self) -> Option<RecordingAllocation> {
         self.archive.as_ref().map(|stage| stage.allocation)
+    }
+
+    // A queued GOP can end after a refused AAC packet. Resume at an earlier
+    // closed boundary so that packet still intersects the successor window.
+    pub(crate) fn pressure_cut(&self, refused_at: i64) -> i64 {
+        self.archive
+            .as_ref()
+            .expect("archive stage")
+            .video_ends
+            .iter()
+            .copied()
+            .filter(|&end| end <= refused_at)
+            .max()
+            .unwrap_or(self.start_ns)
     }
 
     /// Offer newly settled units up to the requested media time. Call while
@@ -403,10 +623,45 @@ impl PartStager {
         monitor: &RecordingMonitor,
         through: Duration,
     ) -> Result<Option<StageLoss>, StageError> {
+        self.collect_before(monitor, through, i64::MAX, false)
+    }
+
+    pub(crate) fn archive_intake_cancelled(&self) -> bool {
+        matches!(self.archive_intake(), Some(ArchiveIntake::Cancelled))
+    }
+
+    fn archive_intake(&self) -> Option<ArchiveIntake> {
+        self.archive
+            .as_ref()
+            .and_then(|stage| stage.stopped.get())
+            .copied()
+    }
+
+    fn stopped_collection(
+        &mut self,
+        stopped: ArchiveIntake,
+    ) -> Result<Option<StageLoss>, StageError> {
+        self.collected_through_ns = self.through_ns;
+        match stopped {
+            ArchiveIntake::Cancelled => Ok(None),
+            ArchiveIntake::Failed(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn collect_before(
+        &mut self,
+        monitor: &RecordingMonitor,
+        through: Duration,
+        before: i64,
+        retry_on_full: bool,
+    ) -> Result<Option<StageLoss>, StageError> {
         if monitor.session != self.recording.session() {
             return Err(StageError::WrongSession);
         }
         self.select_through(through)?;
+        if let Some(stopped) = self.archive_intake() {
+            return self.stopped_collection(stopped);
+        }
         if self
             .worker
             .as_ref()
@@ -424,12 +679,15 @@ impl PartStager {
         for unit in monitor.retained() {
             let info = unit.lease.info();
             let start = info.timing.presentation_ns;
-            if start >= through {
+            if start >= through.min(before) {
                 break;
             }
             // Keep the adjacent priming unit, when present, for the first
             // playable AAC packet. It contributes no coverage of its own.
             let intersects = match info.codec {
+                Codec::H264 { format, .. } if self.strict_start => {
+                    super::mp4::gop_at_or_after(start, format.frames_per_second, self.start_ns)
+                }
                 Codec::AacLc {
                     format, priming, ..
                 } if priming > 0 => {
@@ -471,21 +729,42 @@ impl PartStager {
                 intent,
                 commit,
             };
-            match self.sender.as_ref().unwrap().try_send(fragment) {
+            let Some(sender) = &self.sender else {
+                return Err(StageError::Worker);
+            };
+            match sender.try_send(StageInput::Media(fragment)) {
                 Ok(()) => {
+                    if let Some(archive) = &mut self.archive
+                        && let Codec::H264 { format, frames, .. } = info.codec
+                    {
+                        let end = super::mp4::gop_end(start, format.frames_per_second, frames);
+                        archive.video_ends.push(end);
+                    }
                     self.submitted.insert(key);
                     self.charged += charge;
                     self.offset += info.bytes;
                     self.journal_used += journal_bytes;
                 }
                 Err(TrySendError::Full(_)) => {
-                    self.loss = Some(StageLoss {
+                    let loss = StageLoss {
                         unit: info,
                         reason: StageLossReason::QueueFull,
-                    });
+                    };
+                    if retry_on_full {
+                        // Keep the unit eligible in bounded capture history
+                        // while the writer drains its queue.
+                        return Ok(Some(loss));
+                    }
+                    self.loss = Some(loss);
                     break;
                 }
                 Err(TrySendError::Disconnected(_)) => {
+                    if let Some(stopped) = self.archive_intake() {
+                        return self.stopped_collection(stopped);
+                    }
+                    if self.archive.is_some() {
+                        return Err(StageError::Worker);
+                    }
                     self.join_writer()?;
                     break;
                 }
@@ -497,10 +776,46 @@ impl PartStager {
         Ok(self.loss)
     }
 
+    pub(crate) fn prepare_rollover(
+        &self,
+        storage: Arc<Mutex<MediaStorage>>,
+        parent: ArchiveParent,
+        now_ms: i64,
+        limits: RecordingLimits,
+        eligible: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Option<ArchiveLinkReply>, StageError> {
+        if self.archive.is_none() {
+            return Err(StageError::InvalidReservation);
+        }
+        let (reply, result) = mpsc::sync_channel(1);
+        let work = StageInput::Link(LinkRequest {
+            storage,
+            parent,
+            now_ms,
+            limits,
+            eligible: Box::new(eligible),
+            reply,
+        });
+        match self
+            .sender
+            .as_ref()
+            .ok_or(StageError::Worker)?
+            .try_send(work)
+        {
+            Ok(()) => Ok(Some(result)),
+            Err(TrySendError::Full(_)) => Ok(None),
+            Err(TrySendError::Disconnected(_)) => Err(StageError::Worker),
+        }
+    }
+
     /// During normal finalization keep polling and collecting at the fixed
     /// stabilization timestamp until it settles or the writer reports loss.
     pub fn ready_to_seal(&self) -> bool {
         self.collected_through_ns == self.through_ns || self.loss.is_some()
+    }
+
+    pub(crate) fn collected_through(&self, end_ns: i64) -> bool {
+        self.collected_through_ns >= end_ns
     }
 
     /// Seal the last collected selection after normal-stop readiness.
@@ -531,15 +846,43 @@ impl PartStager {
         } else if !self.ready_to_seal() {
             return Err(StageError::PendingCoverage.into());
         }
-        self.join_writer()?;
-        let record = self.seal_record();
-        let archive = self.archive.take().unwrap();
-        let mut grant = archive
-            .finished_grant
-            .recv()
-            .map_err(|_| StageError::Worker)?;
-        grant.seal_handoff(record.as_bytes())?;
-        Ok(archive.allocation)
+        let allocation = self
+            .archive_allocation()
+            .ok_or(StageError::InvalidReservation)?;
+        let cut = self.through_ns;
+        self.close_archive(cut, None)?.wait()?;
+        Ok(allocation)
+    }
+
+    pub(crate) fn close_archive(
+        mut self,
+        cut: i64,
+        closure: Option<ArchiveClosure>,
+    ) -> Result<PendingArchiveSeal, ArchiveStageError> {
+        let end = cut.max(self.start_ns);
+        let archive = self.archive.take().ok_or(StageError::InvalidReservation)?;
+        let worker = self.worker.take().ok_or(StageError::Worker)?;
+        let _ = archive.seal.send(ArchiveSeal {
+            end,
+            loss: self.loss,
+            closure,
+        });
+        self.sender.take();
+        Ok(PendingArchiveSeal {
+            worker,
+            result: archive.result,
+            committed: archive.committed,
+        })
+    }
+
+    pub(crate) fn abandon_archive(mut self) -> PendingArchiveSeal {
+        let archive = self.archive.take().expect("archive stage");
+        self.sender.take();
+        PendingArchiveSeal {
+            worker: self.worker.take().expect("archive staging worker"),
+            result: archive.result,
+            committed: archive.committed,
+        }
     }
 
     fn finish(mut self) -> Result<SealedPart, StageError> {
@@ -549,7 +892,7 @@ impl PartStager {
             .take()
             .ok_or(StageError::InvalidReservation)?;
         let directory = reservation.event_directory.join(&reservation.staging_name);
-        let record = self.seal_record();
+        let record = seal_record(self.through_ns, self.loss);
         let temporary = directory.join("seal.tmp");
         durable_append(&mut create(&temporary)?, record.as_bytes())?;
         fs::rename(temporary, directory.join("seal"))?;
@@ -559,28 +902,6 @@ impl PartStager {
             selected_ns: self.start_ns..self.through_ns,
             loss: self.loss,
         })
-    }
-
-    fn seal_record(&self) -> String {
-        let mut record = format!("end {}\n", self.through_ns);
-        if let Some(loss) = self.loss {
-            use fmt::Write as _;
-            writeln!(
-                record,
-                "loss {} {} {} {}",
-                loss.reason.journal_name(),
-                if matches!(loss.unit.codec, Codec::H264 { .. }) {
-                    "video"
-                } else {
-                    "audio"
-                },
-                loss.unit.timing.presentation_ns,
-                playable_end(loss.unit)
-            )
-            .expect("formatting into a string");
-        }
-        debug_assert!(record.len() as u64 <= SEAL_ALLOWANCE);
-        record
     }
 
     fn select_through(&mut self, through: Duration) -> Result<(), StageError> {
@@ -606,8 +927,31 @@ impl PartStager {
     }
 }
 
+fn seal_record(end: i64, loss: Option<StageLoss>) -> String {
+    let mut record = format!("end {end}\n");
+    if let Some(loss) = loss {
+        use fmt::Write as _;
+        writeln!(
+            record,
+            "loss {} {} {} {}",
+            loss.reason.journal_name(),
+            if matches!(loss.unit.codec, Codec::H264 { .. }) {
+                "video"
+            } else {
+                "audio"
+            },
+            loss.unit.timing.presentation_ns,
+            playable_end(loss.unit)
+        )
+        .expect("formatting into a string");
+    }
+    debug_assert!(record.len() as u64 <= SEAL_ALLOWANCE);
+    record
+}
+
 impl Drop for PartStager {
     fn drop(&mut self) {
+        self.archive.take();
         let _ = self.join_writer();
     }
 }
@@ -698,6 +1042,30 @@ struct Fragment {
     commit: String,
 }
 
+enum StageInput {
+    Media(Fragment),
+    Link(LinkRequest),
+}
+
+struct LinkRequest {
+    storage: Arc<Mutex<MediaStorage>>,
+    parent: ArchiveParent,
+    now_ms: i64,
+    limits: RecordingLimits,
+    eligible: Box<dyn Fn() -> bool + Send>,
+    reply: SyncSender<Result<RecordingAllocation, MediaError>>,
+}
+
+impl LinkRequest {
+    fn run(self) {
+        let producer = MediaProducer::new(&self.storage);
+        let result = producer.prepare_rollover(self.parent).and_then(|()| {
+            producer.reserve_rollover_if(self.parent, self.limits, self.now_ms, self.eligible)
+        });
+        let _ = self.reply.send(result);
+    }
+}
+
 // The journal is versioned by the part header. Each complete newline-
 // terminated intent gives the media offset and length, clock and codec
 // metadata, and the credited coverage span. Only a matching complete commit
@@ -734,7 +1102,7 @@ fn intent_record(unit: UnitInfo, offset: u64, start: i64, end: i64) -> String {
     record
 }
 
-trait StageFile: Write {
+pub(super) trait StageFile: Write {
     fn sync(&self) -> io::Result<()>;
 }
 
@@ -762,13 +1130,16 @@ fn durable_append(file: &mut impl StageFile, data: &[u8]) -> io::Result<()> {
 }
 
 fn write_fragments(
-    receiver: Receiver<Fragment>,
+    receiver: Receiver<StageInput>,
     mut journal: File,
     mut media: File,
     mut committed: impl FnMut(UnitInfo),
 ) -> WriterResult {
     let mut buffer = [0; 64 * 1024];
-    for fragment in receiver {
+    for input in receiver {
+        let StageInput::Media(fragment) = input else {
+            return Err(StageError::InvalidReservation);
+        };
         let info = fragment.lease.info();
         let write = write_fragment(
             &mut journal,
@@ -791,7 +1162,7 @@ fn write_fragments(
     Ok(None)
 }
 
-fn write_fragment<J: StageFile, S: StageFile>(
+pub(super) fn write_fragment<J: StageFile, S: StageFile>(
     journal: &mut J,
     media: &mut S,
     intent: &str,
@@ -819,11 +1190,18 @@ fn write_fragment<J: StageFile, S: StageFile>(
 }
 
 fn write_archive_fragments(
-    receiver: Receiver<Fragment>,
+    receiver: Receiver<StageInput>,
     grant: &mut RecordingGrant,
 ) -> WriterResult {
     let mut buffer = [0; 64 * 1024];
-    for fragment in receiver {
+    for input in receiver {
+        let fragment = match input {
+            StageInput::Media(fragment) => fragment,
+            StageInput::Link(request) => {
+                request.run();
+                continue;
+            }
+        };
         let info = fragment.lease.info();
         let (source, _, journal) = grant.files();
         let loss = write_fragment(
@@ -999,6 +1377,7 @@ mod tests {
             }),
             recording,
             start_ns: 0,
+            strict_start: false,
             through_ns: 1,
             collected_through_ns: 1,
             sender: None,

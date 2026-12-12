@@ -288,9 +288,11 @@ pub(super) enum RecordReport {
     Discarded(RecordingAttempt),
     CapacityRejected(RecordingAttempt),
     CapacityAvailable(RecordingAttempt),
+    Rollover(RecordingId, super::RecorderRollover),
     WriteConfirmed(RecordingId),
     WriteFailed(RecordingId, RecordingWriteError),
     Finalized(RecordingId, EffectOutcome),
+    SealSettled(RecordingId, bool, EffectOutcome),
     Released(SessionId),
 }
 
@@ -330,6 +332,14 @@ pub(super) fn record(
     let mut awaiting_retry = None;
     let mut capacity_wait = None;
     loop {
+        if let Some((id, committed, outcome)) = recorder.take_seal_settlement()
+            && port
+                .reports
+                .send(RecordReport::SealSettled(id, committed, outcome))
+                .is_err()
+        {
+            break;
+        }
         let report = match port.commands.recv_timeout(POLL) {
             Ok(RecordOperation::Begin(session, epoch, video_wait, selection)) => {
                 recorder.begin_session(session, epoch, video_wait, selection);
@@ -348,6 +358,8 @@ pub(super) fn record(
                 let id = attempt.id;
                 let result = if stopping() {
                     RecorderStart::Cancelled
+                } else if let Some((parent, cut)) = attempt.parent {
+                    recorder.start_successor(id, attempt.trigger.at, parent, cut, &cancelled)
                 } else {
                     match recorder.start(id, attempt.trigger.at, &cancelled) {
                         RecorderStart::Failed | RecorderStart::CapacityRejected if stopping() => {
@@ -497,7 +509,11 @@ fn observe_units(
     let progress = recorder.poll();
     if let Some(recording) = active {
         recording.report(progress, reports)?;
+        if let Some(disposition) = recorder.take_rollover() {
+            reports.send(RecordReport::Rollover(recording.id, disposition))?;
+        }
     }
+
     Ok(())
 }
 

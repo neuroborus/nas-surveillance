@@ -5,6 +5,7 @@ use super::{
     wall_time_ms,
 };
 use crate::orchestrator::RouteId;
+use rusqlite::OptionalExtension;
 use std::{
     fs::File,
     os::unix::fs::MetadataExt,
@@ -31,6 +32,124 @@ impl<'a> MediaProducer<'a> {
         cancelled: impl Fn() -> bool,
     ) -> Result<(), MediaError> {
         Owner::Shared(self.storage).run_maintenance_files(files, now, clock, &cancelled)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_rollover_append(
+        &self,
+        id: MediaId,
+        ends: (u64, u64),
+        needed: (u64, u64),
+    ) -> Result<super::RecordingGrant, MediaError> {
+        self.open_checked_rollover_append(id, ends, needed, None, &|| false)
+    }
+
+    pub(crate) fn open_checked_rollover_append(
+        &self,
+        id: MediaId,
+        ends: (u64, u64),
+        needed: (u64, u64),
+        verified: Option<&super::HandoffVerification>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<super::RecordingGrant, MediaError> {
+        let mut owner = Owner::Shared(self.storage);
+        let (mut growth, digest, journal_bytes) = owner.access(|store| {
+            check_cancelled(cancelled)?;
+            let current = store.get(id, "writing")?;
+            if !current.handoff
+                || current.replay_source_bytes != Some(ends.0)
+                || current.replay_journal_bytes != Some(ends.1)
+            {
+                return Err(MediaError::Unavailable);
+            }
+            let digest = store
+                .storage
+                .db
+                .query_row(
+                    "SELECT prefix_digest FROM media WHERE id = ?1 AND EXISTS (
+                     SELECT 1 FROM recording_rollovers r WHERE r.successor = ?1 AND r.pinned = 1
+                      AND r.transferred = 0 AND r.successor_end_ns IS NOT NULL)",
+                    [id.0],
+                    |row| row.get::<_, Option<Vec<u8>>>(0),
+                )
+                .optional()?
+                .ok_or(MediaError::Unavailable)?;
+            let source = needed.0.saturating_sub(current.source_bytes);
+            let journal = needed.1.max(current.journal_fragment_bytes);
+            let mut growth = store.select_growth(id, source, 0, true)?;
+            growth.added_bytes += journal - current.journal_fragment_bytes;
+            store.check_archive_growth_cap(growth.added_bytes)?;
+            Ok((growth, digest, journal))
+        })?;
+        let unit = growth.budget.unit;
+        let blocks = grant_blocks(
+            growth.source_bytes,
+            growth.output_bytes,
+            journal_bytes + growth.media.journal_terminal_bytes,
+            unit,
+        ) - grant_blocks(
+            growth.media.source_bytes,
+            growth.media.output_bytes,
+            growth.media.journal_bytes(),
+            unit,
+        );
+        check_cancelled(cancelled)?;
+        let reserved = PoolReservation::reserve(&growth.space, &growth.budget, blocks, None)?;
+        let old_journal = growth.media.journal_fragment_bytes;
+        growth.media.journal_fragment_bytes = journal_bytes;
+        // Linked replay writes only staging. Publication can drain the checked
+        // stage to another part if this part's install name is occupied.
+        let files = owner.prepare_writers(&mut growth, cancelled, false)?;
+        let held = owner.access(|store| {
+            store.check_archive_growth_cap(growth.added_bytes)?;
+            let tx = store.storage.db.transaction()?;
+            check_cancelled(cancelled)?;
+            let changed = tx.execute(
+                "UPDATE media SET source_bytes = ?2, journal_fragment_bytes = ?3
+                 WHERE id = ?1 AND phase = 'writing' AND source_bytes = ?4
+                   AND journal_fragment_bytes = ?5 AND handoff_pending IN (0, 1, 3)
+                   AND handoff_failed IN (0, 1, 3)",
+                (
+                    id.0,
+                    growth.source_bytes,
+                    journal_bytes,
+                    growth.media.source_bytes,
+                    old_journal,
+                ),
+            )?;
+            if changed != 1 {
+                return Err(MediaError::Unavailable);
+            }
+            tx.execute(
+                "UPDATE recording_rollovers SET source_limit = ?2, journal_limit = ?3
+                 WHERE parent = ?1 AND pinned = 1",
+                (id.0, growth.source_bytes, growth.media.journal_bytes()),
+            )?;
+            tx.commit()?;
+            let held = Arc::new(());
+            store.writers.insert(id, Arc::downgrade(&held));
+            Ok(held)
+        })?;
+        reserved.commit();
+        let (source, output, journal) = growth.writers(files, &held)?;
+        let mut grant = super::RecordingGrant::new(
+            source,
+            output.ok_or(MediaError::File)?,
+            journal.ok_or(MediaError::File)?,
+            journal_bytes,
+        );
+        check_cancelled(cancelled)?;
+        grant.resume_prefix(ends, digest.as_deref(), verified)?;
+        owner.access(|store| {
+            check_cancelled(cancelled)?;
+            store.storage.db.execute(
+                "UPDATE media SET seal_bytes = 0, seal_digest = NULL, handoff_pending = 0,
+                                  handoff_failed = 0, handoff_pressure = 0 WHERE id = ?",
+                [id.0],
+            )?;
+            Ok(())
+        })?;
+        Ok(grant)
     }
 
     /// Extend or reopen a writer grant, as in [MediaStorage::grow].
@@ -88,7 +207,7 @@ impl Owner<'_> {
     ) -> Result<WriteGrant, MediaError> {
         let mut growth = self.access(|store| store.select_growth(id, source, output, false))?;
         let reserved = growth.reserve()?;
-        let files = self.prepare_writers(&mut growth, || false)?;
+        let files = self.prepare_writers(&mut growth, || false, true)?;
         let held = self.access(|store| store.commit_growth(&growth))?;
         // The grant is durable from here, even if handle setup fails.
         reserved.commit();
@@ -102,6 +221,16 @@ impl Owner<'_> {
         cancelled: impl Fn() -> bool,
         handoff: bool,
     ) -> Result<super::RecordingGrant, MediaError> {
+        self.open_recording_with_ticket(id, cancelled, handoff, None)
+    }
+
+    pub(super) fn open_recording_with_ticket(
+        &mut self,
+        id: MediaId,
+        cancelled: impl Fn() -> bool,
+        handoff: bool,
+        ticket: Option<&Arc<()>>,
+    ) -> Result<super::RecordingGrant, MediaError> {
         let mut growth = self.access(|store| {
             let media = store.get(id, "writing")?;
             if media.owned_preview
@@ -110,9 +239,23 @@ impl Owner<'_> {
             {
                 return Err(MediaError::Unavailable);
             }
-            store.select_growth(id, 0, 0, true)
+            if let Some(ticket) = ticket {
+                if !store
+                    .writers
+                    .get(&id)
+                    .is_some_and(|owner| owner.ptr_eq(&Arc::downgrade(ticket)))
+                {
+                    return Err(MediaError::Unavailable);
+                }
+                store.writers.remove(&id);
+            }
+            let growth = store.select_growth(id, 0, 0, true);
+            if let Some(ticket) = ticket {
+                store.writers.insert(id, Arc::downgrade(ticket));
+            }
+            growth
         })?;
-        let files = self.prepare_writers(&mut growth, cancelled)?;
+        let files = self.prepare_writers(&mut growth, cancelled, true)?;
         let held = self.access(|store| store.commit_growth(&growth))?;
         let (source, output, journal) = growth.writers(files, &held)?;
         Ok(super::RecordingGrant::new(
@@ -127,9 +270,13 @@ impl Owner<'_> {
         &mut self,
         growth: &mut Growth,
         cancelled: impl Fn() -> bool,
+        require_install_path: bool,
     ) -> Result<StagingFiles, MediaError> {
         check_cancelled(&cancelled)?;
-        growth.check_paths()?;
+        growth.check_staging_paths()?;
+        if require_install_path {
+            growth.check_install_path()?;
+        }
         if growth.needs_claims() {
             let prepared = growth.prepare_claims(&cancelled);
             let synced = growth.io.directory.sync_all();
@@ -636,11 +783,17 @@ impl Growth {
             || (self.media.journal_bytes() != 0 && self.media.journal.is_none())
     }
 
-    fn check_paths(&self) -> Result<(), MediaError> {
+    fn check_install_path(&self) -> Result<(), MediaError> {
+        if self.media.part.is_some() {
+            require_absent(&self.io.ready.path)?;
+        }
+        Ok(())
+    }
+
+    fn check_staging_paths(&self) -> Result<(), MediaError> {
         self.io.source.check_admission_path()?;
         if self.media.part.is_some() {
             self.io.output.check_admission_path()?;
-            require_absent(&self.io.ready.path)?;
         }
         if self.media.journal_bytes() != 0 {
             self.io.journal.check_admission_path()?;
@@ -849,7 +1002,8 @@ mod tests {
         let mut growth = store.select_growth(first, 1_048_575, 1, false).unwrap();
         growth.space.lock().unwrap().available_override = Some(8 * 1024 * 1024);
         let reservation = growth.reserve().unwrap();
-        growth.check_paths().unwrap();
+        growth.check_install_path().unwrap();
+        growth.check_staging_paths().unwrap();
         growth.prepare_claims(&|| false).unwrap();
         growth.io.directory.sync_all().unwrap();
         store.register_growth_claims(&mut growth, true).unwrap();

@@ -62,7 +62,8 @@ use crate::{
         Status, authorize_origin,
     },
     storage::{
-        Incident, IncidentId, MediaStorage, PolicyObserver, StartupAdmission, Storage, StorageError,
+        Incident, IncidentId, MediaError, MediaStorage, PolicyObserver, StartupAdmission, Storage,
+        StorageError,
     },
 };
 use events::{EventRequest, Events};
@@ -78,6 +79,7 @@ const MEDIA_BATCH: usize = 32;
 pub(crate) const POLL: Duration = Duration::from_millis(5);
 const IDLE_POLL: Duration = Duration::from_millis(50);
 const WORKER_RETRY: Duration = Duration::from_millis(100);
+const STOP_FLUSH_RETRY_WINDOW: Duration = Duration::from_secs(1);
 const STATUS_REFRESH: Duration = Duration::from_secs(1);
 
 /// Paired clocks for one continuous capture session.
@@ -115,15 +117,27 @@ fn unix_ms(time: SystemTime) -> Option<i64> {
 
 /// Latest detector sample that the recorder may select through.
 #[derive(Default)]
-pub struct SelectionClock(AtomicU64);
+pub struct SelectionClock {
+    through: AtomicU64,
+    generation: AtomicU64,
+    active: AtomicBool,
+    activity: AtomicU64,
+    deferred_parent: Mutex<Option<DeferredRollover>>,
+}
+
+struct DeferredRollover {
+    parent: crate::storage::MediaId,
+    generation: u64,
+    activity: u64,
+}
 
 impl SelectionClock {
     pub fn through(&self) -> Duration {
-        Duration::from_nanos(self.0.load(Ordering::Acquire))
+        Duration::from_nanos(self.through.load(Ordering::Acquire))
     }
 
     fn advance(&self, through: Duration) {
-        self.0.store(
+        self.through.store(
             u64::try_from(through.as_nanos()).unwrap_or(u64::MAX),
             Ordering::Release,
         );
@@ -172,18 +186,50 @@ pub trait Recorder: Send + 'static {
         triggered_at: Duration,
         cancelled: &AtomicBool,
     ) -> RecorderStart;
+    #[doc(hidden)]
+    fn start_successor(
+        &mut self,
+        _: RecordingId,
+        _: Duration,
+        _: crate::storage::RecordingAllocation,
+        _: Duration,
+        _: &AtomicBool,
+    ) -> RecorderStart {
+        RecorderStart::Failed
+    }
+    #[doc(hidden)]
+    fn take_rollover(&mut self) -> Option<RecorderRollover> {
+        None
+    }
+
     /// Check promptly whether admission can be retried after a capacity rejection.
     /// The worker polls this while waiting and stops at release or the next start.
     fn capacity_available(&mut self, session: SessionId) -> bool;
     /// Seal and close even on failure. Store any publishable part in the
-    /// durable backlog consumed by the publication port.
+    /// durable backlog consumed by the publication port. A recorder that
+    /// detaches the seal reports its outcome through `take_seal_settlement`.
     fn finalize(&mut self, recording: RecordingId) -> EffectOutcome;
+    #[doc(hidden)]
+    fn take_seal_settlement(&mut self) -> Option<(RecordingId, bool, EffectOutcome)> {
+        None
+    }
     /// Clear all buffers and leases for this acquisition before returning.
     fn release(&mut self, session: SessionId);
     /// Retire an admission superseded before the coordinator accepted it.
     fn discard(&mut self, recording: RecordingId) -> EffectOutcome {
         self.finalize(recording)
     }
+}
+
+#[doc(hidden)]
+pub enum RecorderRollover {
+    Capacity {
+        parent: crate::storage::RecordingAllocation,
+        cut: Duration,
+        generation: u64,
+        activity: u64,
+    },
+    Requalify,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -820,7 +866,7 @@ impl Drop for CoordinatorExit<'_> {
 /// Owns the coordinator and joins its workers on shutdown.
 pub struct Service {
     control: Control,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<io::Result<()>>>,
 }
 
 fn open_source(
@@ -1007,15 +1053,22 @@ impl Service {
         ),
         builder: impl manual::MediaBuilder + 'static,
     ) -> Result<Self, StartError> {
-        let archive_ingress = matches!(storage, ServiceStorage::Archive(_));
-        let (admission, checked) = match &storage {
+        let (admission, checked, retry_rollover_stop) = match &storage {
             ServiceStorage::Archive(store) => {
                 let store = store
                     .lock()
                     .map_err(|_| StartError::Storage(StorageError::Busy))?;
-                (store.startup_admission(), store.checked_storage())
+                (
+                    store.startup_admission(),
+                    store.checked_storage(),
+                    store.has_pending_rollover_stops().then(Instant::now),
+                )
             }
-            ServiceStorage::Standalone(_) => (None, None),
+            ServiceStorage::Standalone(_) => (None, None, None),
+        };
+        let archive = match &storage {
+            ServiceStorage::Archive(archive) => Some(Arc::clone(archive)),
+            ServiceStorage::Standalone(_) => None,
         };
         let restored = storage
             .access(|storage| storage.restore_intent())
@@ -1029,10 +1082,12 @@ impl Service {
         }
         let signals = Arc::new(signals);
         let shared = Arc::clone(&signals);
+        #[cfg(test)]
+        let start_gate = tests::COORDINATOR_START_GATE.take();
         let thread = thread::Builder::new()
             .name("surveillance".into())
             .spawn(move || {
-                let result = thread::scope(|scope| -> io::Result<()> {
+                let result = thread::scope(|scope| -> io::Result<io::Result<()>> {
                     // Intent commits and event reads each reserve a command and report slot.
                     let (storage_worker, storage_port) = workers::worker_with_capacity(2, 2);
                     let (source, source_port) = worker();
@@ -1065,7 +1120,7 @@ impl Service {
                     })?;
                     let manual = manual::start(settings, scope, builder)?;
                     if startup.send(Ok(())).is_err() {
-                        return Ok(());
+                        return Ok(Ok(()));
                     }
                     let (core, initial) = Orchestrator::with_admission(
                         restored,
@@ -1086,10 +1141,11 @@ impl Service {
                         events: Events::new(settings),
                         manual,
                         last_event: None,
-                        archive_ingress,
                         admission,
+                        archive,
                         media: None,
                         retry: None,
+                        retry_rollover_stop,
                         recording: RecordingStatus::Idle,
                         recording_start: None,
                         publication_in_flight: false,
@@ -1102,15 +1158,22 @@ impl Service {
                     };
                     // Unwinding drops the guard before the coordinator and its capture.
                     let _exit = CoordinatorExit(&shared);
-                    coordinator.run(initial);
-                    Ok(())
+                    #[cfg(test)]
+                    if let Some(start_gate) = start_gate {
+                        let _ = start_gate.recv();
+                    }
+                    Ok(coordinator.run(initial))
                 });
+                // Leaving the scope closes the mailboxes and joins any
+                // workers that started before a failure.
                 match result {
-                    Ok(()) => shared.notify(Notice::Stopped, 1),
-                    // Leaving the scope closes the mailboxes and joins any
-                    // workers that started before the failure.
+                    Ok(stopped) => {
+                        shared.notify(Notice::Stopped, 1);
+                        stopped
+                    }
                     Err(error) => {
                         let _ = startup.send(Err(error.kind()));
+                        Err(error)
                     }
                 }
             })
@@ -1135,7 +1198,11 @@ impl Service {
 
     pub fn shutdown(mut self) -> thread::Result<()> {
         self.control.request_shutdown();
-        self.thread.take().unwrap().join()
+        self.thread
+            .take()
+            .unwrap()
+            .join()?
+            .map_err(|error| Box::new(error) as _)
     }
 }
 
@@ -1172,6 +1239,7 @@ struct RecordingAttempt {
     id: RecordingId,
     trigger: Trigger,
     retry: bool,
+    parent: Option<(crate::storage::RecordingAllocation, Duration)>,
 }
 
 struct StartingRecording {
@@ -1252,10 +1320,11 @@ struct Coordinator<'a> {
     events: Events,
     manual: Manual,
     last_event: Option<Incident>,
-    archive_ingress: bool,
     admission: Option<StartupAdmission>,
+    archive: Option<Arc<Mutex<MediaStorage>>>,
     media: Option<MediaSession>,
     retry: Option<(RetryId, Instant)>,
+    retry_rollover_stop: Option<Instant>,
     recording: RecordingStatus,
     recording_start: Option<StartingRecording>,
     publication_in_flight: bool,
@@ -1268,7 +1337,7 @@ struct Coordinator<'a> {
 }
 
 impl Coordinator<'_> {
-    fn run(&mut self, initial: Option<MediaEffect>) {
+    fn run(&mut self, initial: Option<MediaEffect>) -> io::Result<()> {
         self.signals.notify(Notice::Started, 1);
         self.check_shutdown();
         if !self.shutting_down {
@@ -1309,7 +1378,25 @@ impl Coordinator<'_> {
             }
             self.check_shutdown();
             if self.core.is_shutdown_complete() && !self.manual.pending() {
-                break;
+                // No recorder can queue another stop once shutdown is complete.
+                if self.retry_rollover_stop.is_some()
+                    && let Some(archive) = &self.archive
+                {
+                    flush_rollover_stops(archive).map_err(|error| {
+                        self.signals.notify(
+                            Notice::RecordingWriteFailed(recording::write_error(error)),
+                            1,
+                        );
+                        io::Error::other(format!("could not save the recording stop: {error}"))
+                    })?;
+                }
+                return Ok(());
+            }
+            if self
+                .retry_rollover_stop
+                .is_some_and(|due| Instant::now() >= due)
+            {
+                let _ = self.persist_rollover_stop();
             }
             if let Some((retry, at)) = self.retry
                 && Instant::now() >= at
@@ -1333,6 +1420,25 @@ impl Coordinator<'_> {
                     IDLE_POLL
                 },
             );
+        }
+    }
+
+    fn persist_rollover_stop(&mut self) -> Result<(), crate::storage::MediaError> {
+        let archive = self.archive.as_ref().expect("queued archive stop");
+        match persist_next_rollover_stop(archive) {
+            Ok(more) => {
+                self.retry_rollover_stop = more.then(Instant::now);
+                self.refresh_publication = Instant::now();
+                Ok(())
+            }
+            Err(error) => {
+                self.retry_rollover_stop = Some(Instant::now() + WORKER_RETRY);
+                self.signals.notify(
+                    Notice::RecordingWriteFailed(recording::write_error(error)),
+                    1,
+                );
+                Err(error)
+            }
         }
     }
 
@@ -1429,9 +1535,13 @@ impl Coordinator<'_> {
         {
             self.quiesce_capture();
         }
+        self.update_media(|core| core.complete_media(completion));
+    }
+
+    fn update_media(&mut self, update: impl FnOnce(&mut Orchestrator<'_>) -> Option<MediaEffect>) {
         let previous = self.core.status();
         let previous_write_failure = self.core.recording_write_failure();
-        let effect = self.core.complete_media(completion);
+        let effect = update(&mut self.core);
         let status = self.core.status();
         match (previous.last_media_failure, status.last_media_failure) {
             (old, Some(failure)) if old != Some(failure) => {
@@ -1511,11 +1621,16 @@ impl Coordinator<'_> {
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let media = self.media.as_mut().expect("recording session");
                 let retry = media.capacity.state.is_some();
+                let parent = match media.capacity.state {
+                    Some(RecorderCapacity::Available(attempt)) => attempt.parent,
+                    _ => None,
+                };
                 media.capacity.clear();
                 let attempt = RecordingAttempt {
                     id,
                     trigger: media.trigger.expect("recording trigger"),
                     retry,
+                    parent,
                 };
                 self.recorder
                     .send(RecordOperation::Start(attempt, Arc::clone(&cancelled)));
@@ -1560,6 +1675,10 @@ impl Coordinator<'_> {
     }
 
     fn quiesce_capture(&mut self) {
+        if let Some(media) = &self.media {
+            media.selection.active.store(false, Ordering::Release);
+            media.selection.activity.fetch_add(1, Ordering::AcqRel);
+        }
         let Some(media) = &mut self.media else { return };
         if media.stopping.is_some() {
             return;
@@ -1660,7 +1779,9 @@ impl Coordinator<'_> {
                         return;
                     }
                     let id = attempt.id;
-                    if self.retry_superseded(attempt) {
+                    if self.retry_superseded(attempt)
+                        || (attempt.parent.is_some() && result == EffectOutcome::Cancelled)
+                    {
                         if result == EffectOutcome::Succeeded {
                             self.recorder.send(RecordOperation::Discard(attempt));
                         } else {
@@ -1675,6 +1796,12 @@ impl Coordinator<'_> {
                     if let Some(media) = &mut self.media {
                         if result == EffectOutcome::Succeeded {
                             media.capacity.notified = false;
+                            if let Some((parent, _)) = attempt.parent {
+                                let mut deferred = media.selection.deferred_parent.lock().unwrap();
+                                if deferred.as_ref().is_some_and(|d| d.parent == parent.media) {
+                                    deferred.take();
+                                }
+                            }
                         } else {
                             media.seal_at = None;
                         }
@@ -1716,7 +1843,7 @@ impl Coordinator<'_> {
                             } else {
                                 media.capacity.requalify();
                             }
-                            if self.archive_ingress && !media.capacity.notified {
+                            if self.archive.is_some() && !media.capacity.notified {
                                 media.capacity.notified = true;
                                 self.signals
                                     .notify(Notice::MediaFailed(MediaFailure::RecordingStart), 1);
@@ -1725,6 +1852,43 @@ impl Coordinator<'_> {
                             cancelled.store(true, Ordering::Release);
                         }
                     }
+                }
+                RecordReport::Rollover(id, disposition) => {
+                    self.poll_media();
+                    if self.core.defer_rollover(id) {
+                        self.recording = RecordingStatus::Idle;
+                    }
+                    if self.core.recording_admission_deferred(id.session())
+                        && let Some(media) = &mut self.media
+                        && let Some(trigger) = media.trigger
+                    {
+                        if let RecorderRollover::Capacity {
+                            parent,
+                            cut,
+                            generation,
+                            activity,
+                        } = disposition
+                            && trigger.generation == generation
+                            && media.selection.activity.load(Ordering::Acquire) == activity
+                            && media.observed_generation == Some(generation)
+                        {
+                            media.capacity.state =
+                                Some(RecorderCapacity::Available(RecordingAttempt {
+                                    id,
+                                    trigger,
+                                    retry: true,
+                                    parent: Some((parent, cut)),
+                                }));
+                            media.capacity.notified = true;
+                            self.signals.notify(
+                                Notice::RecordingWriteFailed(RecordingWriteError::StorageFull),
+                                1,
+                            );
+                        } else {
+                            media.capacity.requalify();
+                        }
+                    }
+                    self.refresh_publication = Instant::now();
                 }
                 RecordReport::CapacityAvailable(attempt) => {
                     if let Some(media) = &mut self.media
@@ -1747,7 +1911,19 @@ impl Coordinator<'_> {
                 RecordReport::WriteFailed(id, error) => {
                     self.complete(MediaCompletion::RecordingWriteFailed(id, error));
                 }
+                RecordReport::SealSettled(id, committed, outcome) => {
+                    self.update_media(|core| {
+                        core.complete_seal(id, committed, outcome);
+                        None
+                    });
+                    if !self.publication_failed {
+                        self.refresh_publication = Instant::now();
+                    }
+                }
                 RecordReport::Finalized(id, result) => {
+                    if result == EffectOutcome::Failed && self.archive.is_some() {
+                        self.retry_rollover_stop = Some(Instant::now());
+                    }
                     if !self.publication_failed {
                         self.refresh_publication = Instant::now();
                     }
@@ -1954,6 +2130,15 @@ impl Coordinator<'_> {
         {
             media.capacity.requalify();
         }
+        media
+            .selection
+            .generation
+            .store(camera.generation, Ordering::Release);
+        if camera.state != TrackState::Running
+            && media.selection.active.swap(false, Ordering::AcqRel)
+        {
+            media.selection.activity.fetch_add(1, Ordering::AcqRel);
+        }
         if let Some(start) = &mut self.recording_start {
             start.fence_generation(camera.generation);
         }
@@ -1980,6 +2165,29 @@ impl Coordinator<'_> {
                 }
                 media.observed_generation = Some(frame.generation);
                 activity = Some(result.active);
+                if result.transition == Some(Transition::Stabilized) {
+                    // Serialize with the recorder registering a capacity
+                    // continuation. Fence replay before invalidating it.
+                    let mut deferred = media.selection.deferred_parent.lock().unwrap();
+                    if let Some(deferred) = deferred.take()
+                        && deferred.generation == frame.generation
+                        && deferred.activity == media.selection.activity.load(Ordering::Acquire)
+                        && let Some(archive) = &self.archive
+                    {
+                        archive.lock().unwrap().queue_rollover_stop(
+                            deferred.parent,
+                            recording::capture_ns(frame.timestamp),
+                        );
+                        self.retry_rollover_stop = Some(Instant::now());
+                    }
+                    media.selection.activity.fetch_add(1, Ordering::AcqRel);
+                    media.selection.active.store(false, Ordering::Release);
+                } else {
+                    media
+                        .selection
+                        .active
+                        .store(result.active, Ordering::Release);
+                }
                 if result.transition == Some(Transition::Activated) {
                     media.trigger = Some(Trigger {
                         at: frame.timestamp,
@@ -1999,6 +2207,12 @@ impl Coordinator<'_> {
                         media.seal_at.get_or_insert(frame.timestamp);
                     }
                     media.trigger = None;
+                    if let Some(start) = &mut self.recording_start
+                        && start.attempt.parent.is_some()
+                    {
+                        start.superseded = true;
+                        start.cancelled.store(true, Ordering::Release);
+                    }
                     media.capacity.clear();
                     media.capacity.notified = false;
                 }
@@ -2032,10 +2246,10 @@ impl Coordinator<'_> {
         let actual = self.core.status().actual;
         let collecting = self.manual.collecting();
         source.set_manual_consumer(collecting);
-        if actual == ActualState::Finalizing && collecting && !self.archive_ingress {
+        if actual == ActualState::Finalizing && collecting && self.archive.is_none() {
             Self::collect_manual_backlog(self.settings, self.signals, &mut self.manual, media);
         } else if actual != ActualState::Stopping
-            && (actual != ActualState::Finalizing || self.archive_ingress)
+            && (actual != ActualState::Finalizing || self.archive.is_some())
         {
             let mut saturated = false;
             for _ in 0..MEDIA_BATCH {
@@ -2176,6 +2390,29 @@ impl Coordinator<'_> {
                 }
                 PublicationProgress::Idle => STATUS_REFRESH,
             };
+    }
+}
+
+fn persist_next_rollover_stop(archive: &Mutex<MediaStorage>) -> Result<bool, MediaError> {
+    archive
+        .lock()
+        .map_err(|_| MediaError::File)?
+        .persist_next_rollover_stop()
+}
+
+fn flush_rollover_stops(archive: &Mutex<MediaStorage>) -> Result<(), MediaError> {
+    let deadline = Instant::now() + STOP_FLUSH_RETRY_WINDOW;
+    loop {
+        match persist_next_rollover_stop(archive) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(MediaError::State(StorageError::Busy))
+                if Instant::now() + WORKER_RETRY < deadline =>
+            {
+                thread::sleep(WORKER_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 

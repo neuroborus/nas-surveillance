@@ -12,7 +12,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::CString,
     fmt, fs,
     fs::{File, OpenOptions},
@@ -43,7 +43,12 @@ pub use owned_preview::{OwnedPreviewInput, OwnedPreviewRequest, PreviewCustody};
 mod producer;
 pub use producer::MediaProducer;
 mod recording_grants;
-pub(crate) use recording_grants::{Handoff, HandoffInputs, ValidatedOutput};
+#[cfg(test)]
+pub(crate) use recording_grants::tests::rollover_full_middle_journal_does_not_stop_later_publication;
+pub(crate) use recording_grants::{
+    ArchiveParent, FileVersion, Handoff, HandoffInputs, HandoffVerification, OutputDigest,
+    ValidatedOutput,
+};
 pub use recording_grants::{
     JournalWriter, RecordingAllocation, RecordingCheckpoint, RecordingGrant, RecordingLimits,
     RecordingStart, RecordingState, TransferReservation, TransferWriter,
@@ -110,6 +115,11 @@ impl From<io::Error> for MediaError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MediaId(i64);
+impl MediaId {
+    pub(crate) fn previous(self) -> Option<Self> {
+        (self.0 > 1).then(|| Self(self.0 - 1))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MediaJobId(i64);
@@ -575,13 +585,15 @@ struct WriteSpace {
     publication_sync_blocker: Option<Connection>,
     _owner: Arc<StoreOwner>,
     #[cfg(test)]
-    fail_next_handoff_journal_sync: Option<i32>,
+    fail_next_handoff_sync: Option<(WriterFile, i32)>,
 }
 
 impl WriteSpace {
     fn new(failure_db: Connection, owner: &Arc<StoreOwner>, preview_capture: u64) -> Self {
         Self {
             failure_db,
+            #[cfg(test)]
+            fail_next_handoff_sync: None,
             reserved: 0,
             transfer_blocks: HashMap::new(),
             transfer_slots: 0,
@@ -601,8 +613,6 @@ impl WriteSpace {
             fail_workspace_open: false,
             #[cfg(test)]
             publication_sync_blocker: None,
-            #[cfg(test)]
-            fail_next_handoff_journal_sync: None,
             _owner: Arc::clone(owner),
         }
     }
@@ -1494,6 +1504,7 @@ struct Media {
     pin_archive: bool,
     archive_pinned: bool,
     preview_final_attempt: u8,
+    pinned_source: Option<u64>,
 }
 
 impl Media {
@@ -1529,6 +1540,7 @@ impl Media {
             pin_archive: row.get(27)?,
             archive_pinned: row.get(28)?,
             preview_final_attempt: row.get(29)?,
+            pinned_source: row.get(30)?,
         })
     }
 
@@ -1554,7 +1566,8 @@ const FIELDS: &str = "id, part, source_bytes, output_bytes, source_identity, out
     part IS NOT NULL AND handoff = 1 AND replay_source_bytes > 0 AND EXISTS (
         SELECT 1 FROM event_parts p JOIN archive_preview_holds r ON r.incident = p.incident_id
         WHERE p.id = media.part
-    ), archive_preview_pinned, preview_final_attempt";
+    ), archive_preview_pinned, preview_final_attempt,
+    (SELECT source_limit FROM recording_rollovers r WHERE r.parent = media.id AND r.pinned = 1)";
 
 const CLAIM_BYTES: usize = 45;
 
@@ -1575,7 +1588,12 @@ struct FileIdentity {
 type ObserveIdentity = fn(&File, &fs::Metadata) -> Result<FileIdentity, MediaError>;
 type PendingClaims = HashMap<PathBuf, (File, [u8; CLAIM_BYTES])>;
 
-const USED_BYTES: &str = "SELECT bytes FROM media_usage WHERE spool = ?";
+const USED_BYTES: &str = "SELECT bytes + CASE WHEN spool = 0 THEN (
+    SELECT coalesce(sum(r.source_limit), 0) FROM recording_rollovers r
+    JOIN media m ON m.id = r.parent
+    WHERE r.pinned = 1 AND m.phase IN ('ready', 'deleting') AND m.closed_ms IS NOT NULL
+      AND m.archive_preview_pinned = 0
+) ELSE 0 END FROM media_usage WHERE spool = ?";
 
 #[derive(PartialEq, Eq)]
 struct DispatchSource {
@@ -1650,6 +1668,7 @@ pub struct MediaStorage {
     writer_recovery_through: i64,
     writer_retries: Option<Sweep>,
     pending_claims: PendingClaims,
+    pending_rollover_stops: BTreeMap<MediaId, i64>,
     recovery_failures: Vec<RecoveryFailure>,
     archive_floor: u64,
     lease_limit: usize,
@@ -1678,9 +1697,25 @@ pub struct MediaStorage {
     #[cfg(test)]
     stall_mux: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
+    stall_successor_init: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    force_earlier_archive_cut: bool,
+    #[cfg(test)]
+    reject_archive_media: Option<MediaId>,
+    #[cfg(test)]
     stall_seal: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     stall_admission: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    stall_rollover_binding: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    pub(crate) fail_next_rollover_install: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    pub(crate) stall_rollover_install_check: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    next_rollover_limits: Option<RecordingLimits>,
+    #[cfg(test)]
+    pub(crate) initial_archive_journal_limit: Option<u64>,
     #[cfg(test)]
     unreadable_snapshot: Option<MediaId>,
 }
@@ -1976,6 +2011,7 @@ impl MediaStorage {
             writer_recovery_through: 0,
             writer_retries: None,
             pending_claims: HashMap::new(),
+            pending_rollover_stops: BTreeMap::new(),
             recovery_failures: Vec::new(),
             archive_floor: config.min_archive_free_bytes,
             lease_limit: settings.delivery().archive_workers as usize + 1,
@@ -2012,9 +2048,25 @@ impl MediaStorage {
             #[cfg(test)]
             stall_mux: None,
             #[cfg(test)]
+            stall_successor_init: None,
+            #[cfg(test)]
+            force_earlier_archive_cut: false,
+            #[cfg(test)]
+            reject_archive_media: None,
+            #[cfg(test)]
             stall_seal: None,
             #[cfg(test)]
             stall_admission: None,
+            #[cfg(test)]
+            stall_rollover_binding: None,
+            #[cfg(test)]
+            fail_next_rollover_install: None,
+            #[cfg(test)]
+            stall_rollover_install_check: None,
+            #[cfg(test)]
+            next_rollover_limits: None,
+            #[cfg(test)]
+            initial_archive_journal_limit: None,
             #[cfg(test)]
             unreadable_snapshot: None,
             owner,
@@ -2300,7 +2352,7 @@ impl MediaStorage {
         self.spaces[budget.pool]
             .lock()
             .unwrap()
-            .fail_next_handoff_journal_sync = Some(errno);
+            .fail_next_handoff_sync = Some((WriterFile::Journal, errno));
     }
 
     #[cfg(test)]
@@ -2318,6 +2370,37 @@ impl MediaStorage {
         let pool = self.writer_budget(Volume::Archive).pool;
         let space = Arc::clone(&self.spaces[pool]);
         move |available| space.lock().unwrap().available_override = available
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_next_rollover_binding(&mut self, stall: impl FnOnce() + Send + 'static) {
+        self.stall_rollover_binding = Some(Box::new(stall));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit_next_rollover(&mut self, limits: RecordingLimits) {
+        self.next_rollover_limits = Some(limits);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reject_archive_probe(&mut self, media: MediaId) {
+        self.reject_archive_media = Some(media);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn withhold_archive_headroom(&mut self) {
+        let budget = self.writer_budget(Volume::Archive);
+        self.spaces[budget.pool].lock().unwrap().available_override = Some(budget.floor);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_next_archive_probe_cut(&mut self) {
+        self.force_earlier_archive_cut = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_next_successor_init(&mut self, stall: impl FnOnce() + Send + 'static) {
+        self.stall_successor_init = Some(Box::new(stall));
     }
 
     #[cfg(test)]
@@ -2430,7 +2513,9 @@ impl MediaStorage {
     fn require_writer_slot(&self, spool: bool) -> Result<(), MediaError> {
         let writers: i64 = self.storage.db.query_row(
             "SELECT count(*) FROM media INDEXED BY media_writers
-             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL) AND (part IS NULL) = ?",
+             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL) AND (part IS NULL) = ?
+               AND NOT EXISTS (SELECT 1 FROM recording_rollovers r
+                               WHERE r.parent = media.id AND r.no_prefix = 1 AND r.pinned = 1 AND media.output_bytes = 0)",
             [spool],
             |row| row.get(0),
         )?;
@@ -2576,7 +2661,11 @@ impl MediaStorage {
         let mut query = self.storage.db.prepare(
             "SELECT part IS NULL, source_bytes, output_bytes, journal_fragment_bytes + journal_terminal_bytes, preview_overhead
              FROM media INDEXED BY media_writers
-             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL)",
+             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL)
+             UNION ALL
+             SELECT 0, r.source_limit, 0, r.journal_limit, 0 FROM recording_rollovers r
+             JOIN media m ON m.id = r.parent
+             WHERE r.pinned = 1 AND m.phase IN ('ready', 'deleting') AND m.closed_ms IS NOT NULL",
         )?;
         let rows = query.query_map([], |row| {
             Ok((
@@ -2606,6 +2695,7 @@ impl MediaStorage {
         GrantRelease {
             space: Arc::clone(&self.spaces[budget.pool]),
             id: media.id,
+            files: &WriterFile::ALL,
             blocks: reservation_blocks(
                 media.source_bytes,
                 media.output_bytes,
@@ -2635,7 +2725,7 @@ impl MediaStorage {
         closed_ms: i64,
         routes: &[RouteId],
     ) -> Result<(), MediaError> {
-        self.accept_publication_with(media, closed_ms, routes, None)
+        self.accept_publication_with(media, closed_ms, routes, None, None)
     }
 
     fn accept_owned_publication(
@@ -2644,7 +2734,17 @@ impl MediaStorage {
         closed_ms: i64,
         verified: &owned_preview::VerifiedPreview,
     ) -> Result<(), MediaError> {
-        self.accept_publication_with(media, closed_ms, &[], Some(verified))
+        self.accept_publication_with(media, closed_ms, &[], Some(verified), None)
+    }
+
+    fn accept_publication_with_floor(
+        &mut self,
+        media: &Media,
+        closed_ms: i64,
+        routes: &[RouteId],
+        rollover_floor: Option<i64>,
+    ) -> Result<(), MediaError> {
+        self.accept_publication_with(media, closed_ms, routes, None, rollover_floor)
     }
 
     fn accept_publication_with(
@@ -2653,6 +2753,7 @@ impl MediaStorage {
         closed_ms: i64,
         routes: &[RouteId],
         verified: Option<&owned_preview::VerifiedPreview>,
+        rollover_floor: Option<i64>,
     ) -> Result<(), MediaError> {
         if media.owned_preview != verified.is_some() {
             return Err(MediaError::Unavailable);
@@ -2696,6 +2797,16 @@ impl MediaStorage {
         if updated != 1 {
             return Err(MediaError::File);
         }
+        if let Some(floor) = rollover_floor {
+            let updated = tx.execute(
+                "UPDATE recording_rollovers SET floor_ns = ?2
+                 WHERE parent = ?1 AND pinned = 1 AND floor_ns IS NULL",
+                (id.0, floor),
+            )?;
+            if updated != 1 {
+                return Err(MediaError::Unavailable);
+            }
+        }
         if media.automatic_preview {
             let jobs = tx.execute(
                 "INSERT INTO media_jobs(media, media_key, route, incident_key, kind)
@@ -2732,10 +2843,17 @@ impl MediaStorage {
                  SELECT m.id, m.id, i.route, p.incident_id, p.id, 'archive'
                  FROM media m JOIN event_parts p ON p.id = m.part
                  JOIN preview_intents i ON i.incident = p.incident_id
-                 WHERE m.id = ? ORDER BY i.route",
+                 WHERE m.id = ? ORDER BY i.route
+                 ON CONFLICT(media_key, route) DO NOTHING",
                 [id.0],
             )?;
-            if registered == 0 {
+            if registered == 0
+                && !tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM media_jobs WHERE media_key = ?)",
+                    [id.0],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
                 if (media.part.is_none() && routes.is_empty())
                     || routes.len() > self.storage.delivery_routes.len()
                     || routes.iter().enumerate().any(|(i, route)| {
@@ -2782,6 +2900,7 @@ impl MediaStorage {
         size: u64,
         ready: Option<&ReadyFile>,
         preview_clock: Option<owned_preview::PreviewClock>,
+        retained: Option<(u64, u64)>,
     ) -> Result<(), MediaError> {
         let published_ms = (media.journal_bytes() != 0)
             .then(wall_time_ms)
@@ -2800,9 +2919,9 @@ impl MediaStorage {
         let updated = tx.execute(
             "UPDATE media SET phase = 'ready', source_bytes = ?1,
                output_bytes = CASE WHEN ?6 THEN source_bytes ELSE 0 END,
-               journal_fragment_bytes = CASE WHEN ?6 THEN journal_fragment_bytes ELSE 0 END,
-               journal_terminal_bytes = CASE WHEN ?6 THEN journal_terminal_bytes ELSE 0 END,
-               journal_identity = CASE WHEN ?6 THEN journal_identity END,
+               journal_fragment_bytes = coalesce(?7, CASE WHEN ?6 THEN journal_fragment_bytes ELSE 0 END),
+               journal_terminal_bytes = CASE WHEN ?6 AND ?7 IS NULL THEN journal_terminal_bytes ELSE 0 END,
+               journal_identity = CASE WHEN ?6 OR ?7 IS NOT NULL THEN journal_identity END,
                source_identity = CASE WHEN owned_preview = 0 THEN source_identity END,
                output_identity = CASE WHEN owned_preview = 0 THEN output_identity END,
                archive_preview_pinned = ?6, preview_overhead = 0,
@@ -2827,6 +2946,7 @@ impl MediaStorage {
                 &media.output,
                 media.output_generation,
                 media.pin_archive,
+                retained.map(|(_, journal)| journal),
             ),
         )?;
         if updated != 1 {
@@ -2838,12 +2958,23 @@ impl MediaStorage {
                 [media.spool_incident],
             )?;
         }
+        if let Some((source, journal)) = retained {
+            let changed = tx.execute(
+                "UPDATE recording_rollovers SET source_limit = ?2, journal_limit = ?3
+                 WHERE parent = ?1 AND pinned = 1",
+                (media.id.0, source, journal),
+            )?;
+            if changed != 1 {
+                return Err(MediaError::Unavailable);
+            }
+        }
         if media.handoff || media.owned_preview {
             let ready = ready.ok_or(MediaError::File)?;
             if media.validated_bytes != Some(size) || !ready.has_length_and_unchanged_entry(size)? {
                 return Err(MediaError::File);
             }
         }
+        MediaProducer::settle_rollover_audio(&tx, media.id, true)?;
         tx.commit()?;
         self.wake_delivery();
         self.recovery_failures
@@ -3241,6 +3372,7 @@ impl MediaStorage {
             preview_input: None,
             preview_recovery: OnceLock::new(),
             preview_pool,
+            retained: OnceLock::new(),
             _operation: operation,
         }
     }
@@ -3269,9 +3401,13 @@ impl MediaStorage {
             });
         }
         match file.transition {
-            RecoveryTransition::Publication => {
-                self.commit_publication(media, size, file.ready.get(), file.preview_clock)?
-            }
+            RecoveryTransition::Publication => self.commit_publication(
+                media,
+                size,
+                file.ready.get(),
+                file.preview_clock,
+                file.retained.get().copied(),
+            )?,
             RecoveryTransition::Retirement => self.commit_retirement(media)?,
             RecoveryTransition::PreviewDeletion => self.commit_preview_deletion(media.id)?,
             RecoveryTransition::ArchivePreviewCleanup => {
@@ -3288,7 +3424,18 @@ impl MediaStorage {
         ];
         let grant = (file.transition == RecoveryTransition::Publication
             || (file.transition == RecoveryTransition::Retirement && media.closed_ms.is_none()))
-        .then(|| self.grant_release(media));
+        .then(|| {
+            let mut release = self.grant_release(media);
+            if media.pinned_source.is_some() {
+                let (source, journal) = file
+                    .retained
+                    .get()
+                    .copied()
+                    .unwrap_or((media.source_bytes, media.journal_bytes()));
+                release.keep_stage(source, journal, self.writer_budget(media.volume()).unit);
+            }
+            release
+        });
         let slot = grant.as_ref().map(|_| {
             self.closing_writers
                 .retain(|(_, slot)| slot.strong_count() != 0);
@@ -3491,6 +3638,7 @@ pub(crate) struct FileTransition {
     preview_input: Option<owned_preview::CheckedInput>,
     preview_recovery: OnceLock<owned_preview::PublicationRecovery>,
     preview_pool: Option<(Arc<Mutex<WriteSpace>>, WriterBudget)>,
+    retained: OnceLock<(u64, u64)>,
     _operation: FileOperation,
 }
 
@@ -3527,9 +3675,13 @@ impl FileTransition {
                     }
                 }
             }
-            let result = self
-                .io
-                .run(&self.media, self.transition, &self.ready, check);
+            let result = self.io.run(
+                &self.media,
+                self.transition,
+                &self.ready,
+                &self.retained,
+                check,
+            );
             let interrupted = result.is_err() && check().is_err();
             let discard = [
                 (WriterFile::Source, &self.io.source),
@@ -3546,8 +3698,13 @@ impl FileTransition {
             }
             return result;
         }
-        self.io
-            .run(&self.media, self.transition, &self.ready, check)
+        self.io.run(
+            &self.media,
+            self.transition,
+            &self.ready,
+            &self.retained,
+            check,
+        )
     }
 }
 
@@ -3578,12 +3735,18 @@ struct GrantRelease {
     space: Arc<Mutex<WriteSpace>>,
     id: MediaId,
     blocks: u128,
+    files: &'static [WriterFile],
 }
 
 impl GrantRelease {
+    fn keep_stage(&mut self, source: u64, journal: u64, unit: u64) {
+        self.blocks -= grant_blocks(source, 0, journal, unit);
+        self.files = &[WriterFile::Output];
+    }
+
     fn run(self) -> Result<(), MediaError> {
         let mut space = self.space.lock().map_err(|_| MediaError::File)?;
-        for kind in WriterFile::ALL {
+        for &kind in self.files {
             space.files.remove(&(self.id, kind));
         }
         space.reserved -= self.blocks;
@@ -3688,11 +3851,40 @@ impl FileIo {
         Ok(())
     }
 
+    fn retained_sizes(
+        &self,
+        media: &Media,
+        check: &impl Fn() -> Result<(), MediaError>,
+    ) -> Result<(u64, u64), MediaError> {
+        let length = |claim, checkpoint: Option<u64>, limit| {
+            let file = Self::open_checked(claim, check)?.ok_or(MediaError::File)?;
+            let stat = file.metadata()?;
+            if stat.nlink() != 1 || !(checkpoint.unwrap_or(0)..=limit).contains(&stat.len()) {
+                return Err(MediaError::File);
+            }
+            file.sync_all()?;
+            Ok(stat.len())
+        };
+        Ok((
+            length(
+                &self.source,
+                media.replay_source_bytes,
+                media.pinned_source.unwrap_or(media.source_bytes),
+            )?,
+            length(
+                &self.journal,
+                media.replay_journal_bytes,
+                media.journal_bytes(),
+            )?,
+        ))
+    }
+
     fn run(
         &self,
         media: &Media,
         transition: RecoveryTransition,
         ready_descriptor: &OnceLock<ReadyFile>,
+        retained: &OnceLock<(u64, u64)>,
         check: &impl Fn() -> Result<(), MediaError>,
     ) -> Result<u64, MediaError> {
         match transition {
@@ -3719,7 +3911,12 @@ impl FileIo {
                     self.unlink_checked(&self.journal, check)?;
                     check()?;
                     self.directory.sync_all()?;
-                } else if media.pin_archive {
+                } else if media.pin_archive || media.pinned_source.is_some() {
+                    if media.pinned_source.is_some() && !media.pin_archive {
+                        retained
+                            .set(self.retained_sizes(media, check)?)
+                            .map_err(|_| MediaError::Unavailable)?;
+                    }
                     self.unlink_checked(&self.output, check)?;
                     check()?;
                     self.directory.sync_all()?;
