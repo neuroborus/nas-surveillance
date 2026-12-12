@@ -80,6 +80,11 @@ impl PreparedMediaStorage {
 }
 
 impl StartupReplay {
+    #[cfg(test)]
+    pub(crate) fn before_owned_credit_lock(&mut self, probe: impl FnOnce() + Send + 'static) {
+        self.replay.owned_credit_probe = Some(Box::new(probe));
+    }
+
     pub(crate) fn shared_storage(&self) -> Arc<Mutex<MediaStorage>> {
         Arc::clone(&self.storage)
     }
@@ -194,6 +199,8 @@ struct Replay {
     attempt_budget: Sweep,
     previews: Sweep,
     owned_credit_restored: bool,
+    #[cfg(test)]
+    owned_credit_probe: Option<Box<dyn FnOnce() + Send>>,
     preview_cleanup: Sweep,
     writers: Sweep,
 }
@@ -221,6 +228,7 @@ impl Replay {
                 check_replay_cancelled(cancelled)?;
                 owner.recover_notice_retry()?;
                 if recovery.is_none() {
+                    check_replay_cancelled(cancelled)?;
                     restore_owned_credit(owner, cancelled)?;
                 }
                 (false, Publications)
@@ -262,6 +270,11 @@ impl Replay {
             ),
             Previews => {
                 if !self.owned_credit_restored {
+                    check_replay_cancelled(cancelled)?;
+                    #[cfg(test)]
+                    if let Some(probe) = self.owned_credit_probe.take() {
+                        probe();
+                    }
                     restore_owned_credit(owner, cancelled)?;
                     self.owned_credit_restored = true;
                 }
@@ -321,7 +334,6 @@ fn restore_owned_credit(
     owner: &mut Owner<'_>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(), MediaError> {
-    check_replay_cancelled(cancelled)?;
     let credit = owner.access(MediaStorage::select_owned_preview_credit)?;
     if let Some(credit) = credit {
         credit.restore(&|| check_replay_cancelled(cancelled))?;

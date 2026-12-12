@@ -22,6 +22,7 @@ use crate::{
 use super::super::{
     BotClient, ChatId, Error, Failure, PHOTO_MAX_BYTES, Receipt, StreamMedia, VideoOptions,
     check_before_send,
+    runtime::{run_worker, worker_failure},
 };
 
 const CAPACITY: usize = 1;
@@ -50,7 +51,11 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn start(control: Control, client: Arc<BotClient>) -> io::Result<Self> {
+    pub(super) fn start(
+        control: Control,
+        client: Arc<BotClient>,
+        hosted: bool,
+    ) -> io::Result<Self> {
         let (jobs, queue) = sync_channel::<Job>(CAPACITY);
         let (outcomes, notices) = sync_channel(CAPACITY);
         let stop = ManualShutdown(Arc::default());
@@ -58,30 +63,35 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("telegram-manual".into())
             .spawn(move || {
-                while !stopping.is_requested() && !control.is_shutting_down() {
-                    let job = match queue.recv_timeout(POLL) {
-                        Ok(job) => job,
-                        Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    };
-                    let route = Route {
-                        control: control.clone(),
-                        requester: job.requester,
-                        stop: stopping.clone(),
-                    };
-                    if let Some(notice) = route.deliver(&client, job.media) {
-                        while route.authorized() {
-                            match outcomes.try_send((job.requester, notice)) {
-                                Err(TrySendError::Full(_)) => thread::sleep(POLL),
-                                _ => break,
+                run_worker(hosted.then_some(&control), "telegram-manual", || {
+                    while !stopping.is_requested() && !control.is_shutting_down() {
+                        let job = match queue.recv_timeout(POLL) {
+                            Ok(job) => job,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        };
+                        let route = Route {
+                            control: control.clone(),
+                            requester: job.requester,
+                            stop: stopping.clone(),
+                        };
+                        if let Some(notice) = route.deliver(&client, job.media) {
+                            while route.authorized() {
+                                match outcomes.try_send((job.requester, notice)) {
+                                    Err(TrySendError::Full(_)) => thread::sleep(POLL),
+                                    _ => break,
+                                }
                             }
                         }
+                        #[cfg(test)]
+                        if let Some(probe) = &client.manual_delivery_probe {
+                            probe(crate::telegram::ManualDeliveryEvent::JobFinished);
+                        }
                     }
-                    #[cfg(test)]
-                    if let Some(probe) = &client.manual_delivery_probe {
-                        probe(crate::telegram::ManualDeliveryEvent::JobFinished);
+                    if hosted && !stopping.is_requested() && !control.is_shutting_down() {
+                        control.fail_runtime(worker_failure("telegram-manual"));
                     }
-                }
+                })
             })?;
         Ok(Self {
             jobs,
@@ -114,6 +124,11 @@ impl Worker {
         self.notices.try_recv().ok()
     }
 
+    pub(super) fn join(&mut self) -> thread::Result<()> {
+        self.stop.request();
+        self.thread.take().map_or(Ok(()), JoinHandle::join)
+    }
+
     pub(super) fn shutdown(&self) -> &ManualShutdown {
         &self.stop
     }
@@ -121,10 +136,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stop.request();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let _ = self.join();
     }
 }
 

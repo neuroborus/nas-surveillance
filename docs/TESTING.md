@@ -680,49 +680,34 @@ and verifies that the probe cannot extend the overall job deadline.
 
 ### Telegram polling
 
-At the polling import, the focused development run
-`CARGO_NET_OFFLINE=true cargo test --locked --lib telegram::` passed all 23
-Telegram transport and polling tests on Rust 1.100.1.
-
-The hosted transport fixtures use synthetic requests and an in-process fake
-HTTP client. They cover polling offsets and response bounds, update context,
-JSON and multipart encoding, file size limits and premature EOF, typed
-receipts, rate limits, and ambiguous sends without automatic resend.
-The cancellable transport fixtures exercise exact multipart length,
-interrupted bodies, premature EOF, typed rate limits and mismatched or
-lost receipts. They stall body consumption, a reader, the response and
-the resolver to verify cancellation and joining at the relevant boundary.
+At import, 23 focused Telegram polling and transport tests passed on Rust
+1.100.1. Fake HTTP covers offsets, response bounds, update context, JSON,
+multipart encoding, exact byte limits, premature EOF, typed rate limits
+and mismatched or lost receipts. Stalled readers, bodies, responses and
+resolvers exercise cancellation and joining.
 [Transport contract](ARCHITECTURE.md#hosted-telegram-transport)
 
-The control fixtures use synthetic updates, fake polling and typed ingress,
-a bounded acknowledgement queue and controlled time. They cover command
-and callback mapping, malformed entities and origins, core refusal, cursor
-advancement, duplicate suppression, backpressure, retries, oversized batches,
-acknowledgement queue saturation and shutdown. Two cases run the session
-through fake HTTP and verify whole-batch rejection for a malformed wire update
-and the full rate-limit delay from poll return.
-A focused convergence regression on Rust 1.100.1 passed same-offset retries
-after pre-dispatch interruption, including the backoff cap and success reset.
+Synthetic updates, fake polling and controlled time cover command and callback
+mapping, malformed entities and origins, core refusal, cursor advancement,
+duplicates, backpressure, retries, oversized batches, acknowledgement saturation
+and shutdown. Wire fixtures verify whole-batch rejection and the full rate-limit
+delay from poll return. A focused regression on Rust 1.100.1 passed same-offset
+retry, the interruption backoff cap and success reset.
 [Control input contract](ARCHITECTURE.md#telegram-control-input)
 
 ### Telegram service binding
 
-The focused development run `CARGO_NET_OFFLINE=true cargo test --locked --lib telegram`
-passed all 30 tests on Rust 1.100.1, including seven service-backed cases.
-Those cases use synthetic Bot API updates, fake ports and a fake manual media
-builder. They exercise all eight actions through the typed service boundary,
-exact-pair authorization, revocation before execution and during an authorized
-intent write, and suppression of replies and acknowledgements at handoff.
+A focused development run passed 30 Telegram tests on Rust 1.100.1, including
+seven service-backed cases. Fake updates, typed ports and a fake manual builder
+exercise all eight actions, exact-pair authorization, revocation before or
+during an intent write, and suppression of replies and acknowledgements.
 
-The fixtures check Busy retry at the same offset, refusal after service
-ingress stops, requester and acknowledgement limits, and cursor advancement
-after acknowledgement overflow. They verify status replies while a clip build
-is stalled, 100-row pagination, notice eligibility for currently verified
-delivery-only routes, forged selectors and requester-bound media delivery.
-The notice fixture checks that startup and health notices stay queued and
-become available when a configured route is verified.
-The media cases check expiry at delivery start and retry of the same captured
-payload.
+Fixtures cover Busy retry at the same offset, stopped ingress, bounded requester
+and acknowledgement queues and cursor advancement on acknowledgement overflow.
+A stalled clip leaves status responsive. History covers 100-row pagination.
+Notice cases cover queued startup and health notices and verified delivery-only
+routes. Media cases cover forged selectors, requester binding, expiry at send
+and retry of the same captured payload.
 [Adapter contract](ARCHITECTURE.md#telegram-control-input)
 
 ### Hosted automatic delivery and lookup
@@ -749,12 +734,23 @@ and fake HTTP to observe automatic previews and recorder status during a stalled
 manual send.
 [Hosted binder contract](ARCHITECTURE.md#telegram-control-input)
 
+### Normal startup fixtures
+
+Fixtures cover read-only preflight, hosted fake HTTP and real subprocess signals
+before admission, before control publication and during held work. FFmpeg cases
+check source release during a blocked rollover stop and a clean signal exit,
+then verify scheduler error precedence and pending recording recovery on reopen.
+Focused offline development passed four preflight, nine hosted application
+and twelve normal-launch cases on Rust 1.96 and FFmpeg 6.1.1.
+[Callable library path](ARCHITECTURE.md#normal-startup-and-shutdown)
+
 ### Bounded startup replay
 
 Startup fixtures cover workspace and notice recovery, committed routes, replay pages,
 stable IDs and fatal errors during cancellation. At full spool, v10 replay dispatches
 earlier ready work while owned credit refresh stalls. Blocked output stays charged and
 ineligible until reopen verifies claims and settles accounting.
+Scheduler and delivery worker panics under the store mutex stay primary over replay poison errors.
 
 #### Interrupted archive writers
 
@@ -800,6 +796,11 @@ passed 14 of 14 cases on `9524685` under pinned Minimal Ubuntu 26.04.
 - Modular runtime receipt `35eda5d5-b8ab-4e40-a919-e3cbbabe2bb8` rev233 at
   `3f08a2c580930205cf69be2ef143604f1b0af2f2` passed 10 checked runtime cases
   on Ubuntu 26.04, FFmpeg 8, UID/GID 65532, read-only and network-disabled.
+- Hosted application receipt `4a125796-9657-4eb5-b429-ef6f1ed582b7` rev218
+  at `8db69a4b291219d02a16819a65b7da540384a316` passed eight hosted and 14
+  automatic cases in the same constrained Ubuntu 26.04 profile. Signal
+  receipt `b54a3e8a-89c7-44f2-8919-79e7a28748a2` rev193 at
+  `76d8bf607253c885d118aacfdceb7e508116738b` passed ten subprocess cases.
 
 ## Hosted video preparation
 
@@ -990,8 +991,7 @@ deployment identity, including a read-only mount of the same inode and
 replacement of a role mount between preflight and admission. The container
 preflight sees only its visible ancestor chains.
 
-The production entry point, polling composition and live delivery acceptance
-remain pending. Full-service acceptance still includes
+The production executable and live delivery acceptance remain pending. Full-service acceptance still includes
 target calibration, capture and A/V behavior, playable recording and delivery,
 deployment, and resource use. The supervising operator owns target validation
 and readiness reporting through the existing Telegram relay, including

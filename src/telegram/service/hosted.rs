@@ -1,0 +1,282 @@
+use std::{
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+use crate::{
+    delivery::DeliveryHandle,
+    service::{Admission, Control, POLL, runtime::RuntimeError},
+};
+
+use super::{
+    Adapter, Binding, BotClient, Error, Outbound, Pending, PollSession, PollSource,
+    REQUESTER_CAPACITY, Step, dispatch, manual_busy, requester_operation,
+};
+use crate::telegram::{
+    DeliveryVerifier, Update,
+    control::Dispatch,
+    runtime::{run_worker, worker_failure},
+};
+
+const POLLING: &str = "telegram-poll";
+
+impl Adapter {
+    pub(in crate::telegram) fn run_hosted(self, delivery: DeliveryHandle) {
+        let Self { session, binding } = self;
+        let control = binding.control.clone();
+        let client = binding.client.clone();
+        if control.is_shutting_down() {
+            return;
+        }
+        let Ok(mut verifier) =
+            DeliveryVerifier::start_inner(client, Some(delivery.clone()), Some(control.clone()))
+        else {
+            // Hosted verifier launch reports at the failure site, before its own rollback.
+            return;
+        };
+        let binding = Arc::new(Mutex::new(binding));
+        let mut workers = Vec::new();
+        let result = (|| {
+            binding
+                .lock()
+                .expect("workers have not started")
+                .start_manual(true)?;
+            launch(&mut workers, POLLING, &binding, &control, move |binding| {
+                polling(binding, session)
+            })?;
+            launch(
+                &mut workers,
+                "telegram-ack",
+                &binding,
+                &control,
+                acknowledgements,
+            )?;
+            launch(&mut workers, "telegram-reply", &binding, &control, replies)?;
+            launch(
+                &mut workers,
+                "telegram-manual-handoff",
+                &binding,
+                &control,
+                manual,
+            )?;
+            launch(&mut workers, "telegram-notice", &binding, &control, notices)?;
+            Ok::<_, std::io::Error>(())
+        })();
+        if let Err(error) = result {
+            control.fail_runtime(RuntimeError::Interface(error.into()));
+        }
+        while !control.is_shutting_down() {
+            thread::park_timeout(POLL);
+        }
+
+        control.set_transport_available(false);
+        for (name, lane) in workers {
+            if lane.join().is_err() {
+                control.record_cleanup(worker_failure(name));
+            }
+        }
+        let manual = binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .manual
+            .take();
+        if let Some(mut manual) = manual
+            && manual.join().is_err()
+        {
+            control.record_cleanup(worker_failure("telegram-manual"));
+        }
+        // Keep current proofs available to the delivery workers settling receipts.
+        while delivery.is_active() {
+            thread::park_timeout(POLL);
+        }
+        if let Err(name) = verifier.join() {
+            control.record_cleanup(worker_failure(name));
+        }
+    }
+}
+
+type Worker = (&'static str, JoinHandle<()>);
+
+fn launch(
+    workers: &mut Vec<Worker>,
+    name: &'static str,
+    binding: &Arc<Mutex<Binding>>,
+    control: &Control,
+    run: impl FnOnce(Arc<Mutex<Binding>>) -> Option<()> + Send + 'static,
+) -> std::io::Result<()> {
+    if control.is_shutting_down() {
+        return Ok(());
+    }
+    let binding = binding.clone();
+    let control = control.clone();
+    let lane = thread::Builder::new().name(name.into()).spawn(move || {
+        run_worker(Some(&control), name, || {
+            // Poisoned binding exits belong to the lane that panicked.
+            if run(binding).is_some() && name != POLLING && !control.is_shutting_down() {
+                control.fail_runtime(worker_failure(name));
+            }
+        });
+    })?;
+    workers.push((name, lane));
+    Ok(())
+}
+
+struct Polling {
+    client: Arc<BotClient>,
+    control: Control,
+}
+
+impl PollSource for Polling {
+    fn poll(&mut self, offset: i64, wait: u32, limit: usize) -> Result<Vec<Update>, Error> {
+        let stop = self.control.clone();
+        self.client
+            .get_updates_cancellable(offset, wait, limit, move || stop.is_shutting_down())
+    }
+}
+
+fn polling(binding: Arc<Mutex<Binding>>, mut session: PollSession) -> Option<()> {
+    let (control, client, ack_tx) = {
+        let binding = binding.lock().ok()?;
+        (
+            binding.control.clone(),
+            binding.client.clone(),
+            binding.ack_tx.clone(),
+        )
+    };
+    let mut source = Polling {
+        client,
+        control: control.clone(),
+    };
+    loop {
+        match session.step(
+            &mut source,
+            Instant::now,
+            || control.is_shutting_down() || binding.is_poisoned(),
+            |origin, action| {
+                let Ok(mut binding) = binding.lock() else {
+                    return Dispatch::Refused;
+                };
+                #[cfg(test)]
+                if let Some(probe) = &binding.client.poll_dispatch_probe {
+                    probe();
+                }
+                dispatch(&control, &mut binding.requests, origin, action)
+            },
+            &ack_tx,
+        ) {
+            Step::Ready => control.set_transport_available(true),
+            Step::Backpressure => {
+                control.set_transport_available(true);
+                thread::park_timeout(POLL);
+            }
+            Step::Waiting(remaining) => thread::park_timeout(remaining.min(POLL)),
+            Step::Stopped | Step::Fault(_) => {
+                control.set_transport_available(false);
+                return Some(());
+            }
+        }
+    }
+}
+
+fn acknowledgements(binding: Arc<Mutex<Binding>>) -> Option<()> {
+    let (control, client) = ports(&binding)?;
+    while !control.is_shutting_down() {
+        let ack = binding.lock().ok()?.take_acknowledgement();
+        if let Some(ack) = ack {
+            let operation = requester_operation(control.clone(), ack.requester, &client);
+            let result = client.answer_callback_cancellable(&ack.id, &operation);
+            wait_after_send(&control, result);
+        } else {
+            thread::park_timeout(POLL);
+        }
+    }
+    Some(())
+}
+
+fn replies(binding: Arc<Mutex<Binding>>) -> Option<()> {
+    let (control, client) = ports(&binding)?;
+    while !control.is_shutting_down() {
+        let reply = binding.lock().ok()?.take_requester_outbound(false);
+        if let Some(Outbound::Text(text)) = reply {
+            wait_after_send(&control, text.send(&control, &client));
+        } else {
+            thread::park_timeout(POLL);
+        }
+    }
+    Some(())
+}
+
+fn manual(binding: Arc<Mutex<Binding>>) -> Option<()> {
+    let (control, _) = ports(&binding)?;
+    while !control.is_shutting_down() {
+        {
+            let mut binding = binding.lock().ok()?;
+            let Binding {
+                requests, manual, ..
+            } = &mut *binding;
+            let worker = manual.as_ref().unwrap();
+            requests.retain_mut(|(origin, pending)| {
+                if control.authorize_requester(*origin).is_err() {
+                    return false;
+                }
+                pending.refresh(*origin);
+                let Pending::Captured(media) = pending else {
+                    return !matches!(pending, Pending::Discard);
+                };
+                if let Err(Admission::Busy) = worker.enqueue(*origin, *media) {
+                    *pending = manual_busy();
+                    return true;
+                }
+                false
+            });
+
+            // Move completion text into the existing bounded reply backlog.
+            // At capacity, drop the best-effort outcome and release the worker.
+            if let Some((requester, notice)) = worker.take_notice()
+                && requests.len() < REQUESTER_CAPACITY
+                && control.authorize_requester(requester).is_ok()
+            {
+                requests.push_back((requester, Pending::text(notice)));
+            }
+        }
+        thread::park_timeout(POLL);
+    }
+    Some(())
+}
+
+fn notices(binding: Arc<Mutex<Binding>>) -> Option<()> {
+    let (control, client) = ports(&binding)?;
+    while !control.is_shutting_down() {
+        let routes = client.verification.routes();
+        let notice = binding.lock().ok()?.take_notice(&routes);
+        if let Some(text) = notice {
+            #[cfg(test)]
+            if let Some(probe) = &client.notice_handoff_probe {
+                probe();
+            }
+            wait_after_send(&control, text.send(&control, &client));
+        } else {
+            thread::park_timeout(POLL);
+        }
+    }
+    Some(())
+}
+
+fn wait_after_send<T>(control: &Control, result: Result<T, Error>) {
+    if let Err(Error::RateLimited { retry_after }) = result {
+        let returned = Instant::now();
+        while !control.is_shutting_down() {
+            let remaining = retry_after.saturating_sub(returned.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::park_timeout(remaining.min(POLL));
+        }
+    }
+}
+
+fn ports(binding: &Mutex<Binding>) -> Option<(Control, Arc<BotClient>)> {
+    let binding = binding.lock().ok()?;
+    Some((binding.control.clone(), binding.client.clone()))
+}

@@ -106,34 +106,34 @@ impl Fixture {
         cap: u32,
         slots: u32,
     ) -> Settings {
-        Settings::parse(
-            &self
-                .settings_text(routes, 120)
-                .replace(
-                    "min_archive_free_bytes = 10000000000",
-                    "min_archive_free_bytes = 1",
-                )
-                .replace(
-                    "max_recording_seconds = 3600",
-                    &format!("max_recording_seconds = {cap}"),
-                )
-                .replace("pending_parts = 1", &format!("pending_parts = {slots}"))
-                .replace("quiet_seconds = 10", "quiet_seconds = 1")
-                .replace("width = 1920", "width = 320")
-                .replace("height = 1080", "height = 180")
-                .replace("input_fps = 30", "input_fps = 15")
-                .replace("output_fps = 15", "output_fps = 10")
-                .replace("bitrate_kbps = 2000", "bitrate_kbps = 400")
-                .replace(
-                    "enabled = true",
-                    if audio {
-                        "enabled = true"
-                    } else {
-                        "enabled = false"
-                    },
-                ),
-        )
-        .unwrap()
+        Settings::parse(&self.archive_settings_text(audio, routes, cap, slots)).unwrap()
+    }
+
+    fn archive_settings_text(&self, audio: bool, routes: &str, cap: u32, slots: u32) -> String {
+        self.settings_text(routes, 120)
+            .replace(
+                "min_archive_free_bytes = 10000000000",
+                "min_archive_free_bytes = 1",
+            )
+            .replace(
+                "max_recording_seconds = 3600",
+                &format!("max_recording_seconds = {cap}"),
+            )
+            .replace("pending_parts = 1", &format!("pending_parts = {slots}"))
+            .replace("quiet_seconds = 10", "quiet_seconds = 1")
+            .replace("width = 1920", "width = 320")
+            .replace("height = 1080", "height = 180")
+            .replace("input_fps = 30", "input_fps = 15")
+            .replace("output_fps = 15", "output_fps = 10")
+            .replace("bitrate_kbps = 2000", "bitrate_kbps = 400")
+            .replace(
+                "enabled = true",
+                if audio {
+                    "enabled = true"
+                } else {
+                    "enabled = false"
+                },
+            )
     }
 
     fn connect(&self) -> Connection {
@@ -1740,6 +1740,10 @@ impl SourceSession for GeneratedSource {
             Source::Microphone => "capture-audio",
         });
         Some(unit)
+    }
+
+    fn set_manual_consumer(&self, active: bool) {
+        self.capture.set_manual_consumer(active);
     }
 
     fn quiesce(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError> {

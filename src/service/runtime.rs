@@ -15,13 +15,16 @@ use std::{
     fmt, io,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
 };
 
 use super::workers::SourceMode;
+
+pub(crate) const STOP: u8 = 1;
+pub(crate) const ADMITTED: u8 = 2;
 
 pub type InterfaceError = Box<dyn Error + Send + Sync>;
 
@@ -80,12 +83,30 @@ enum Startup {
 
 /// A one-use fence for caller cancellation before startup admission.
 #[derive(Clone, Default)]
-pub struct StartupCancellation(Arc<(Mutex<Startup>, Condvar)>);
+pub struct StartupCancellation {
+    fence: Arc<(Mutex<Startup>, Condvar)>,
+    signal: Option<Arc<AtomicU8>>,
+}
 
 impl StartupCancellation {
+    pub(crate) fn with_signal(signal: Arc<AtomicU8>) -> Self {
+        Self {
+            signal: Some(signal),
+            ..Self::default()
+        }
+    }
+
+    fn admit_signal(&self) -> bool {
+        self.signal.as_ref().is_none_or(|phase| {
+            phase
+                .compare_exchange(0, ADMITTED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
+    }
+
     /// Returns whether cancellation won before admission committed.
     pub fn cancel(&self) -> bool {
-        let (state, changed) = &*self.0;
+        let (state, changed) = &*self.fence;
         let mut state = state.lock().unwrap();
         if matches!(*state, Startup::Fresh | Startup::Starting) {
             *state = Startup::Cancelled;
@@ -96,8 +117,13 @@ impl StartupCancellation {
     }
 
     pub(super) fn claim(&self) -> Result<(), RuntimeError> {
-        let mut state = self.0.as_ref().0.lock().unwrap();
-        if *state != Startup::Fresh {
+        let mut state = self.fence.0.lock().unwrap();
+        if *state != Startup::Fresh
+            || self
+                .signal
+                .as_ref()
+                .is_some_and(|phase| phase.load(Ordering::Acquire) & STOP != 0)
+        {
             return Err(RuntimeError::Cancelled);
         }
         *state = Startup::Starting;
@@ -105,9 +131,9 @@ impl StartupCancellation {
     }
 
     fn commit(&self, control: &Control) -> Result<(), RuntimeError> {
-        let (state, changed) = &*self.0;
+        let (state, changed) = &*self.fence;
         let mut state = state.lock().unwrap();
-        if *state != Startup::Starting || !control.commit_startup() {
+        if *state != Startup::Starting || !control.commit_startup(|| self.admit_signal()) {
             return Err(RuntimeError::Cancelled);
         }
         *state = Startup::Committed;
@@ -116,7 +142,7 @@ impl StartupCancellation {
     }
 
     fn wait(&self) -> bool {
-        let (state, changed) = &*self.0;
+        let (state, changed) = &*self.fence;
         *changed
             .wait_while(state.lock().unwrap(), |state| *state == Startup::Starting)
             .unwrap()
@@ -124,8 +150,55 @@ impl StartupCancellation {
     }
 }
 
-type Lane = JoinHandle<Result<(), RuntimeError>>;
-type RunDelivery = Box<dyn FnOnce(Control) -> Result<(), MediaError> + Send>;
+#[derive(Default)]
+pub(super) struct Failures {
+    primary: Option<RuntimeError>,
+    cleanup: Vec<RuntimeError>,
+}
+
+impl Failures {
+    pub(super) fn record(&mut self, error: RuntimeError) {
+        if self.primary.is_none() {
+            self.primary = Some(error);
+        } else {
+            self.cleanup.push(error);
+        }
+    }
+
+    pub(super) fn cleanup(&mut self, error: RuntimeError) {
+        self.cleanup.push(error);
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.primary.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn primary(&self) -> Option<&RuntimeError> {
+        self.primary.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cleanup(&self) -> bool {
+        !self.cleanup.is_empty()
+    }
+
+    fn result(self) -> Result<(), RuntimeError> {
+        let mut errors = self.primary.into_iter().chain(self.cleanup).rev();
+        let Some(last) = errors.next() else {
+            return Ok(());
+        };
+        Err(
+            errors.fold(last, |cleanup, primary| RuntimeError::Teardown {
+                primary: Box::new(primary),
+                cleanup: Box::new(cleanup),
+            }),
+        )
+    }
+}
+
+type Lane = JoinHandle<()>;
+type RunDelivery = Box<dyn FnOnce(Control) + Send>;
 type AttachDelivery = Box<
     dyn FnOnce(Arc<Mutex<MediaStorage>>) -> Result<(DeliveryHandle, RunDelivery), MediaError>
         + Send,
@@ -146,7 +219,24 @@ impl BoundInterface {
             let delivery = DeliveryLoop::checked(storage, adapter)?;
             Ok((
                 delivery.handle(),
-                Box::new(move |stop| delivery.run_notifying(|| stop.request_shutdown())),
+                Box::new(move |stop| delivery.run_owned(stop)),
+            ))
+        }));
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_delivery_checkpoint(
+        mut self,
+        adapter: impl CheckedDeliveryAdapter,
+        probe: impl Fn(crate::delivery::Checkpoint) + Send + Sync + 'static,
+    ) -> Self {
+        self.delivery = Some(Box::new(move |storage| {
+            let mut delivery = DeliveryLoop::checked(storage, adapter)?;
+            delivery.set_checkpoint_hook(probe);
+            Ok((
+                delivery.handle(),
+                Box::new(move |stop| delivery.run_owned(stop)),
             ))
         }));
         self
@@ -170,7 +260,7 @@ impl BoundInterface {
 pub struct ArchiveRuntime<H = ()> {
     control: Control,
     pub(crate) interface: H,
-    owner: Option<Lane>,
+    owner: Option<JoinHandle<Result<(), RuntimeError>>>,
 }
 
 impl ArchiveRuntime<()> {
@@ -270,7 +360,7 @@ impl<H> ArchiveRuntime<H> {
         let control = service.control();
         let mut supervisor = Supervisor {
             service: Some(service),
-            control: control.clone(),
+            control,
             startup,
             admission,
             replay: None,
@@ -282,7 +372,7 @@ impl<H> ArchiveRuntime<H> {
             .name("archive-runtime".into())
             .spawn(move || {
                 let _ = supervisor.control.signals.runtime.set(thread::current());
-                let result = (|| {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let bound = {
                         let store = storage
                             .lock()
@@ -292,24 +382,40 @@ impl<H> ArchiveRuntime<H> {
                     };
                     supervisor.start_lanes(replay, storage, bound)?;
                     supervisor.startup.commit(&supervisor.control)?;
-                    if committed.send(()).is_err() {
+                    if committed.send(supervisor.control.clone()).is_err() {
                         return Ok(());
                     }
                     supervisor.monitor()
-                })();
-                combine(result, supervisor.teardown())
+                }))
+                .unwrap_or(Err(RuntimeError::WorkerStopped("runtime")));
+                let cancelled = matches!(result, Err(RuntimeError::Cancelled));
+                if let Err(error) = result
+                    && !cancelled
+                {
+                    supervisor.control.signals.record_failure(error);
+                }
+                supervisor.teardown();
+                let failures =
+                    std::mem::take(&mut *supervisor.control.signals.failures.lock().unwrap());
+                failures.result()?;
+                if cancelled {
+                    Err(RuntimeError::Cancelled)
+                } else {
+                    Ok(())
+                }
             })
             .map_err(|error| RuntimeError::Thread(error.kind()))?;
-        let mut runtime = Self {
-            control,
-            interface,
-            owner: Some(owner),
-        };
-        if ready.recv().is_err() {
-            runtime.join_owner()?;
-            return Err(RuntimeError::Cancelled);
+        match ready.recv() {
+            Ok(control) => Ok(Self {
+                control,
+                interface,
+                owner: Some(owner),
+            }),
+            Err(_) => {
+                join_lane("runtime", owner)??;
+                Err(RuntimeError::Cancelled)
+            }
         }
-        Ok(runtime)
     }
 
     pub fn control(&self) -> Control {
@@ -329,14 +435,16 @@ impl<H> ArchiveRuntime<H> {
     fn join_owner(&mut self) -> Result<(), RuntimeError> {
         self.owner
             .take()
-            .map_or(Ok(()), |owner| join_lane("runtime", owner))
+            .map_or(Ok(()), |owner| join_lane("runtime", owner)?)
     }
 }
 
 impl<H> Drop for ArchiveRuntime<H> {
     fn drop(&mut self) {
-        self.control.request_shutdown();
-        let _ = self.join_owner();
+        if self.owner.is_some() {
+            self.control.request_shutdown();
+            let _ = self.join_owner();
+        }
     }
 }
 
@@ -365,7 +473,7 @@ impl Supervisor {
                 DeliveryLoop::maintenance_only(storage).map_err(RuntimeError::Delivery)?;
             (
                 scheduler.handle(),
-                Box::new(move |stop| scheduler.run_maintenance(|| stop.request_shutdown())),
+                Box::new(move |stop| scheduler.run_maintenance(stop)),
             )
         };
         if !self.control.register_delivery_stop(handle.clone()) {
@@ -373,7 +481,8 @@ impl Supervisor {
         }
         let stop = self.control.clone();
         self.delivery = Some(self.spawn("archive-maintenance", true, move || {
-            run(stop).map_err(RuntimeError::Delivery)
+            run(stop);
+            Ok(())
         })?);
         if let Some(run) = interface.session {
             let control = self.control.clone();
@@ -385,13 +494,13 @@ impl Supervisor {
         let stop = self.control.clone();
         self.replay = Some(self.spawn("startup-replay", false, move || {
             loop {
-                match replay
-                    .advance_durable(|| stop.is_shutting_down())
-                    .inspect_err(|_| stop.request_shutdown())
-                    .map_err(RuntimeError::Replay)?
-                {
-                    StartupProgress::Cancelled | StartupProgress::Complete => return Ok(()),
-                    StartupProgress::Pending | StartupProgress::DeliveryReady => {}
+                match replay.advance_durable(|| stop.is_shutting_down()) {
+                    Ok(StartupProgress::Cancelled | StartupProgress::Complete) => return Ok(()),
+                    Ok(StartupProgress::Pending | StartupProgress::DeliveryReady) => {}
+                    Err(error) => {
+                        stop.fail_runtime(RuntimeError::Replay(error));
+                        return Ok(());
+                    }
                 }
             }
         })?);
@@ -420,10 +529,13 @@ impl Supervisor {
                         thread::park_timeout(POLL);
                     }
                     if !stop.is_shutting_down() {
-                        return run();
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                            .unwrap_or(Err(RuntimeError::WorkerStopped(name)));
+                        if let Err(error) = result {
+                            stop.fail_runtime(error);
+                        }
                     }
                 }
-                Ok(())
             })
             .map_err(|error| RuntimeError::Thread(error.kind()))
     }
@@ -433,16 +545,9 @@ impl Supervisor {
             if finished(&self.replay) {
                 join_lane("startup replay", self.replay.take().unwrap())?;
             }
-            if self
-                .control
-                .signals
-                .coordinator_failed
-                .load(Ordering::Acquire)
+            if self.control.is_shutting_down()
+                || self.control.signals.failures.lock().unwrap().failed()
             {
-                // Teardown joins the failed coordinator after stopping its peers.
-                return Ok(());
-            }
-            if self.control.is_shutting_down() {
                 return Ok(());
             }
             if self
@@ -450,7 +555,8 @@ impl Supervisor {
                 .as_ref()
                 .is_some_and(|service| finished(&service.thread))
             {
-                return Err(RuntimeError::WorkerStopped("coordinator"));
+                self.control.signals.fail_coordinator();
+                return Ok(());
             }
             if finished(&self.delivery) {
                 join_lane("delivery", self.delivery.take().unwrap())?;
@@ -466,36 +572,32 @@ impl Supervisor {
         }
     }
 
-    fn teardown(&mut self) -> Result<(), RuntimeError> {
+    fn teardown(&mut self) {
         self.control.request_shutdown();
         self.startup.cancel();
-        let mut result = Ok(());
         for (name, lane) in [
             ("startup replay", self.replay.take()),
             ("delivery", self.delivery.take()),
             ("interface", self.session.take()),
         ] {
-            if let Some(lane) = lane {
-                // In particular, keep a replay failure observed during shutdown.
-                result = combine(result, join_lane(name, lane));
+            if let Some(lane) = lane
+                && let Err(error) = join_lane(name, lane)
+            {
+                self.control.record_cleanup(error);
             }
         }
-        if let Some(service) = self.service.take() {
-            result = combine(
-                result,
-                service
-                    .shutdown()
-                    .map_err(|_| RuntimeError::WorkerStopped("coordinator")),
-            );
+        if let Some(service) = self.service.take()
+            && service.shutdown().is_err()
+        {
+            self.control.signals.fail_coordinator();
         }
-        result
     }
 }
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
         if self.service.is_some() {
-            let _ = self.teardown();
+            self.teardown();
         }
     }
 }
@@ -512,19 +614,6 @@ fn finished<T>(lane: &Option<JoinHandle<T>>) -> bool {
     lane.as_ref().is_some_and(JoinHandle::is_finished)
 }
 
-fn join_lane(name: &'static str, lane: Lane) -> Result<(), RuntimeError> {
-    lane.join().map_err(|_| RuntimeError::WorkerStopped(name))?
-}
-
-fn combine(
-    primary: Result<(), RuntimeError>,
-    cleanup: Result<(), RuntimeError>,
-) -> Result<(), RuntimeError> {
-    match (primary, cleanup) {
-        (Err(primary), Err(cleanup)) => Err(RuntimeError::Teardown {
-            primary: Box::new(primary),
-            cleanup: Box::new(cleanup),
-        }),
-        (first, second) => first.and(second),
-    }
+fn join_lane<T>(name: &'static str, lane: JoinHandle<T>) -> Result<T, RuntimeError> {
+    lane.join().map_err(|_| RuntimeError::WorkerStopped(name))
 }

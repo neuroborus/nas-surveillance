@@ -1,11 +1,14 @@
 //! Telegram composition for the checked archive lifecycle.
 
-use super::{BotClient, DeliveryVerifier, Error, HostedDelivery};
+use super::{BotClient, DeliveryVerifier, Error, HostedDelivery, service::Adapter};
 use crate::{
-    config::{BotToken, Settings},
+    config::{BotToken, Settings, StartupConfig},
     service::{
         Control, POLL,
-        runtime::{BoundInterface, CheckedArchiveRuntime, RuntimeError, StartupCancellation},
+        runtime::{
+            BoundInterface, CheckedArchiveRuntime, InterfaceError, RuntimeError,
+            StartupCancellation,
+        },
     },
     storage::{MediaStorage, StoragePreflight},
 };
@@ -13,6 +16,53 @@ use std::{
     sync::{Arc, Mutex},
     thread,
 };
+
+/// Start the owned Telegram application edge on the checked archive runtime.
+pub fn start(
+    config: StartupConfig,
+    checked: StoragePreflight,
+    startup: StartupCancellation,
+) -> Result<CheckedArchiveRuntime<()>, RuntimeError> {
+    let (settings, token) = config.into_parts();
+    CheckedArchiveRuntime::start_physical(
+        settings,
+        checked,
+        startup,
+        (),
+        move |settings, control, store| {
+            bind(control, BotClient::bind(&token, settings, store)?, store)
+        },
+    )
+}
+
+pub(crate) fn bind(
+    control: Control,
+    client: BotClient,
+    store: &MediaStorage,
+) -> Result<BoundInterface, InterfaceError> {
+    let client = Arc::new(client);
+    let adapter = Adapter::new(control, Arc::clone(&client), 0, None)?;
+    Ok(BoundInterface::default()
+        .with_delivery(HostedDelivery::new(client, store.checked_transfer_spool()))
+        .with_session(move |_, delivery| {
+            adapter.run_hosted(delivery.ok_or(Error::NotStarted)?);
+            Ok(())
+        }))
+}
+
+pub(super) fn worker_failure(name: &'static str) -> RuntimeError {
+    RuntimeError::Interface(RuntimeError::WorkerStopped(name).into())
+}
+
+pub(super) fn run_worker(control: Option<&Control>, name: &'static str, run: impl FnOnce()) {
+    if let Some(control) = control {
+        if let Err(_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            control.fail_runtime(worker_failure(name));
+        }
+    } else {
+        run();
+    }
+}
 
 /// Shared client for callers that schedule hosted control themselves.
 #[derive(Clone, Default)]

@@ -75,6 +75,10 @@ impl StartupConfig {
         })
     }
 
+    pub(crate) fn into_parts(self) -> (Settings, BotToken) {
+        (self.settings, self.telegram_token)
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }

@@ -16,11 +16,10 @@ and supervises [Linux capture](docs/ARCHITECTURE.md#capture-handoff).
 The library includes a [recording monitor](docs/ARCHITECTURE.md#recording-monitor)
 with bounded A/V history and [incident staging](docs/ARCHITECTURE.md#incident-staging)
 for closed media units and [recoverable MP4 publication](docs/ARCHITECTURE.md#original-publication)
-for local originals. The [hosted Telegram transport](docs/ARCHITECTURE.md#hosted-telegram-transport)
-and [video preparation](docs/ARCHITECTURE.md#hosted-video-preparation) are
-available for integration. The production entry point, recorder and archive
-worker wiring, Telegram command and reply bridge, storage delivery integration,
-and Compose deployment remain pending.
+for local originals. The callable library path `cli::run_normal` runs checked startup and handles
+SIGINT and SIGTERM. It uses the owned Telegram runtime for polling, replies,
+manual uploads and durable delivery. The production executable and deployment
+acceptance remain pending. [Normal startup and shutdown](docs/ARCHITECTURE.md#normal-startup-and-shutdown)
 
 Capture combines the V4L2 timing and FFmpeg 8 input fixes with VA-API H.264
 decode and encode. The supervising operator's physical Ubuntu 26.04

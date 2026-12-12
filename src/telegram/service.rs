@@ -1,5 +1,6 @@
 //! Nonblocking binding between verified Telegram actions and typed service control.
 
+mod hosted;
 mod manual;
 
 pub use manual::ManualShutdown;
@@ -69,11 +70,7 @@ impl Text {
             .filter(|&route| route == self.destination)
             .and_then(delivery_chat)
             .ok_or(Error::NotStarted)?;
-        let control = control.clone();
-        let requester = *requester;
-        let operation = Operation::watching(Instant::now() + client.send_timeout, move || {
-            control.is_shutting_down() || control.authorize_requester(requester).is_err()
-        });
+        let operation = requester_operation(control.clone(), *requester, client);
         let keyboard = self.keyboard();
         match keyboard.as_ref() {
             Some(buttons) => {
@@ -111,10 +108,14 @@ pub enum Outbound {
 /// The caller schedules polling and drains outbound intents without waiting on
 /// any individual core ticket. The consumer schedules the text handoff.
 pub struct Adapter {
+    session: PollSession,
+    binding: Binding,
+}
+
+struct Binding {
     control: Control,
     client: Arc<BotClient>,
     _notice_policy: Arc<PolicyObserver>,
-    session: PollSession,
     requests: VecDeque<(ControlOrigin, Pending)>,
     ack_tx: SyncSender<Acknowledgement>,
     ack_rx: Receiver<Acknowledgement>,
@@ -135,14 +136,16 @@ impl Adapter {
         }
         let (ack_tx, ack_rx) = sync_channel(ACKNOWLEDGEMENT_CAPACITY);
         Ok(Self {
-            control,
-            client,
-            _notice_policy: notice_policy,
             session,
-            requests: VecDeque::with_capacity(REQUESTER_CAPACITY),
-            ack_tx,
-            ack_rx,
-            manual: None,
+            binding: Binding {
+                control,
+                client,
+                _notice_policy: notice_policy,
+                requests: VecDeque::with_capacity(REQUESTER_CAPACITY),
+                ack_tx,
+                ack_rx,
+                manual: None,
+            },
         })
     }
 
@@ -150,17 +153,13 @@ impl Adapter {
     /// continues to poll and drain text and callback replies. Use
     /// [Self::manual_shutdown] to stop the worker independently of polling.
     pub fn with_manual_delivery(mut self) -> io::Result<Self> {
-        drop(self.manual.take());
-        self.manual = Some(manual::Worker::start(
-            self.control.clone(),
-            self.client.clone(),
-        )?);
+        self.binding.start_manual(false)?;
         Ok(self)
     }
 
     /// Forward withdrawal of private-chat verification for the exact pair.
     pub fn revoke_requester(&self, requester: ControlOrigin) -> bool {
-        self.control.revoke_requester(requester)
+        self.binding.control.revoke_requester(requester)
     }
 
     pub fn offset(&self) -> i64 {
@@ -173,11 +172,14 @@ impl Adapter {
 
     /// Get the shared stop handle for hosted manual delivery.
     pub fn manual_shutdown(&self) -> Option<ManualShutdown> {
-        self.manual.as_ref().map(|worker| worker.shutdown().clone())
+        self.binding
+            .manual
+            .as_ref()
+            .map(|worker| worker.shutdown().clone())
     }
 
     pub fn step(&mut self, now: impl Fn() -> Instant, stopping: impl Fn() -> bool) -> Step {
-        self.step_with_source(&mut Arc::clone(&self.client), now, stopping)
+        self.step_with_source(&mut Arc::clone(&self.binding.client), now, stopping)
     }
 
     pub(crate) fn step_with_source(
@@ -186,16 +188,15 @@ impl Adapter {
         now: impl Fn() -> Instant,
         stopping: impl Fn() -> bool,
     ) -> Step {
-        let Self {
+        let Binding {
             control,
-            session,
             requests,
             ack_tx,
             manual,
             ..
-        } = self;
+        } = &mut self.binding;
         requests.retain(|(origin, _)| control.authorize_requester(*origin).is_ok());
-        let step = session.step(
+        let step = self.session.step(
             source,
             now,
             || {
@@ -205,24 +206,7 @@ impl Adapter {
                         .as_ref()
                         .is_some_and(|worker| worker.shutdown().is_requested())
             },
-            |origin, action| {
-                if control.authorize_requester(origin).is_err() {
-                    return Dispatch::Refused;
-                }
-                // This exclusive borrow reserves space before local acceptance or
-                // core submission. A failed admission leaves the space vacant.
-                if requests.len() == REQUESTER_CAPACITY {
-                    return Dispatch::Backpressure;
-                }
-                match submit(control, origin, action) {
-                    Ok(pending) => {
-                        requests.push_back((origin, pending));
-                        Dispatch::Accepted
-                    }
-                    Err(Admission::Busy) => Dispatch::Backpressure,
-                    Err(Admission::Stopped) => Dispatch::Refused,
-                }
-            },
+            |origin, action| dispatch(control, requests, origin, action),
             ack_tx,
         );
         match step {
@@ -239,32 +223,67 @@ impl Adapter {
     }
 
     pub fn take_acknowledgement(&mut self) -> Option<Acknowledgement> {
+        self.binding.take_acknowledgement()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ready_capture(&mut self, requester: ControlOrigin) -> Option<ManualMedia> {
+        self.binding
+            .requests
+            .iter_mut()
+            .find_map(|(origin, pending)| {
+                if *origin == requester
+                    && pending.refresh(*origin)
+                    && let Pending::Captured(media) = pending
+                {
+                    return Some(*media);
+                }
+                None
+            })
+    }
+
+    /// A notice uses spare outbound capacity and only currently verified routes.
+    pub fn take_outbound(&mut self) -> Option<Outbound> {
+        let binding = &mut self.binding;
+        binding.take_requester_outbound(true).or_else(|| {
+            binding
+                .take_notice(&binding.client.verification.routes())
+                .map(Outbound::Text)
+        })
+    }
+
+    /// Send a dequeued text intent only while its original authorization holds.
+    pub fn send_text(&self, text: Text) -> Result<Receipt, Error> {
+        text.send(&self.binding.control, &self.binding.client)
+    }
+}
+
+impl Binding {
+    fn start_manual(&mut self, hosted: bool) -> io::Result<()> {
+        drop(self.manual.take());
+        self.manual = Some(manual::Worker::start(
+            self.control.clone(),
+            self.client.clone(),
+            hosted,
+        )?);
+        Ok(())
+    }
+
+    fn take_acknowledgement(&mut self) -> Option<Acknowledgement> {
         self.ack_rx
             .try_iter()
             .find(|ack| self.control.authorize_requester(ack.requester).is_ok())
     }
 
-    #[cfg(test)]
-    pub(crate) fn ready_capture(&mut self, requester: ControlOrigin) -> Option<ManualMedia> {
-        self.requests.iter_mut().find_map(|(origin, pending)| {
-            if *origin == requester
-                && pending.refresh(*origin)
-                && let Pending::Captured(media) = pending
-            {
-                return Some(*media);
-            }
-            None
-        })
-    }
-
-    /// A notice uses spare outbound capacity and only currently verified routes.
-    pub fn take_outbound(&mut self) -> Option<Outbound> {
+    fn take_requester_outbound(&mut self, handoff_manual: bool) -> Option<Outbound> {
         for _ in 0..self.requests.len() {
             let (origin, mut pending) = self.requests.pop_front()?;
             if self.control.authorize_requester(origin).is_err() {
                 continue;
             }
-            if !pending.refresh(origin) {
+            if !pending.refresh(origin)
+                || (!handoff_manual && matches!(pending, Pending::Captured(_)))
+            {
                 self.requests.push_back((origin, pending));
                 continue;
             }
@@ -276,13 +295,7 @@ impl Adapter {
                 match (outbound, &self.manual) {
                     (Some(Outbound::Manual { requester, media }), Some(worker)) => {
                         if let Err(Admission::Busy) = worker.enqueue(requester, media) {
-                            return Text::for_requester(
-                                &self.control,
-                                requester,
-                                "Manual delivery is busy. Try again.".into(),
-                                false,
-                            )
-                            .map(Outbound::Text);
+                            return manual_busy().take(&self.control, requester);
                         }
                     }
                     (Some(outbound), _) => return Some(outbound),
@@ -290,7 +303,7 @@ impl Adapter {
                 }
             }
         }
-        if let Some(worker) = &self.manual {
+        if handoff_manual && let Some(worker) = &self.manual {
             while let Some((requester, notice)) = worker.take_notice() {
                 if !self.control.is_shutting_down()
                     && self.control.authorize_requester(requester).is_ok()
@@ -300,14 +313,13 @@ impl Adapter {
                 }
             }
         }
-        if self.requests.len() == REQUESTER_CAPACITY {
-            return None;
-        }
-        self.take_notice(&self.client.verification.routes())
-            .map(Outbound::Text)
+        None
     }
 
     fn take_notice(&self, verified_private: &[RouteId]) -> Option<Text> {
+        if self.requests.len() == REQUESTER_CAPACITY || self.control.is_shutting_down() {
+            return None;
+        }
         let scopes = self.client.verification.notice_scopes(verified_private);
         let routes: Vec<_> = scopes.iter().map(|scope| scope.route).collect();
         let handoff = self.control.take_health_notice(&routes).or_else(|| {
@@ -316,9 +328,10 @@ impl Adapter {
                 .find_map(|route| self.control.take_event_notice(route))
         })?;
         let destination = handoff.notice.destination();
-        let scope = scopes
-            .into_iter()
-            .find(|scope| scope.route == destination)?;
+        let Some(scope) = scopes.into_iter().find(|scope| scope.route == destination) else {
+            self.control.return_unstarted_notice(handoff);
+            return None;
+        };
         let text = match &handoff.notice {
             AutomaticNotice::Health(notice) => format!(
                 "{} ({} occurrences)",
@@ -341,37 +354,80 @@ impl Adapter {
             origin: TextOrigin::Automatic(scope, handoff),
         })
     }
+}
 
-    /// Send a dequeued text intent only while its original authorization holds.
-    pub fn send_text(&self, text: Text) -> Result<Receipt, Error> {
-        match text {
+impl Text {
+    fn send(self, control: &Control, client: &BotClient) -> Result<Receipt, Error> {
+        match self {
             Text {
                 destination,
                 text,
                 origin: TextOrigin::Automatic(scope, handoff),
                 ..
             } => {
-                let verification = self.client.verification.clone();
+                let verification = client.verification.clone();
                 let selected = scope.clone();
+                let stop = control.clone();
                 let operation = Arc::new(Operation::watching(
-                    Instant::now() + self.client.send_timeout,
-                    move || !verification.notice_scope_current(&selected),
+                    Instant::now() + client.send_timeout,
+                    move || {
+                        stop.is_shutting_down() || !verification.notice_scope_current(&selected)
+                    },
                 ));
                 let result = if scope.route == destination
-                    && self.client.verification.bind_notice(&scope, &operation)
+                    && client.verification.bind_notice(&scope, &operation)
                 {
-                    self.client
-                        .send_automatic_text(scope.route, &text, &operation)
+                    client.send_automatic_text(scope.route, &text, &operation)
                 } else {
                     Err(Error::NotStarted)
                 };
-                if matches!(result, Err(Error::NotStarted)) {
-                    self.control.return_unstarted_notice(handoff);
+                if matches!(result, Err(Error::NotStarted))
+                    || (control.is_shutting_down()
+                        && matches!(result, Err(Error::Terminal(Failure::RequestSetup))))
+                {
+                    control.return_unstarted_notice(handoff);
                 }
                 result
             }
-            text => text.send_requester(&self.client),
+            text => text.send_requester(client),
         }
+    }
+}
+
+fn requester_operation(
+    control: Control,
+    requester: ControlOrigin,
+    client: &BotClient,
+) -> Operation {
+    Operation::watching(Instant::now() + client.send_timeout, move || {
+        control.is_shutting_down() || control.authorize_requester(requester).is_err()
+    })
+}
+
+fn manual_busy() -> Pending {
+    Pending::text("Manual delivery is busy. Try again.")
+}
+
+fn dispatch(
+    control: &Control,
+    requests: &mut VecDeque<(ControlOrigin, Pending)>,
+    origin: ControlOrigin,
+    action: Action,
+) -> Dispatch {
+    if control.is_shutting_down() || control.authorize_requester(origin).is_err() {
+        return Dispatch::Refused;
+    }
+    // Reserve capacity before admitting a command to the core.
+    if requests.len() == REQUESTER_CAPACITY {
+        return Dispatch::Backpressure;
+    }
+    match submit(control, origin, action) {
+        Ok(pending) => {
+            requests.push_back((origin, pending));
+            Dispatch::Accepted
+        }
+        Err(Admission::Busy) => Dispatch::Backpressure,
+        Err(Admission::Stopped) => Dispatch::Refused,
     }
 }
 

@@ -253,7 +253,7 @@ fn shutdown_revokes_an_active_route_before_joining_lookup_and_discards_late_proo
     shutdown.join().unwrap();
     assert!(start.elapsed() < GET_CHAT_TIMEOUT);
     assert!(client.verification.routes().is_empty());
-    assert!(DeliveryVerifier::start_inner(client, None).is_err());
+    assert!(DeliveryVerifier::start_inner(client, None, None).is_err());
 }
 
 #[test]

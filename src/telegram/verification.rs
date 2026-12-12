@@ -11,10 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{BotClient, Error, Failure, delivery_chat};
+use super::{
+    BotClient, Error, Failure, delivery_chat,
+    runtime::{run_worker, worker_failure},
+};
 use crate::{
     delivery::{DeliveryHandle, Operation},
     orchestrator::RouteId,
+    service::{Control, runtime::RuntimeError},
     storage::PolicyObserver,
 };
 
@@ -48,18 +52,24 @@ pub struct VerificationStatus {
 pub struct DeliveryVerifier {
     verification: PrivateChatVerification,
     _observer: Arc<PolicyObserver>,
-    threads: Option<(JoinHandle<()>, JoinHandle<()>)>,
+    threads: [(&'static str, Option<JoinHandle<()>>); 2],
 }
 
 impl DeliveryVerifier {
     pub fn start(client: Arc<BotClient>, delivery: DeliveryHandle) -> io::Result<Self> {
-        Self::start_inner(client, Some(delivery))
+        Self::start_inner(client, Some(delivery), None)
     }
 
     pub(super) fn start_inner(
         client: Arc<BotClient>,
         delivery: Option<DeliveryHandle>,
+        owner: Option<Control>,
     ) -> io::Result<Self> {
+        let report = |kind| {
+            if let Some(owner) = &owner {
+                owner.fail_runtime(RuntimeError::Interface(io::Error::from(kind).into()));
+            }
+        };
         let verification = client.verification.clone();
         let observer: Arc<PolicyObserver> = {
             let verification = verification.clone();
@@ -68,63 +78,98 @@ impl DeliveryVerifier {
         {
             let mut state = verification.0.state.lock().unwrap();
             if state.started {
+                report(io::ErrorKind::AlreadyExists);
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
             state.started = true;
             state.delivery = delivery;
         }
         if !client.delivery_policy.observe_verification(&observer) {
+            report(io::ErrorKind::AlreadyExists);
             verification.stop();
             return Err(io::ErrorKind::AlreadyExists.into());
         }
 
         let (send, receive) = sync_channel::<Lookup>(1);
+        let lookup_owner = owner.clone();
         let worker = match thread::Builder::new()
             .name("telegram-private-lookup".into())
             .spawn(move || {
-                while let Ok(lookup) = receive.recv() {
-                    let verification = &client.verification;
-                    let result = if verification.begin(lookup) {
-                        client.get_chat(lookup.route)
-                    } else {
-                        Err(Error::NotStarted)
-                    };
-                    let finished = verification.now();
-                    let mut state = verification.0.state.lock().unwrap();
-                    if !state.stopped {
-                        state.completion = Some((lookup, result, finished));
-                        verification.0.changed.notify_one();
+                run_worker(lookup_owner.as_ref(), "telegram-private-lookup", || {
+                    while let Ok(lookup) = receive.recv() {
+                        let verification = &client.verification;
+                        if lookup_owner.as_ref().is_some_and(Control::is_shutting_down) {
+                            break;
+                        }
+                        let result = if !verification.begin(lookup) {
+                            Err(Error::NotStarted)
+                        } else if let Some(owner) = &lookup_owner {
+                            let owner = owner.clone();
+                            let verification = verification.clone();
+                            client.get_chat_cancellable(lookup.route, move || {
+                                owner.is_shutting_down() || !verification.lookup_current(lookup)
+                            })
+                        } else {
+                            client.get_chat(lookup.route)
+                        };
+                        if lookup_owner.as_ref().is_some_and(Control::is_shutting_down) {
+                            break;
+                        }
+                        let finished = verification.now();
+                        let Ok(mut state) = verification.0.state.lock() else {
+                            break;
+                        };
+                        // Standalone verification can settle a lookup that began
+                        // before the scheduler stopped.
+                        if !state.stopped && (lookup_owner.is_none() || !state.delivery_stopped()) {
+                            state.completion = Some((lookup, result, finished));
+                            verification.0.changed.notify_one();
+                        }
                     }
-                }
+                })
             }) {
             Ok(worker) => worker,
             Err(error) => {
+                report(error.kind());
                 verification.stop();
                 return Err(error);
             }
         };
         let timer = {
             let verification = verification.clone();
+            let timer_owner = owner.clone();
             thread::Builder::new()
                 .name("telegram-verification".into())
-                .spawn(move || verification.run(send))
+                .spawn(move || {
+                    run_worker(timer_owner.as_ref(), "telegram-verification", || {
+                        verification.run(send)
+                    });
+                })
         };
         match timer {
             Ok(timer) => Ok(Self {
                 verification,
                 _observer: observer,
-                threads: Some((timer, worker)),
+                threads: [
+                    ("telegram-verification", Some(timer)),
+                    ("telegram-private-lookup", Some(worker)),
+                ],
             }),
             Err(error) => {
+                report(error.kind());
                 verification.stop();
-                let _ = worker.join();
+                if worker.join().is_err()
+                    && let Some(owner) = &owner
+                {
+                    owner.record_cleanup(worker_failure("telegram-private-lookup"));
+                }
                 Err(error)
             }
         }
     }
 
     pub fn status(&self, route: RouteId) -> Option<VerificationStatus> {
-        let mut state = self.verification.0.state.lock().unwrap();
+        let mut state = self.verification.0.state.lock().ok()?;
         state.expire(self.verification.now());
         let entry = state.routes.iter().find(|entry| entry.id == route)?;
         let blocked = state.blocked.contains(&route.0);
@@ -143,15 +188,22 @@ impl DeliveryVerifier {
     pub fn stop(&self) {
         self.verification.stop();
     }
+
+    pub(super) fn join(&mut self) -> Result<(), &'static str> {
+        self.stop();
+        let mut result = Ok(());
+        for (name, worker) in &mut self.threads {
+            if let Some(worker) = worker.take() {
+                result = result.and(worker.join().map_err(|_| *name));
+            }
+        }
+        result
+    }
 }
 
 impl Drop for DeliveryVerifier {
     fn drop(&mut self) {
-        self.stop();
-        if let Some((timer, worker)) = self.threads.take() {
-            let _ = timer.join();
-            let _ = worker.join();
-        }
+        let _ = self.join();
     }
 }
 
@@ -310,7 +362,11 @@ impl PrivateChatVerification {
 
     #[cfg(test)]
     pub(super) fn wake_clock(&self) {
-        let _state = self.0.state.lock().unwrap();
+        let _state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.0.changed.notify_one();
     }
 
@@ -331,7 +387,9 @@ impl PrivateChatVerification {
     }
 
     fn publish(&self, routes: &[RouteId]) {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
         if state.stopped {
             return;
         }
@@ -359,7 +417,9 @@ impl PrivateChatVerification {
     }
 
     fn begin(&self, lookup: Lookup) -> bool {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
         if state.stopped || state.delivery_stopped() || state.matching(lookup).is_none() {
             return false;
         }
@@ -367,11 +427,19 @@ impl PrivateChatVerification {
         true
     }
 
+    fn lookup_current(&self, lookup: Lookup) -> bool {
+        self.0.state.lock().is_ok_and(|state| {
+            !state.stopped && !state.delivery_stopped() && state.matching(lookup).is_some()
+        })
+    }
+
     fn stop(&self) {
-        let mut state = self.0.state.lock().unwrap();
-        if state.stopped {
-            return;
-        }
+        // Only teardown recovers poisoned state, to revoke every surviving scope.
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.stopped = true;
         state.routes.clear();
         state.completion = None;
@@ -380,7 +448,9 @@ impl PrivateChatVerification {
     }
 
     fn run(&self, send: SyncSender<Lookup>) {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
         while !state.stopped {
             let now = self.now();
             state.expire(now);
@@ -410,16 +480,19 @@ impl PrivateChatVerification {
                 .filter_map(Route::expires_at)
                 .chain(state.next_lookup().map(|(at, _)| at))
                 .min();
-            state = match next {
-                Some(at) => {
-                    self.0
-                        .changed
-                        .wait_timeout(state, at.saturating_duration_since(self.now()))
-                        .unwrap()
-                        .0
-                }
-                None => self.0.changed.wait(state).unwrap(),
+            let waited = match next {
+                Some(at) => self
+                    .0
+                    .changed
+                    .wait_timeout(state, at.saturating_duration_since(self.now()))
+                    .ok()
+                    .map(|(state, _)| state),
+                None => self.0.changed.wait(state).ok(),
             };
+            let Some(guard) = waited else {
+                return;
+            };
+            state = guard;
         }
     }
 
@@ -481,7 +554,9 @@ impl PrivateChatVerification {
     }
 
     pub(super) fn routes(&self) -> Vec<RouteId> {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return Vec::new();
+        };
         state.expire(self.now());
         state
             .routes
@@ -492,7 +567,9 @@ impl PrivateChatVerification {
     }
 
     pub(super) fn contains(&self, route: RouteId) -> bool {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
         state.expire(self.now());
         state
             .routes
@@ -501,7 +578,9 @@ impl PrivateChatVerification {
     }
 
     pub(super) fn notice_scopes(&self, routes: &[RouteId]) -> Vec<NoticeScope> {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return Vec::new();
+        };
         state.expire(self.now());
         routes
             .iter()
@@ -516,7 +595,9 @@ impl PrivateChatVerification {
     }
 
     pub(super) fn bind_notice(&self, selected: &NoticeScope, operation: &Arc<Operation>) -> bool {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
         state.expire(self.now());
         let Some(scope) =
             scope_for(&mut state, selected.route).filter(|scope| selected.matches(scope))
@@ -528,13 +609,17 @@ impl PrivateChatVerification {
     }
 
     pub(super) fn notice_scope_current(&self, selected: &NoticeScope) -> bool {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
         state.expire(self.now());
         scope_for(&mut state, selected.route).is_some_and(|scope| selected.matches(scope))
     }
 
     pub(super) fn bind(&self, route: RouteId, operation: &Arc<Operation>) -> bool {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
         state.expire(self.now());
         let Some(scope) = scope_for(&mut state, route) else {
             return false;
@@ -544,13 +629,17 @@ impl PrivateChatVerification {
     }
 
     pub(super) fn is_bound(&self, route: RouteId, operation: &Operation) -> bool {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return false;
+        };
         state.expire(self.now());
         scope_for(&mut state, route).is_some_and(|scope| scope.permits(operation))
     }
 
     pub(super) fn block(&self, route: RouteId, operation: &Operation) {
-        let mut state = self.0.state.lock().unwrap();
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
         state.expire(self.now());
         let Some(index) = state.routes.iter().position(|entry| {
             entry.id == route

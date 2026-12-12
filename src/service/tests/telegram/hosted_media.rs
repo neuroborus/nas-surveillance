@@ -1,3 +1,5 @@
+mod application;
+
 use std::process::Command as Process;
 
 use super::*;
@@ -552,11 +554,61 @@ fn hosted_manual_media_stall_allows_automatic_preview_and_recorder_status() {
     thread::scope(mixed_lanes);
 }
 
-fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
+fn seed_ready_preview(
+    fixture: &Fixture,
+    store: &mut MediaStorage,
+    now: i64,
+) -> (Vec<u8>, crate::delivery::TransferPartId) {
     use std::io::Write;
 
+    use crate::delivery::TransferPartId;
+
+    let preview_path = fixture.0.join("preview.mp4");
+    run_tool(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=15",
+            "-t",
+            "1.2",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-g",
+            "15",
+            "-bf",
+            "0",
+            "-movie_timescale",
+            "1000000",
+            preview_path.to_str().unwrap(),
+        ],
+    );
+    let preview = fs::read(preview_path).unwrap();
+    let event = store.start_incident(now).unwrap();
+    let media = store.begin_preview(event.incident).unwrap();
+    store
+        .grow(media, preview.len() as u64, 0)
+        .unwrap()
+        .source
+        .write_all(&preview)
+        .unwrap();
+    store.publish(media, now, &[]).unwrap();
+    let jobs = store.automatic_jobs_after_at(media, None, now).unwrap();
+    let [(job, _)] = jobs[..] else {
+        panic!("expected one automatic preview job");
+    };
+    let part = TransferPartId { job, ordinal: 0 };
+    (preview, part)
+}
+
+fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
     use crate::{
-        delivery::{DeliveryHandle, DeliveryLoop, TransferPartId},
+        delivery::{DeliveryHandle, DeliveryLoop},
         storage::MediaStorage,
         telegram::{DeliveryVerifier, HostedDelivery, ManualDeliveryEvent, tests::polling_client},
     };
@@ -584,47 +636,8 @@ fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
             "[2002]",
         )
     };
-    let preview_path = fixture.0.join("preview.mp4");
-    run_tool(
-        "ffmpeg",
-        &[
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=160x90:rate=15",
-            "-t",
-            "1.2",
-            "-c:v",
-            "libx264",
-            "-threads",
-            "1",
-            "-g",
-            "15",
-            "-bf",
-            "0",
-            "-movie_timescale",
-            "1000000",
-            preview_path.to_str().unwrap(),
-        ],
-    );
-    let preview = fs::read(preview_path).unwrap();
     let mut store = MediaStorage::open(&settings()).unwrap();
-    let event = store.start_incident(NOW).unwrap();
-    let media = store.begin_preview(event.incident).unwrap();
-    store
-        .grow(media, preview.len() as u64, 0)
-        .unwrap()
-        .source
-        .write_all(&preview)
-        .unwrap();
-    store.publish(media, NOW, &[]).unwrap();
-    let jobs = store.automatic_jobs_after_at(media, None, NOW).unwrap();
-    let [(job, _)] = jobs[..] else {
-        panic!("expected one automatic preview job");
-    };
-    let part = TransferPartId { job, ordinal: 0 };
+    let (preview, part) = seed_ready_preview(&fixture, &mut store, NOW);
     let unavailable = store.start_incident(NOW).unwrap();
     store.fail_preview(unavailable.incident).unwrap();
     assert!(store.notice_authorized(BOB.route.unwrap()));
@@ -827,7 +840,7 @@ fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
         let delivered = store
             .lock()
             .unwrap()
-            .delivery_status(job)
+            .delivery_status(part.job)
             .unwrap()
             .confirmed;
         notices.extend(sent_notices.try_iter());

@@ -1,6 +1,7 @@
 //! Configuration, media components and typed coordination for NAS Surveillance.
 
 pub mod camera;
+pub mod cli;
 pub mod config;
 pub mod delivery;
 pub mod detection;

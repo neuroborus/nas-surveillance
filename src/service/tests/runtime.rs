@@ -1,3 +1,5 @@
+mod signals;
+
 use super::*;
 use crate::{
     camera::{PhysicalOpen, with_physical_open_probe},
@@ -20,7 +22,7 @@ use std::{
     sync::{Weak, mpsc::Sender},
 };
 
-fn checked(settings: &Settings) -> StoragePreflight {
+pub(super) fn checked(settings: &Settings) -> StoragePreflight {
     drop(MediaStorage::open(settings).unwrap());
     fs::DirBuilder::new()
         .mode(0o700)
@@ -42,10 +44,16 @@ struct FakeDelivery {
     panic_on_selection: Arc<AtomicBool>,
     wait_for_stop: bool,
     cleanup: Option<Mutex<Receiver<()>>>,
+    panic_on_cleanup: bool,
+    selection_probe: Option<Box<dyn Fn() + Send + Sync>>,
+    panic_on_attempt: Option<Arc<AtomicBool>>,
 }
 
 impl CheckedDeliveryAdapter for FakeDelivery {
     fn verify_route(&self, route: RouteId) -> bool {
+        if let Some(probe) = &self.selection_probe {
+            probe();
+        }
         assert!(
             route != RouteId(2002) || !self.panic_on_selection.load(Ordering::Acquire),
             "fixture delivery scheduler panic"
@@ -65,6 +73,13 @@ impl CheckedDeliveryAdapter for FakeDelivery {
     }
 
     fn verify_attempt(&self, route: RouteId, operation: &Operation) -> bool {
+        assert!(
+            !self
+                .panic_on_attempt
+                .as_ref()
+                .is_some_and(|panic| panic.load(Ordering::Acquire)),
+            "injected delivery worker panic under the store mutex"
+        );
         !self.withdraw_proof.load(Ordering::Acquire)
             && self.verify_route(route)
             && self
@@ -135,6 +150,7 @@ impl DeliveryAdapter for FakeDelivery {
             if let Some(cleanup) = &self.cleanup {
                 let _ = cleanup.lock().unwrap().recv_timeout(ARCHIVE_WAIT);
             }
+            assert!(!self.panic_on_cleanup, "fixture delivery cleanup panic");
             return SendOutcome::Ambiguous;
         }
         let mut head = [0; 8];
@@ -422,6 +438,7 @@ fn checked_delivery_retries_notice_when_proof_is_withdrawn_after_dispatch() {
 struct FailingCapture {
     source: TestSource,
     fail: Arc<AtomicBool>,
+    status_gate: Option<(Sender<()>, Receiver<()>)>,
     dropping: Sender<()>,
     cleanup: Receiver<()>,
 }
@@ -435,7 +452,13 @@ impl Drop for FailingCapture {
 
 impl SourceSession for FailingCapture {
     fn status(&self) -> CaptureStatus {
-        assert!(!self.fail.load(Ordering::Acquire), "fixture capture panic");
+        if self.fail.load(Ordering::Acquire) {
+            if let Some((entered, release)) = &self.status_gate {
+                entered.send(()).unwrap();
+                release.recv_timeout(WAIT).unwrap();
+            }
+            panic!("fixture capture panic");
+        }
         self.source.status()
     }
 
@@ -493,6 +516,7 @@ fn checked_runtime_coordinator_failure_cancels_active_send_and_wakes_join() {
     let mut capture = Some(FailingCapture {
         source: source.clone(),
         fail: fail.clone(),
+        status_gate: None,
         dropping,
         cleanup,
     });
@@ -864,7 +888,7 @@ fn checked_runtime_shutdown_fences_completed_manual_capture() {
     )
     .unwrap();
     let transport = Transport(service.control());
-    assert!(transport.0.commit_startup());
+    assert!(transport.0.commit_startup(|| true));
     transport.intent(Command::Arm, DesiredState::Armed);
     source.gray(200, 1, 0, true);
     transport.actual(ActualState::Armed);
@@ -1136,10 +1160,152 @@ fn checked_runtime_fatal_delivery_fences_peers_before_joining_attempt() {
 
 #[test]
 fn checked_runtime_delivery_panic_fences_peers_before_joining_attempt() {
-    assert!(matches!(
-        fatal_delivery(true),
-        Err(RuntimeError::WorkerStopped("delivery"))
-    ));
+    let result = fatal_delivery(true);
+    assert!(
+        matches!(
+            &result,
+            Err(RuntimeError::Teardown { primary, cleanup })
+                if matches!(**primary, RuntimeError::WorkerStopped("delivery"))
+                    && matches!(**cleanup, RuntimeError::Delivery(MediaError::Unavailable))
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn checked_runtime_scheduler_panic_precedes_replay_storage_poison() {
+    delivery_panic_precedes_replay_storage_poison(false);
+}
+
+#[test]
+fn checked_runtime_delivery_worker_panic_precedes_replay_storage_poison() {
+    delivery_panic_precedes_replay_storage_poison(true);
+}
+
+fn delivery_panic_precedes_replay_storage_poison(worker: bool) {
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings(false);
+    let preflight = checked(&settings);
+    let mut store = MediaStorage::open(&settings).unwrap();
+    seed_delivery(&mut store);
+    drop(store);
+    let mut replay = MediaStorage::prepare(&settings, preflight)
+        .unwrap()
+        .startup_replay();
+    let storage = replay.shared_storage();
+    let (replay_ready, at_replay) = mpsc::channel();
+    let (resume_replay, replay_gate) = mpsc::channel();
+    replay.before_owned_credit_lock(move || {
+        replay_ready.send(()).unwrap();
+        replay_gate.recv_timeout(WAIT).unwrap();
+    });
+
+    let (before_panic, at_panic) = mpsc::channel();
+    let (panic_now, panic_gate) = mpsc::channel();
+    let panic_gate = Mutex::new(panic_gate);
+    let at_checkpoint = move || {
+        before_panic.send(()).unwrap();
+        panic_gate.lock().unwrap().recv_timeout(WAIT).unwrap();
+    };
+    let panic_on_attempt = Arc::new(AtomicBool::new(false));
+    let (selection_probe, worker_probe): (Option<Box<dyn Fn() + Send + Sync>>, _) = if worker {
+        (None, Some(at_checkpoint))
+    } else {
+        (
+            Some(Box::new(move || {
+                at_checkpoint();
+                panic!("injected scheduler panic under the store mutex");
+            })),
+            None,
+        )
+    };
+    let adapter = FakeDelivery {
+        selection_probe,
+        panic_on_attempt: worker.then(|| panic_on_attempt.clone()),
+        ..FakeDelivery::default()
+    };
+    let (scheduler_held, at_scheduler) = mpsc::channel();
+    let (resume_scheduler, scheduler_gate) = mpsc::channel();
+    let scheduler_gate = Mutex::new(scheduler_gate);
+    let hold_scheduler_at = if worker {
+        Checkpoint::WorkerSpawned
+    } else {
+        Checkpoint::SchedulerUnwound
+    };
+    let startup = StartupCancellation::default();
+    startup.claim().unwrap();
+    let runtime = ArchiveRuntime::start_replay(
+        settings,
+        replay,
+        startup,
+        (),
+        |_, _, _| panic!("unexpected source"),
+        move |_, _, _| {
+            Ok(
+                BoundInterface::default().with_delivery_checkpoint(adapter, move |checkpoint| {
+                    match checkpoint {
+                        stage if stage == hold_scheduler_at => {
+                            scheduler_held.send(()).unwrap();
+                            scheduler_gate.lock().unwrap().recv_timeout(WAIT).unwrap();
+                        }
+                        Checkpoint::AfterMarker if let Some(probe) = &worker_probe => {
+                            probe();
+                            panic_on_attempt.store(true, Ordering::Release);
+                        }
+                        _ => {}
+                    }
+                }),
+            )
+        },
+    )
+    .unwrap();
+    at_replay.recv_timeout(WAIT).unwrap();
+    at_panic.recv_timeout(WAIT).unwrap();
+    if worker {
+        at_scheduler.recv_timeout(WAIT).unwrap();
+    }
+    panic_now.send(()).unwrap();
+    if !worker {
+        at_scheduler.recv_timeout(WAIT).unwrap();
+    }
+    eventually(|| storage.is_poisoned().then_some(()));
+    resume_replay.send(()).unwrap();
+    // Replay must report while the scheduler cannot handle or join the panic.
+    let lane = if worker {
+        "automatic-delivery"
+    } else {
+        "delivery"
+    };
+    let control = runtime.control();
+    eventually(|| {
+        control
+            .signals
+            .failures
+            .lock()
+            .unwrap()
+            .has_cleanup()
+            .then_some(())
+    });
+    // Wait for delivery to stop before allowing another scheduler turn.
+    let delivery = control
+        .signals
+        .delivery_stop
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    eventually(|| delivery.is_stopped().then_some(()));
+    resume_scheduler.send(()).unwrap();
+    let result = runtime.join();
+    assert!(
+        matches!(
+            &result,
+            Err(RuntimeError::Teardown { primary, cleanup })
+                if matches!(**primary, RuntimeError::WorkerStopped(name) if name == lane)
+                    && matches!(**cleanup, RuntimeError::Replay(MediaError::State(StorageError::Busy)))
+        ),
+        "{result:?}"
+    );
 }
 
 fn fatal_delivery(panic: bool) -> Result<(), RuntimeError> {
@@ -1156,6 +1322,7 @@ fn fatal_delivery(panic: bool) -> Result<(), RuntimeError> {
     let delivery = FakeDelivery {
         effects: effects.clone(),
         wait_for_stop: true,
+        panic_on_cleanup: panic,
         cleanup: Some(Mutex::new(cleanup)),
         panic_on_selection: panic_on_selection.clone(),
         ..FakeDelivery::default()

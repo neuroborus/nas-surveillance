@@ -3,6 +3,7 @@ use super::{
 };
 use crate::{
     orchestrator::RouteId,
+    service::{Control, runtime::RuntimeError},
     storage::{
         AdmissionPass, DeliverySelection, FileCandidate, IncidentId, LOCK_WAIT, Maintenance,
         MediaError, MediaJobId, MediaProducer, MediaStorage, PendingSource, StorageError,
@@ -11,14 +12,16 @@ use crate::{
 };
 use std::{
     io::{self, Read, Seek, SeekFrom},
+    ops::{Deref, DerefMut},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+const AUTOMATIC_WORKER: &str = "automatic-delivery";
 const WRITER_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const STORAGE_POLL: Duration = Duration::from_secs(1);
 const SETTLE_RETRY: Duration = Duration::from_millis(20);
@@ -534,6 +537,10 @@ type SharedStorage = Arc<Mutex<MediaStorage>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Checkpoint {
+    #[cfg(test)]
+    SchedulerUnwound,
+    #[cfg(test)]
+    WorkerSpawned,
     BeforeManifest,
     BeforeDispatch,
     BeforeReceipt,
@@ -554,6 +561,7 @@ pub(crate) enum Checkpoint {
 struct WorkerContext<A> {
     adapter: A,
     storage: SharedStorage,
+    failure: SchedulerFailure,
     signal: Arc<DeliverySignal>,
     clock: Arc<Clock>,
     #[cfg(test)]
@@ -578,6 +586,7 @@ impl Work {
 }
 
 struct Worker {
+    panic_reported: Arc<AtomicBool>,
     work: Work,
     operation: Arc<Operation>,
     done: Arc<AtomicBool>,
@@ -588,6 +597,73 @@ struct FileWorker {
     writer_round_end: bool,
     done: Arc<AtomicBool>,
     thread: JoinHandle<Result<(), MediaError>>,
+}
+
+#[derive(Default)]
+struct SchedulerFailure {
+    owner: OnceLock<Control>,
+    panic_reported: AtomicBool,
+}
+
+impl SchedulerFailure {
+    fn lock<'a>(&'a self, storage: &'a SharedStorage) -> Result<DeliveryStorage<'a>, MediaError> {
+        DeliveryStorage::lock(storage, self.owner.get(), &self.panic_reported, "delivery")
+    }
+
+    fn report_panic(&self, owner: &Control) {
+        if !self.panic_reported.swap(true, Ordering::Relaxed) {
+            owner.record_runtime_failure(RuntimeError::WorkerStopped("delivery"));
+        }
+    }
+}
+
+struct DeliveryStorage<'a> {
+    guard: MutexGuard<'a, MediaStorage>,
+    owner: Option<&'a Control>,
+    panic_reported: &'a AtomicBool,
+    lane: &'static str,
+}
+
+impl<'a> DeliveryStorage<'a> {
+    fn lock(
+        storage: &'a SharedStorage,
+        owner: Option<&'a Control>,
+        panic_reported: &'a AtomicBool,
+        lane: &'static str,
+    ) -> Result<Self, MediaError> {
+        Ok(Self {
+            guard: lock(storage)?,
+            owner,
+            panic_reported,
+            lane,
+        })
+    }
+}
+
+impl Deref for DeliveryStorage<'_> {
+    type Target = MediaStorage;
+
+    fn deref(&self) -> &MediaStorage {
+        &self.guard
+    }
+}
+
+impl DerefMut for DeliveryStorage<'_> {
+    fn deref_mut(&mut self) -> &mut MediaStorage {
+        &mut self.guard
+    }
+}
+
+impl Drop for DeliveryStorage<'_> {
+    fn drop(&mut self) {
+        // Publish the origin before another lane can observe the poisoned store.
+        if thread::panicking()
+            && let Some(owner) = self.owner
+            && !self.panic_reported.swap(true, Ordering::Relaxed)
+        {
+            owner.record_runtime_failure(RuntimeError::WorkerStopped(self.lane));
+        }
+    }
 }
 
 /// Owns automatic send admission independently of recording and control.
@@ -640,18 +716,18 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
 
     /// Run until stopped. Shutdown cancels and joins workers before returning.
     pub fn run(self) -> Result<(), MediaError> {
-        self.run_notifying(|| {})
+        self.run_until(Self::tick, None)
     }
 
-    pub(crate) fn run_notifying(self, fatal: impl FnOnce()) -> Result<(), MediaError> {
-        self.run_until(Self::tick, fatal)
+    pub(crate) fn run_owned(self, control: Control) {
+        let _ = self.run_until(Self::tick, Some(control));
     }
 
     pub(crate) fn tick(&mut self) -> Result<Duration, MediaError> {
         self.reap()?;
         let (now, more) = self.maintenance_turn()?;
         let retry = {
-            let store = lock(&self.context.storage)?;
+            let store = self.context.failure.lock(&self.context.storage)?;
             for worker in &self.workers {
                 let terminal = match worker.work {
                     Work::Preview(job) | Work::Archive(job) => store.delivery_terminal(job)?,
@@ -673,14 +749,18 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             .archive_workers
             .saturating_sub(self.workers.len() - previews);
         let preview_due = self.workspace_due(TransferLane::Preview);
-        let jobs = lock(&self.context.storage)?.select_delivery(
-            true,
-            previews,
-            usize::from(preview_due),
-            now,
-            &mut self.preview_selection,
-            |route| self.context.adapter.route_verified(route),
-        )?;
+        let jobs = self
+            .context
+            .failure
+            .lock(&self.context.storage)?
+            .select_delivery(
+                true,
+                previews,
+                usize::from(preview_due),
+                now,
+                &mut self.preview_selection,
+                |route| self.context.adapter.route_verified(route),
+            )?;
         let preview_started = match jobs.first() {
             Some(&job) => self.start_media(Work::Preview(job), job)?,
             None => false,
@@ -719,7 +799,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
     fn fill_archive_slots(&mut self, free: usize, now: i64) -> Result<bool, MediaError> {
         let archive_due = self.workspace_due(TransferLane::Archive);
         let (jobs, notice) = {
-            let store = lock(&self.context.storage)?;
+            let store = self.context.failure.lock(&self.context.storage)?;
             let notice = if self
                 .workers
                 .iter()
@@ -784,7 +864,7 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
             return self.start_shared_media(work, job);
         }
         let reserved = {
-            let mut store = lock(&self.context.storage)?;
+            let mut store = self.context.failure.lock(&self.context.storage)?;
             store.reserve_delivery(
                 job,
                 (self.context.clock)()?,
@@ -820,11 +900,15 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
     }
 
     fn start_shared_media(&mut self, work: Work, job: MediaJobId) -> Result<bool, MediaError> {
-        let selection = lock(&self.context.storage)?.select_delivery_input(
-            job,
-            (self.context.clock)()?,
-            Instant::now() + self.attempt_timeout,
-        );
+        let selection = self
+            .context
+            .failure
+            .lock(&self.context.storage)?
+            .select_delivery_input(
+                job,
+                (self.context.clock)()?,
+                Instant::now() + self.attempt_timeout,
+            );
         let selection = match selection {
             Ok(selection) => selection,
             Err(MediaError::Unavailable) => return Ok(false),
@@ -859,12 +943,14 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         work: Work,
         route: RouteId,
         operation: Arc<Operation>,
-        body: impl FnOnce(&WorkerContext<A>, &Arc<Operation>) -> Result<(), MediaError> + Send + 'static,
+        body: impl FnOnce(&DeliveryWorker<'_, A>, &Arc<Operation>) -> Result<(), MediaError>
+        + Send
+        + 'static,
     ) -> Result<bool, MediaError> {
         // Bind notices and register operations under the policy lock, so a
         // concurrent allowlist change can always cancel admitted work.
         {
-            let store = lock(&self.context.storage)?;
+            let store = self.context.failure.lock(&self.context.storage)?;
             let authorized = store.notice_authorized(route);
             match work {
                 Work::Notice(_) => {
@@ -891,21 +977,30 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         let context = Arc::clone(&self.context);
         let control = Arc::clone(&operation);
         let completion = Arc::clone(&done);
+        let panic_reported = Arc::new(AtomicBool::new(false));
+        let reported = Arc::clone(&panic_reported);
         let thread = thread::Builder::new()
-            .name("automatic-delivery".into())
+            .name(AUTOMATIC_WORKER.into())
             .spawn(move || {
                 let _signal = WorkerExit {
                     signal: &context.signal,
                     done: &completion,
                 };
-                body(&context, &control)
+                let worker = DeliveryWorker {
+                    context: &context,
+                    panic_reported: &reported,
+                };
+                body(&worker, &control)
             })?;
         self.workers.push(Worker {
+            panic_reported,
             work,
             operation,
             done,
             thread,
         });
+        #[cfg(test)]
+        self.context.checkpoint_hook(Checkpoint::WorkerSpawned);
         Ok(true)
     }
 
@@ -934,14 +1029,14 @@ impl DeliveryLoop<()> {
         Self::attach(storage, (), MediaStorage::delivery_now, false)
     }
 
-    pub(crate) fn run_maintenance(self, fatal: impl FnOnce()) -> Result<(), MediaError> {
-        self.run_until(
+    pub(crate) fn run_maintenance(self, control: Control) {
+        let _ = self.run_until(
             |scheduler| {
                 let (_, more) = scheduler.maintenance_turn()?;
                 Ok(if more { Duration::ZERO } else { STORAGE_POLL })
             },
-            fatal,
-        )
+            Some(control),
+        );
     }
 }
 
@@ -959,6 +1054,7 @@ impl<A> DeliveryLoop<A> {
             context: Arc::new(WorkerContext {
                 adapter,
                 storage,
+                failure: SchedulerFailure::default(),
                 signal,
                 clock: Arc::new(clock),
                 #[cfg(test)]
@@ -996,21 +1092,44 @@ impl<A> DeliveryLoop<A> {
     fn run_until(
         mut self,
         tick: impl Fn(&mut Self) -> Result<Duration, MediaError>,
-        fatal: impl FnOnce(),
+        owner: Option<Control>,
     ) -> Result<(), MediaError> {
-        // Fence the runtime before this loop drops and joins its workers,
-        // including when adapter code unwinds out of a scheduler turn.
-        let mut notify = FatalSchedulerExit(Some(fatal));
-        while !self.context.signal.stopped() {
-            let wait = match tick(&mut self) {
-                Ok(wait) => wait,
-                Err(MediaError::State(StorageError::Busy)) => SETTLE_RETRY,
-                Err(error) => return Err(error),
-            };
-            self.context.signal.wait(wait);
+        if let Some(owner) = &owner {
+            let _ = self.context.failure.owner.set(owner.clone());
         }
-        notify.0.take();
-        self.stop_workers()
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while !self.context.signal.stopped() {
+                let wait = match tick(&mut self) {
+                    Ok(wait) => wait,
+                    Err(MediaError::State(StorageError::Busy)) => SETTLE_RETRY,
+                    Err(error) => return Err(error),
+                };
+                self.context.signal.wait(wait);
+            }
+            Ok(())
+        }));
+        #[cfg(test)]
+        if result.is_err()
+            && let Some(hook) = &self.context.hook
+        {
+            hook(Checkpoint::SchedulerUnwound);
+        }
+        if let Some(owner) = owner {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => owner.fail_runtime(RuntimeError::Delivery(error)),
+                Err(_) => {
+                    self.context.failure.report_panic(&owner);
+                    owner.request_shutdown();
+                }
+            }
+            return self.stop_workers(|error| owner.record_cleanup(RuntimeError::Delivery(error)));
+        }
+        match result {
+            Ok(Ok(())) => self.stop_workers(|_| {}),
+            Ok(Err(error)) => Err(error),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 
     fn maintenance_turn(&mut self) -> Result<(i64, bool), MediaError> {
@@ -1022,8 +1141,8 @@ impl<A> DeliveryLoop<A> {
             self.join_file_worker()?;
         }
         let now = (self.context.clock)()?;
-        let storage = Arc::clone(&self.context.storage);
-        let mut store = lock(&storage)?;
+        let context = self.context.clone();
+        let mut store = context.failure.lock(&context.storage)?;
         let more = self.maintain(&mut store, now)?;
         Ok((now, more))
     }
@@ -1114,17 +1233,22 @@ impl<A> DeliveryLoop<A> {
         Ok(())
     }
 
-    fn stop_workers(&mut self) -> Result<(), MediaError> {
+    fn stop_workers(&mut self, mut report: impl FnMut(MediaError)) -> Result<(), MediaError> {
         self.context.signal.stop();
         let mut result = Ok(());
         for worker in self.workers.drain(..) {
             if let Err(error) = join(worker)
                 && error != MediaError::Pressure
             {
+                report(error);
                 result = Err(error);
             }
         }
-        result.and(self.join_file_worker())
+        let file_result = match self.join_file_worker() {
+            Err(MediaError::Pressure) => Ok(()),
+            result => result.inspect_err(|error| report(*error)),
+        };
+        result.and(file_result)
     }
 
     fn join_file_worker(&mut self) -> Result<(), MediaError> {
@@ -1141,24 +1265,19 @@ impl<A> DeliveryLoop<A> {
     }
 }
 
-struct FatalSchedulerExit<F: FnOnce()>(Option<F>);
-
-impl<F: FnOnce()> Drop for FatalSchedulerExit<F> {
-    fn drop(&mut self) {
-        if let Some(notify) = self.0.take() {
-            notify();
-        }
-    }
-}
-
 impl<A> Drop for DeliveryLoop<A> {
     fn drop(&mut self) {
-        let _ = self.stop_workers();
+        let _ = self.stop_workers(|_| {});
     }
 }
 
 fn join(worker: Worker) -> Result<(), MediaError> {
-    worker.thread.join().unwrap_or(Err(MediaError::Unavailable))
+    match worker.thread.join() {
+        Ok(result) => result,
+        // A panic while holding storage was recorded before the mutex unlocked.
+        Err(_) if worker.panic_reported.load(Ordering::Relaxed) => Ok(()),
+        Err(_) => Err(MediaError::Unavailable),
+    }
 }
 
 struct WorkerExit<'a> {
@@ -1177,7 +1296,29 @@ fn lock(storage: &SharedStorage) -> Result<MutexGuard<'_, MediaStorage>, MediaEr
     storage.lock().map_err(|_| MediaError::Unavailable)
 }
 
-impl<A: DeliveryAdapter> WorkerContext<A> {
+struct DeliveryWorker<'a, A> {
+    context: &'a WorkerContext<A>,
+    panic_reported: &'a AtomicBool,
+}
+
+impl<A> Deref for DeliveryWorker<'_, A> {
+    type Target = WorkerContext<A>;
+
+    fn deref(&self) -> &Self::Target {
+        self.context
+    }
+}
+
+impl<A: DeliveryAdapter> DeliveryWorker<'_, A> {
+    fn lock_storage(&self) -> Result<DeliveryStorage<'_>, MediaError> {
+        DeliveryStorage::lock(
+            &self.storage,
+            self.failure.owner.get(),
+            self.panic_reported,
+            AUTOMATIC_WORKER,
+        )
+    }
+
     fn deliver_shared(
         &self,
         mut selection: DeliverySelection,
@@ -1234,7 +1375,7 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
             None
         };
         let pending = {
-            let mut store = lock(&self.storage)?;
+            let mut store = self.lock_storage()?;
             if self.stopping(operation) || !self.route_current(route, operation) {
                 return Ok(());
             }
@@ -1361,13 +1502,6 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
         )
     }
 
-    fn checkpoint_hook(&self, _stage: Checkpoint) {
-        #[cfg(test)]
-        if let Some(hook) = &self.hook {
-            hook(_stage);
-        }
-    }
-
     fn fail_preparation(&self, prep: &super::Preparation) -> Result<(), MediaError> {
         let now = (self.clock)()?;
         self.settle(|store| store.fail_delivery_preparation(prep, now), None)
@@ -1381,7 +1515,7 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
     ) -> Result<bool, MediaError> {
         while !operation.attempt_cancelled() {
             let result = {
-                let mut store = lock(&self.storage)?;
+                let mut store = self.lock_storage()?;
                 if operation.attempt_cancelled() {
                     return Ok(false);
                 }
@@ -1473,7 +1607,7 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
         }
         self.checkpoint_hook(Checkpoint::AfterNoticeDispatch);
         let current = {
-            let store = lock(&self.storage)?;
+            let store = self.lock_storage()?;
             store.notice_authorized(notice.route) && self.route_current(notice.route, operation)
         };
         let outcome = if current && !self.stopping(operation) {
@@ -1496,9 +1630,44 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
             // The shutdown grace elapsed. Preserve a known nonacceptance
             // independently of the SQLite writer before releasing the owner.
             Err(MediaError::State(StorageError::Busy)) => {
-                lock(&self.storage)?.save_notice_retry(notice, now, delay)
+                self.lock_storage()?.save_notice_retry(notice, now, delay)
             }
             result => result,
+        }
+    }
+
+    fn settle(
+        &self,
+        mut write: impl FnMut(&mut MediaStorage) -> Result<(), MediaError>,
+        shutdown_busy: Option<Checkpoint>,
+    ) -> Result<(), MediaError> {
+        loop {
+            let result = {
+                let mut store = self.lock_storage()?;
+                write(&mut store)
+            };
+            match result {
+                // A concurrent terminal transition has invalidated the attempt.
+                Err(MediaError::Unavailable) => return Ok(()),
+                Err(MediaError::State(StorageError::Busy))
+                    if self.signal.retry_settlement(shutdown_busy.is_some()) =>
+                {
+                    if let Some(stage) = shutdown_busy {
+                        self.checkpoint_hook(stage);
+                    }
+                    thread::sleep(SETTLE_RETRY);
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+impl<A: DeliveryAdapter> WorkerContext<A> {
+    fn checkpoint_hook(&self, _stage: Checkpoint) {
+        #[cfg(test)]
+        if let Some(hook) = &self.hook {
+            hook(_stage);
         }
     }
 
@@ -1527,31 +1696,5 @@ impl<A: DeliveryAdapter> WorkerContext<A> {
 
     fn stopping(&self, operation: &Operation) -> bool {
         operation.is_cancelled() || self.signal.stopped()
-    }
-
-    fn settle(
-        &self,
-        mut write: impl FnMut(&mut MediaStorage) -> Result<(), MediaError>,
-        shutdown_busy: Option<Checkpoint>,
-    ) -> Result<(), MediaError> {
-        loop {
-            let result = {
-                let mut store = lock(&self.storage)?;
-                write(&mut store)
-            };
-            match result {
-                // A concurrent terminal transition has invalidated the attempt.
-                Err(MediaError::Unavailable) => return Ok(()),
-                Err(MediaError::State(StorageError::Busy))
-                    if self.signal.retry_settlement(shutdown_busy.is_some()) =>
-                {
-                    if let Some(stage) = shutdown_busy {
-                        self.checkpoint_hook(stage);
-                    }
-                    thread::sleep(SETTLE_RETRY);
-                }
-                result => return result,
-            }
-        }
     }
 }

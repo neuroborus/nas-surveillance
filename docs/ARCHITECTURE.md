@@ -29,62 +29,66 @@ owns capture and rollover. Live early-preview binding is the next stage.
 ## Startup configuration
 
 Copy [config.example.toml](../config.example.toml) to the ignored
-`config.local.toml`. Complete the actor/route pairs and delivery routes with
-verified private-chat identifiers. The shipped example fails startup until
-both lists are populated. Control compares exact pairs. Delivery routes are
-eligible for automatic delivery and service notifications. The runtime adapter
-must verify identities and chat privacy before forwarding requests or sending
-media. See the [reviewed requirements](product/REQUIREMENTS.md#configuration-interpretations).
+`config.local.toml` and populate both authorization lists with verified
+private-chat identifiers. The adapter verifies chat privacy, control checks
+exact pairs, and delivery-route eligibility covers automatic media and notices.
+See the [reviewed requirements](product/REQUIREMENTS.md#configuration-interpretations).
 
-Use the variable names in [.env.example](../.env.example). Export exactly one
-of `TELEGRAM_BOT_TOKEN` and `TELEGRAM_BOT_TOKEN_FILE` for the process. The
-loader reads the process environment directly. A secret file must be a regular
-file at an absolute path, readable by the service at mode `0400` or `0600`.
-Use administrator-controlled parent directories and provision the secret with
-the service identity in mind. The loader rejects symlinks at the final path
-component, accepts a single trailing line ending in a file, and redacts input
-and errors. Rotate or replace the credential through the deployment mechanism.
+Export exactly one of `TELEGRAM_BOT_TOKEN` and `TELEGRAM_BOT_TOKEN_FILE` from
+[.env.example](../.env.example). An absolute token file must be regular,
+readable at mode `0400` or `0600` and held under administrator-controlled
+parents. The loader rejects final symlinks, accepts one trailing line ending
+and redacts inputs and errors. Rotate credentials through deployment.
 
-`StartupConfig::load` bounds configuration and secret reads and validates
-settings before service composition. Serde and TOML handle typed parsing and
-reject unknown keys. Linux open flags from libc reject final symlinks and
-avoid blocking on pipes if the entry changes during open. The example uses
-the advertised 1080p30 input and 1080p15 output. Device selection still needs
-checks at acquisition. Use disjoint application paths for HDD archive,
-application-volume state/spool and tmpfs scratch. The loader checks path
-structure and configured budget relationships. Storage checks media
-reservations against writable filesystem space before issuing or growing
-grants. Capture enforces the scratch budget for leased history, queued units
-and open media. Spool budgets cover preview source fragments and one capped
-transfer payload per configured archive slot plus the preview slot.
+`StartupConfig::load` bounds configuration and secret reads, rejects unknown
+keys and validates path and budget relationships. Linux open flags reject
+final symlinks and avoid blocking on substituted pipes. The example uses
+1080p30 input and 1080p15 output. Device selection is checked at acquisition.
+Use disjoint HDD archive, application-volume state/spool and tmpfs scratch.
+Storage checks writable space before issuing or growing grants. Scratch
+covers leased history, queues and open media. Spool covers preview source
+fragments and one capped payload per archive slot plus the preview slot.
 
 ### Read-only storage preflight
 
-Startup will use `StoragePreflight::check` before opening SQLite, acquiring
-devices or contacting external services. It walks all four roles without
-following symlinks, checks effective access with `faccessat2` and rejects
-visible role overlap. It retains role descriptors and the regular, single-link,
-readable and writable database descriptor or records its absence.
+Both config modes use `cli::CheckedStartup::check` to load settings and the
+token before `StoragePreflight::check` walks all four roles without symlinks.
+Preflight uses `faccessat2` to check effective access, rejects visible overlap
+and records the role descriptors and the regular, single-link, readable and
+writable database descriptor or its absence. SQLite, acquisition and outbound
+work follow preflight.
 
-`MediaStorage::prepare` rechecks device, inode, `statx` mount ID and effective
-access. It requires service-owned roots protected from group and other writes,
-builds budgets from the verified archive and spool and retains scratch. It
-takes nonblocking exclusive `flock` on the state directory before SQLite.
-Under the lock it rechecks the directory binding, verifies the database and
-sidecars, and leaves valid crash artifacts for SQLite. It creates a missing
-database exclusively at mode `0600`. The lock outlives SQLite and escaped handles.
+`MediaStorage::prepare` rechecks device, inode, `statx` mount ID and access. It
+requires service-owned roots protected from group and other writes, builds
+archive and spool budgets and retains scratch. It takes nonblocking exclusive
+`flock` on state before SQLite and rechecks the directory, database and sidecars.
+It keeps valid crash artifacts and creates an absent database exclusively at
+mode `0600`. The lock outlives SQLite and escaped handles.
 
-Admission rechecks the binding before each of three literal absolute opens
-with `SQLITE_OPEN_NOFOLLOW` and creation disabled. It verifies writable
-connections and the binding before SQL, migrates the canonical schema once,
-restores intent and loads grant totals. Routes, attempts and accepted
-publications settle in [startup replay](#automatic-delivery-readiness), which
-also restores workspaces on the same owner. V10 appends owned preview
-declarations and claim bindings to the v9 prefix index and archive outcomes.
+Admission rechecks the binding before three literal absolute opens with
+`SQLITE_OPEN_NOFOLLOW` and creation disabled. It verifies writable connections
+and binding before SQL, migrates once and restores intent and grant totals.
+[Startup replay](#automatic-delivery-readiness) settles routes, attempts,
+publications and workspaces. SQLite resolves paths independently, so deployment
+requires stable operator-controlled parents and mounts.
+[Storage admission tests](TESTING.md#validated-storage-admission) · [Host acceptance](TESTING.md#acceptance-evidence)
 
-SQLite resolves paths and sidecars independently of the verified descriptors.
-Deployment requires stable operator-controlled parents and mounts.
-[Storage admission tests and Native results](TESTING.md#validated-storage-admission) · [Host acceptance](TESTING.md#acceptance-evidence)
+### Normal startup and shutdown
+
+`cli::Invocation::parse` validates arguments without filesystem access.
+`cli::run_normal` checks inputs and calls `telegram::runtime::start` on the
+existing generic archive runtime. One checked store supplies policy, replay
+and the transfer pool. At `DeliveryReady` the adapter shares one client for
+verification, polling, replies, manual uploads and durable delivery.
+
+The SIGINT/SIGTERM bridge uses an atomic stop bit and a nonblocking pipe. The
+stop bit races admission. The bridge worker cancels pending startup or requests
+root shutdown, including when a signal arrives before control publication.
+Capture can release its source during recorder drain and SQLite stop retry.
+The first typed fatal report stays primary, with cleanup errors kept in the
+chain. A clean signal result requires successful shutdown or bare startup
+cancellation, followed by successful bridge teardown and disposition restore.
+[Normal startup fixtures](TESTING.md#normal-startup-fixtures)
 
 ## Offline lifecycle
 
@@ -369,8 +373,8 @@ through its prepare-time cutoff. Shared maintenance retries deferred writers in
 bounded pages even in capture-only operation. The live publisher selects post-cutoff
 grants. A fresh writer rechecks admission after acquiring the SQLite write lock.
 Rollback, cancellation and fatal failure fence effects before joining workers and
-releasing custody. Accepted writes settle and saved intent survives. Replay errors
-stay primary during shutdown. Terminal polling loss marks transport unavailable.
+releasing custody. Accepted writes settle and saved intent survives. Terminal
+polling loss marks transport unavailable and leaves capture and delivery active.
 [Startup replay evidence](TESTING.md#bounded-startup-replay)
 
 Storage can reclaim a committed automatic preview after every destination
@@ -844,26 +848,22 @@ and blocks the route until a fresh service instance.
 
 ### Telegram control input
 
-`telegram::control` maps slash commands and fixed inline button payloads to
-eight typed actions. Slash commands require a full leading command entity
-and any bot username suffix must match the configured trusted username.
-The decoder uses the sender and actual private chat as the core actor and
-route, taking callback chat context from the accessible message.
-`telegram::service::Adapter` binds all eight actions to the coordinator's
-exact-pair policy and revocation state. Arm, disarm and status use typed
-control tickets. `/events` requests recent history. Snapshot and clip request
-manual capture. `/start` builds the control keyboard and `/help` lists the
-available commands.
+`telegram::control` maps eight slash commands and fixed buttons to typed actions.
+Slash commands require a full leading entity and any suffix must match the
+trusted username. The callback chat comes from the accessible message. The
+adapter binds the sender and actual private chat to exact-pair policy. Arm,
+disarm and status use typed tickets. Events use recent history. Snapshot and
+clip request manual capture. Start shows the keyboard and help lists commands.
 
-The caller schedules `PollSession`. A step processes one batch and each
-hosted poll waits up to five seconds with a ten-second HTTP deadline. The
-session orders updates by ID and advances the cursor after a skip, permanent
-refusal or acceptance. Backpressure retains the batch from the current item.
-Pre-dispatch interruption retries at the same offset with capped polling
-backoff. Rate limits use the full delay. An oversized response lowers the
-batch limit. Oversize at limit one, invalid responses and terminal errors
-stop polling. A higher offset confirms earlier IDs. Checked runtime shutdown
-stops polling, and a restart can receive unconfirmed updates.
+The polling lane owns `PollSession`. Each poll waits up to five seconds with
+a ten-second HTTP deadline. The ordered cursor advances on skip, permanent
+refusal or acceptance. Backpressure retains the current item and pre-dispatch
+interruption retries at the same offset with capped backoff. Rate limits use
+the full delay. Oversize lowers the batch limit. Oversize at limit one,
+invalid responses and terminal errors stop polling. A higher offset confirms
+earlier IDs. Restart can receive unconfirmed updates. Acknowledgements,
+replies, manual handoff and notices run independently, release the shared
+binding before HTTP and cancel pending requests on shutdown.
 
 The adapter reserves one of 32 requester slots before dispatch. Busy ingress
 retains the offset and leaves the slot free. Legacy disconnected ingress
@@ -892,8 +892,8 @@ sends return for fresh selection. Possible acceptance ends the handoff.
 handoff replies before taking custody. The worker uses the original pair and
 typed handle for `BeginDelivery` and `Report`, including for manual-only chats.
 `Adapter::send_text` checks the same pair throughout the outcome exchange.
-Route removal fences in-flight lookups. Verifier shutdown revokes scopes
-before joining its worker. [Hosted fixtures](TESTING.md#hosted-manual-delivery)
+Owned sessions cancel in-flight lookups on route removal or delivery stop.
+The verifier revokes scopes after the scheduler settles shutdown receipts. [Hosted fixtures](TESTING.md#hosted-manual-delivery)
 
 ## Hosted video preparation
 

@@ -76,6 +76,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("storage/recording_rollover.sql"),
 ];
 
+#[cfg(test)]
+pub(crate) fn init_v1_fixture(db: &Connection) {
+    db.execute_batch(MIGRATIONS[0]).unwrap();
+    db.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    db.pragma_update(None, "user_version", 1).unwrap();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
     StatePath,

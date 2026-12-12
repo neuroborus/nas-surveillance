@@ -314,6 +314,10 @@ pub struct BotClient {
     send_timeout: Duration,
     #[cfg(test)]
     pub(crate) manual_delivery_probe: Option<Box<dyn Fn(ManualDeliveryEvent) + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) notice_handoff_probe: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) poll_dispatch_probe: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl BotClient {
@@ -363,19 +367,45 @@ impl BotClient {
             send_timeout: Duration::from_secs(delivery.attempt_timeout_seconds.into()),
             #[cfg(test)]
             manual_delivery_probe: None,
+            #[cfg(test)]
+            notice_handoff_probe: None,
+            #[cfg(test)]
+            poll_dispatch_probe: None,
         }
     }
 
     /// Verify one configured delivery route with a single hosted lookup.
     pub fn get_chat(&self, route: RouteId) -> Result<PrivateChatProof, Error> {
+        self.lookup_chat(route, |body| {
+            self.call(Method::GetChat, RequestBody::Json(body), GET_CHAT_TIMEOUT)
+        })
+    }
+
+    fn get_chat_cancellable(
+        &self,
+        route: RouteId,
+        stopping: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<PrivateChatProof, Error> {
+        let operation = Operation::watching(Instant::now() + GET_CHAT_TIMEOUT, stopping);
+        self.lookup_chat(route, |body| {
+            match self.json_cancellable(Method::GetChat, &body, &operation) {
+                // A deadline before dispatch has the same retry policy as a
+                // deadline during a lookup. Shutdown and revocation discard it.
+                Err(Error::NotStarted) => Err(Error::Retryable(Failure::Exchange)),
+                result => result,
+            }
+        })
+    }
+
+    fn lookup_chat(
+        &self,
+        route: RouteId,
+        call: impl FnOnce(Value) -> Result<Object<ChatFullInfo>, Error>,
+    ) -> Result<PrivateChatProof, Error> {
         let chat_id = delivery_chat(route)
             .filter(|_| self.delivery_policy.allows(route))
             .ok_or(Error::Terminal(Failure::InvalidLookupRoute))?;
-        let chat: Object<ChatFullInfo> = self.call(
-            Method::GetChat,
-            RequestBody::Json(json!({ "chat_id": chat_id })),
-            GET_CHAT_TIMEOUT,
-        )?;
+        let chat = call(json!({ "chat_id": chat_id }))?;
         let chat = chat.into_inner();
         if chat.id != chat_id || chat.kind != "private" {
             return Err(Error::Terminal(Failure::Rejected));
@@ -395,6 +425,31 @@ impl BotClient {
         wait_seconds: u32,
         limit: usize,
     ) -> Result<Vec<Update>, Error> {
+        self.poll_updates(offset, wait_seconds, limit, |method, body, timeout| {
+            self.call(method, RequestBody::Json(body), timeout)
+        })
+    }
+
+    fn get_updates_cancellable(
+        &self,
+        offset: i64,
+        wait_seconds: u32,
+        limit: usize,
+        stopping: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<Update>, Error> {
+        self.poll_updates(offset, wait_seconds, limit, |method, body, timeout| {
+            let operation = Operation::watching(Instant::now() + timeout, stopping);
+            self.json_cancellable(method, &body, &operation)
+        })
+    }
+
+    fn poll_updates(
+        &self,
+        offset: i64,
+        wait_seconds: u32,
+        limit: usize,
+        call: impl FnOnce(Method, Value, Duration) -> Result<Vec<Update>, Error>,
+    ) -> Result<Vec<Update>, Error> {
         if offset < 0 {
             return Err(Error::Terminal(Failure::InvalidOffset));
         }
@@ -404,14 +459,14 @@ impl BotClient {
         if !(1..=MAX_UPDATES).contains(&limit) {
             return Err(Error::Terminal(Failure::InvalidPollLimit));
         }
-        let updates: Vec<Update> = self.call(
+        let updates = call(
             Method::GetUpdates,
-            RequestBody::Json(json!({
+            json!({
                 "offset": offset,
                 "limit": limit,
                 "timeout": wait_seconds,
                 "allowed_updates": ["message", "callback_query"],
-            })),
+            }),
             Duration::from_secs(u64::from(wait_seconds + POLL_HEADROOM_SECONDS)),
         )?;
         if updates.len() > limit {
@@ -421,15 +476,33 @@ impl BotClient {
     }
 
     pub fn answer_callback_query(&self, callback_query_id: &str) -> Result<(), Error> {
-        let answered: bool = self.call(
+        Self::answer_callback(callback_query_id, |method, body| {
+            self.call(method, RequestBody::Json(body), self.send_timeout)
+        })
+    }
+
+    fn answer_callback_cancellable(
+        &self,
+        callback_query_id: &str,
+        operation: &Operation,
+    ) -> Result<(), Error> {
+        Self::answer_callback(callback_query_id, |method, body| {
+            self.json_cancellable(method, &body, operation)
+        })
+    }
+
+    fn answer_callback(
+        callback_query_id: &str,
+        call: impl FnOnce(Method, Value) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        if call(
             Method::AnswerCallbackQuery,
-            RequestBody::Json(json!({ "callback_query_id": callback_query_id })),
-            self.send_timeout,
-        )?;
-        if !answered {
-            return Err(Error::Ambiguous(Failure::InvalidResponse));
+            json!({ "callback_query_id": callback_query_id }),
+        )? {
+            Ok(())
+        } else {
+            Err(Error::Ambiguous(Failure::InvalidResponse))
         }
-        Ok(())
     }
 
     pub fn send_message(
@@ -483,21 +556,31 @@ impl BotClient {
         buttons: &[&[InlineButton<'_>]],
         operation: &Operation,
     ) -> Result<Receipt, Error> {
-        check_before_send(operation)?;
-        let method = Method::SendMessage;
-        let runtime = send_runtime()?;
         let body = message_body(chat_id, text, buttons);
-        let outcome =
-            runtime.block_on(
-                self.send_http
-                    .send(method, chat_id, operation, |request| request.json(&body)),
-            );
+        receipt(
+            chat_id,
+            self.json_cancellable(Method::SendMessage, &body, operation)?,
+        )
+    }
+
+    fn json_cancellable<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        body: &Value,
+        operation: &Operation,
+    ) -> Result<T, Error> {
+        check_before_send(operation)?;
+        let runtime = send_runtime()?;
+        let outcome = runtime.block_on(
+            self.send_http
+                .call(method, operation, |request| request.json(body)),
+        );
         drop(runtime);
-        outcome.and_then(|receipt| {
+        outcome.and_then(|result| {
             operation
                 .check()
                 .map_err(|_| method.unconfirmed(Failure::Exchange))?;
-            Ok(receipt)
+            Ok(result)
         })
     }
 
@@ -602,10 +685,12 @@ impl BotClient {
                     }
                 })
                 .map_err(|_| Error::Terminal(Failure::RequestSetup))?;
-            let outcome =
-                runtime.block_on(self.send_http.send(method, chat_id, operation, |request| {
-                    request.multipart(form)
-                }));
+            let outcome = runtime
+                .block_on(
+                    self.send_http
+                        .call(method, operation, |request| request.multipart(form)),
+                )
+                .and_then(|result| receipt(chat_id, result));
             read_operation.cancel();
             // Drop the HTTP connection tasks as well as the request future.
             // This closes the body receiver before the scope joins the producer.
@@ -809,13 +894,12 @@ impl SendHttp {
         })
     }
 
-    async fn send(
+    async fn call<T: DeserializeOwned>(
         &self,
         method: Method,
-        chat_id: ChatId,
         operation: &Operation,
         configure: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
-    ) -> Result<Receipt, Error> {
+    ) -> Result<T, Error> {
         // Pooling is disabled, so the connector resolves on this exchange's
         // task before it can send anything to the fixed hostname.
         let resolved = Arc::new(AtomicBool::new(false));
@@ -850,7 +934,7 @@ impl SendHttp {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            receipt(chat_id, decode_response(method, status, &bytes)?)
+            decode_response(method, status, &bytes)
         });
         let interrupted = || {
             if resolved.load(Ordering::Acquire) {
@@ -1371,7 +1455,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn start_test_verifier(client: &Arc<BotClient>) -> DeliveryVerifier {
-        DeliveryVerifier::start_inner(Arc::clone(client), None).unwrap()
+        DeliveryVerifier::start_inner(Arc::clone(client), None, None).unwrap()
     }
 
     #[derive(Clone)]
@@ -1399,6 +1483,31 @@ pub(crate) mod tests {
             self.elapsed
                 .store(elapsed.as_millis().try_into().unwrap(), Ordering::Release);
             client.verification.wake_clock();
+        }
+    }
+
+    pub(crate) fn set_verifier_clock(
+        client: &mut BotClient,
+        clock: impl Fn() -> Instant + Send + Sync + 'static,
+    ) {
+        client.verification = PrivateChatVerification::with_clock(clock);
+    }
+
+    pub(crate) fn verifier_panic_trigger(client: &mut BotClient) -> impl FnOnce() + use<> {
+        let trigger = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail = trigger.clone();
+        let verification = PrivateChatVerification::with_clock(move || {
+            assert!(
+                thread::current().name() != Some("telegram-verification")
+                    || !fail.load(Ordering::Acquire),
+                "injected verifier failure"
+            );
+            Instant::now()
+        });
+        client.verification = verification.clone();
+        move || {
+            trigger.store(true, Ordering::Release);
+            verification.wake_clock();
         }
     }
 
@@ -2369,6 +2478,35 @@ pub(crate) mod tests {
     {
         let (client, _) = mock(|_, _, _| panic!("unexpected blocking dispatch"));
         with_mock_send(client, exchange)
+    }
+
+    pub(crate) fn with_hosted_send<F, Fut>(
+        client: BotClient,
+        exchange: F,
+    ) -> (BotClient, Arc<AtomicUsize>)
+    where
+        F: Fn(reqwest::Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<reqwest::Response, Failure>> + 'static,
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let exchange = Arc::new(exchange);
+        let (client, _) = with_mock_send(client, move |request| {
+            let exchange = exchange.clone();
+            let observed = observed.clone();
+            async move {
+                if request.url().path() == "/botsynthetic/getChat" {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                    let chat =
+                        json!({"ok": true, "result": {"id": body["chat_id"], "type": "private"}});
+                    return Ok(async_response(200, chat.to_string()));
+                }
+                observed.fetch_add(1, Ordering::Relaxed);
+                exchange(request).await
+            }
+        });
+        (client, calls)
     }
 
     pub(crate) fn with_mock_send<F, Fut>(

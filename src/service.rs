@@ -14,6 +14,8 @@ pub mod runtime {
         StartupCancellation,
     };
 
+    pub(crate) use super::archive_runtime::{ADMITTED, STOP};
+
     /// Archive runtime with the original hosted interface by default.
     pub type ArchiveRuntime<H = crate::telegram::runtime::HostedClient> = CheckedArchiveRuntime<H>;
 }
@@ -412,6 +414,7 @@ struct Signals {
     shutdown: AtomicBool,
     startup_pending: AtomicBool,
     coordinator_failed: AtomicBool,
+    failures: Mutex<archive_runtime::Failures>,
     runtime: OnceLock<Thread>,
     checked_admission: Option<StartupAdmission>,
     delivery_stop: Mutex<Option<DeliveryHandle>>,
@@ -516,6 +519,19 @@ impl Signals {
         })
     }
 
+    fn record_failure(&self, error: runtime::RuntimeError) {
+        self.failures.lock().unwrap().record(error);
+        if let Some(runtime) = self.runtime.get() {
+            runtime.unpark();
+        }
+    }
+
+    fn fail_coordinator(&self) {
+        if !self.coordinator_failed.swap(true, Ordering::AcqRel) {
+            self.record_failure(runtime::RuntimeError::WorkerStopped("coordinator"));
+        }
+    }
+
     fn revocation(&self, origin: ControlOrigin) -> Option<&Arc<AtomicBool>> {
         self.requester_revocations
             .iter()
@@ -527,6 +543,7 @@ impl Signals {
             shutdown: AtomicBool::new(false),
             startup_pending: AtomicBool::new(false),
             coordinator_failed: AtomicBool::new(false),
+            failures: Mutex::default(),
             runtime: OnceLock::new(),
             checked_admission: None,
             delivery_stop: Mutex::new(None),
@@ -805,9 +822,22 @@ impl Control {
         }
     }
 
-    fn commit_startup(&self) -> bool {
+    pub(crate) fn record_runtime_failure(&self, error: runtime::RuntimeError) {
+        self.signals.record_failure(error);
+    }
+
+    pub(crate) fn fail_runtime(&self, error: runtime::RuntimeError) {
+        self.record_runtime_failure(error);
+        self.request_shutdown();
+    }
+
+    pub(crate) fn record_cleanup(&self, error: runtime::RuntimeError) {
+        self.signals.failures.lock().unwrap().cleanup(error);
+    }
+
+    fn commit_startup(&self, admit: impl FnOnce() -> bool) -> bool {
         let _fence = self.signals.delivery_stop.lock().unwrap();
-        if self.is_shutting_down() || self.signals.coordinator_failed.load(Ordering::Acquire) {
+        if self.is_shutting_down() || self.signals.failures.lock().unwrap().failed() || !admit() {
             return false;
         }
         self.signals.startup_pending.store(false, Ordering::Release);
@@ -855,7 +885,7 @@ struct CoordinatorExit<'a>(&'a Signals);
 impl Drop for CoordinatorExit<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
-            self.0.coordinator_failed.store(true, Ordering::Release);
+            self.0.fail_coordinator();
         }
         if let Some(runtime) = self.0.runtime.get() {
             runtime.unpark();
@@ -1338,13 +1368,28 @@ struct Coordinator<'a> {
 
 impl Coordinator<'_> {
     fn run(&mut self, initial: Option<MediaEffect>) -> io::Result<()> {
-        self.signals.notify(Notice::Started, 1);
+        let mut announced = self.signals.checked_admission.is_none();
+        if announced {
+            self.signals.notify(Notice::Started, 1);
+        }
         self.check_shutdown();
         if !self.shutting_down {
             self.dispatch(initial);
         }
         loop {
             self.check_shutdown();
+            // The checked route policy is published before delivery opens.
+            if !announced
+                && !self.shutting_down
+                && self
+                    .signals
+                    .checked_admission
+                    .as_ref()
+                    .is_some_and(StartupAdmission::delivery_ready)
+            {
+                self.signals.notify(Notice::Started, 1);
+                announced = true;
+            }
             self.core
                 .set_adapter_availability(if self.signals.available.load(Ordering::Acquire) {
                     AdapterAvailability::Available
