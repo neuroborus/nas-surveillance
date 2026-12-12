@@ -605,9 +605,9 @@ existing notices after reauthorization and reopen.
 `tests/storage.rs` migrates fresh databases and populated v3, v4 and v11
 databases to v12, rejects delivery-only, mixed and future schemas, and checks
 unchanged bytes on v13 refusal and v11 rollback. Reopens preserve legacy
-preview closure timing, intent, history, file claims, active grants, pending
-publications, stable jobs and notices. With a controlled clock, synthetic
-files and fake transport, `tests/storage_delivery.rs` exercises route holds,
+preview timing, intent, history, file claims, grants, publications, jobs and notices.
+Live declaration fixtures cover grant rollback, reopen, closure retry and startup selection.
+With a controlled clock and fake transport, `tests/storage_delivery.rs` exercises route holds,
 notice acknowledgements, expiry and capacity release, preview deletion replay
 with a foreign replacement, and dispatch interruption across reopens. A live
 archive worker remains active while maintenance advances past a failed page

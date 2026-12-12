@@ -1674,6 +1674,8 @@ pub struct MediaStorage {
     writer_retries: Option<Sweep>,
     pending_claims: PendingClaims,
     pending_rollover_stops: BTreeMap<MediaId, i64>,
+    #[cfg(test)]
+    pending_preview_closures: BTreeMap<i64, owned_preview::WindowClosure>,
     recovery_failures: Vec<RecoveryFailure>,
     archive_floor: u64,
     lease_limit: usize,
@@ -2032,6 +2034,8 @@ impl MediaStorage {
             writer_retries: None,
             pending_claims: HashMap::new(),
             pending_rollover_stops: BTreeMap::new(),
+            #[cfg(test)]
+            pending_preview_closures: BTreeMap::new(),
             recovery_failures: Vec::new(),
             archive_floor: config.min_archive_free_bytes,
             lease_limit: settings.delivery().archive_workers as usize + 1,

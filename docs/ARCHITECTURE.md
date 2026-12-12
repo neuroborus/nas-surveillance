@@ -273,12 +273,12 @@ intent in effect and clears the pending operation. One event history or media-op
 request can be pending, with separate capacity for intent commits and backlog
 polling. Shutdown settles the event ticket and discards late results and leases.
 
-Incident creation commits the first part, per-route intents and any explicit
-owned-preview declaration in one transaction. The declaration saves the
-capture epoch, trigger window, clock anchor, ceilings and archive custody even
-at zero grant. Closure fixes expiry. Later parts keep the incident ID. History
-returns up to 100 incidents, and part IDs name `part-<id>.mp4`. Keep the
-archive files and database paired across moves or restores.
+Incident creation commits the first part, route intents and any owned-preview
+declaration together, even at zero grant. It records the capture epoch, trigger
+window, clock anchor, ceilings and custody. Live declarations add generation,
+audio mode and grace. Closure maps capture time to expiry and preserves the first
+expiry and interruption state on retry. Later parts keep the incident ID. History
+returns up to 100 incidents. Keep the database paired with its `part-<id>.mp4` files.
 
 ### Media reservations and publication
 
@@ -358,7 +358,7 @@ The archive supervisor protects the shared workspace before camera or writer
 admission, even in capture-only startup. It registers stop and join handles before
 committing startup against cancellation. At `DeliveryReady`, authorized manual media
 and ready deliveries proceed alongside replay. Replay restores owned-preview placement
-credit outside the mutex and prefers owned declarations over legacy recovery. Blocked
+credit outside the mutex. Live declarations bypass legacy unbound recovery. Blocked
 output keeps its charge and holds. Definitively lost output without recoverable
 custody records `unrecoverable`. Delivery requires verified claims, current routes,
 an unexpired source and bound attempt proof, including after notice dispatch.

@@ -21,6 +21,7 @@ use crate::{
 pub enum PreviewCustody {
     Independent,
     RetainArchivePrefix,
+    Live { generation: u64, audio: bool },
 }
 
 /// The recorder declares this before allocating the first part. The wall-clock
@@ -39,6 +40,32 @@ pub struct OwnedPreviewRequest {
 }
 
 impl OwnedPreviewRequest {
+    #[cfg(test)]
+    fn live(
+        settings: &Settings,
+        epoch: SessionId,
+        generation: u64,
+        trigger_ns: i64,
+        end_ns: i64,
+        clock_ms: i64,
+    ) -> Self {
+        let source_bytes = settings.recording().preview_source_bytes();
+        Self {
+            epoch,
+            trigger_ns,
+            end_ns,
+            clock_ns: trigger_ns,
+            clock_ms,
+            source_bytes,
+            journal_bytes: engine::MAX_JOURNAL_BYTES,
+            output_bytes: source_bytes,
+            custody: PreviewCustody::Live {
+                generation,
+                audio: settings.audio().enabled,
+            },
+        }
+    }
+
     fn engine(self, part: EventPart) -> Request {
         Request {
             part,
@@ -64,13 +91,18 @@ impl OwnedPreviewRequest {
         self,
         tx: &rusqlite::Transaction<'_>,
         part: EventPart,
+        retention_ms: i64,
     ) -> Result<(), MediaError> {
         self.engine(part).validate().map_err(engine_error)?;
+        let live = match self.custody {
+            PreviewCustody::Live { generation, audio } => Some((generation, audio)),
+            _ => None,
+        };
         tx.execute(
             "INSERT INTO owned_preview_requests
              (incident, first_part, epoch, trigger_ns, end_ns, clock_ns, clock_ms,
-              source_limit, journal_limit, output_limit, custody)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              source_limit, journal_limit, output_limit, custody, capture_generation, grace_ms, capture_audio)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 part.incident.0,
                 part.id.0,
@@ -82,7 +114,10 @@ impl OwnedPreviewRequest {
                 self.source_bytes,
                 self.journal_bytes,
                 self.output_bytes,
-                self.custody == PreviewCustody::RetainArchivePrefix,
+                self.custody != PreviewCustody::Independent,
+                live.map(|(generation, _)| generation),
+                live.map(|_| retention_ms),
+                live.map(|(_, audio)| audio),
             ),
         )?;
         Ok(())
@@ -115,6 +150,7 @@ struct Declaration {
     request: OwnedPreviewRequest,
     part: EventPart,
     closed_ns: Option<i64>,
+    grace_ms: Option<i64>,
     input: Option<CheckedInput>,
     source_identity: Option<Vec<u8>>,
     journal_identity: Option<Vec<u8>>,
@@ -157,6 +193,15 @@ pub(super) fn production_minimum(
     u64::try_from(total).map_err(|_| MediaError::Pressure)
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct WindowClosure {
+    epoch: SessionId,
+    end: i64,
+    interrupted: bool,
+    audio: Option<bool>,
+}
+
 impl MediaStorage {
     /// Open with the production floor before opening the database. Ordinary
     /// opens still allow replay and retirement at a reduced spool cap.
@@ -189,7 +234,7 @@ impl MediaStorage {
             request.wall_time(request.trigger_ns)?,
             &self.storage.delivery_routes,
         )?;
-        request.insert(&tx, part)?;
+        request.insert(&tx, part, self.retention_ms)?;
         tx.commit()?;
         Ok(part)
     }
@@ -201,6 +246,56 @@ impl MediaStorage {
         epoch: SessionId,
         closed_ns: i64,
     ) -> Result<(), MediaError> {
+        self.close_preview_window(incident, epoch, closed_ns, false, None)
+    }
+
+    #[cfg(test)]
+    fn queue_preview_closure(
+        &mut self,
+        incident: IncidentId,
+        epoch: SessionId,
+        end: i64,
+        interrupted: bool,
+        audio: Option<bool>,
+    ) {
+        self.pending_preview_closures
+            .entry(incident.0)
+            .or_insert(WindowClosure {
+                epoch,
+                end,
+                interrupted,
+                audio,
+            });
+    }
+
+    #[cfg(test)]
+    fn persist_next_preview_closure(&mut self) -> Result<bool, MediaError> {
+        if let Some((&incident, &closure)) = self.pending_preview_closures.first_key_value() {
+            self.close_preview_window(
+                IncidentId(incident),
+                closure.epoch,
+                closure.end,
+                closure.interrupted,
+                closure.audio,
+            )?;
+            self.pending_preview_closures.remove(&incident);
+        }
+        Ok(self.has_pending_preview_closures())
+    }
+
+    #[cfg(test)]
+    fn has_pending_preview_closures(&self) -> bool {
+        !self.pending_preview_closures.is_empty()
+    }
+
+    fn close_preview_window(
+        &mut self,
+        incident: IncidentId,
+        epoch: SessionId,
+        closed_ns: i64,
+        interrupted: bool,
+        audio_at_close: Option<bool>,
+    ) -> Result<(), MediaError> {
         let declaration = self.preview_declaration(incident)?;
         if epoch != declaration.request.epoch || closed_ns < declaration.request.trigger_ns {
             return Err(MediaError::Unavailable);
@@ -208,12 +303,20 @@ impl MediaStorage {
         let expires_ms = declaration
             .request
             .wall_time(closed_ns)?
-            .checked_add(self.retention_ms)
+            .checked_add(declaration.grace_ms.unwrap_or(self.retention_ms))
             .ok_or(MediaError::Unavailable)?;
         let updated = self.storage.db.execute(
-            "UPDATE owned_preview_requests SET closed_ns = ?2, expires_ms = coalesce(expires_ms, ?3)
-             WHERE incident = ?1 AND (closed_ns IS NULL OR closed_ns = ?2)",
-            (incident.0, closed_ns, expires_ms),
+            "UPDATE owned_preview_requests
+             SET closed_ns = ?2, expires_ms = coalesce(expires_ms, ?3), interrupted = ?4,
+                 audio_at_close = coalesce(audio_at_close, ?5)
+             WHERE incident = ?1 AND (closed_ns IS NULL OR (closed_ns = ?2 AND interrupted = ?4))",
+            (
+                incident.0,
+                closed_ns,
+                expires_ms,
+                interrupted,
+                audio_at_close,
+            ),
         )?;
         if updated != 1 {
             return Err(MediaError::Unavailable);
@@ -236,7 +339,7 @@ impl MediaStorage {
                 "SELECT first_part, epoch, trigger_ns, end_ns, clock_ns, clock_ms, source_limit,
                     journal_limit, output_limit, custody, closed_ns, input_digest, input_source_end,
                     input_journal_start, input_journal_end, input_end_ns, input_interrupted,
-                    input_source_identity, input_journal_identity
+                    input_source_identity, input_journal_identity, capture_generation, grace_ms, capture_audio
              FROM owned_preview_requests WHERE incident = ?",
                 [incident.0],
                 |row| {
@@ -260,7 +363,12 @@ impl MediaStorage {
                             source_bytes: row.get(6)?,
                             journal_bytes: row.get(7)?,
                             output_bytes: row.get(8)?,
-                            custody: if row.get(9)? {
+                            custody: if let Some(generation) = row.get(19)? {
+                                PreviewCustody::Live {
+                                    generation,
+                                    audio: row.get(21)?,
+                                }
+                            } else if row.get(9)? {
                                 PreviewCustody::RetainArchivePrefix
                             } else {
                                 PreviewCustody::Independent
@@ -271,6 +379,7 @@ impl MediaStorage {
                             incident,
                         },
                         closed_ns: row.get(10)?,
+                        grace_ms: row.get(20)?,
                         input,
                         source_identity: row.get(17)?,
                         journal_identity: row.get(18)?,
@@ -477,6 +586,9 @@ impl Owner<'_> {
                 store.observe_identity,
             ))
         })?;
+        if matches!(declaration.request.custody, PreviewCustody::Live { .. }) {
+            return Err(MediaError::Unavailable);
+        }
         if let Some((id, phase)) = &allocation
             && phase == "ready"
         {
@@ -1545,6 +1657,332 @@ pub(super) mod tests {
             output_bytes: 4096,
             custody: PreviewCustody::Independent,
         }
+    }
+
+    #[test]
+    fn live_preview_v12_preserves_v11_obligations_and_saves_grace() {
+        use crate::storage::{APPLICATION_ID, MIGRATIONS};
+
+        let fixture = Fixture::new();
+        let routes = "delivery_routes = [2001, 2002]";
+        let settings = fixture.settings(routes);
+        Storage::provision_state(&settings).unwrap();
+        let db = Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+        db.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        db.pragma_update(None, "user_version", 11).unwrap();
+        for migration in &MIGRATIONS[..11] {
+            db.execute_batch(migration).unwrap();
+        }
+        db.execute_batch(
+            "UPDATE intent SET armed = 1;
+             INSERT INTO incidents VALUES (13, 1), (14, 2);
+             INSERT INTO event_parts VALUES (17, 13), (18, 14);
+             INSERT INTO owned_preview_requests(incident, first_part, epoch, trigger_ns,
+                 end_ns, clock_ns, clock_ms, source_limit, journal_limit, output_limit, custody,
+                 closed_ns, expires_ms, terminal)
+             VALUES (13, 17, 7, 1, 5000000001, 1, 1, 4096, 4096, 4096, 1, 5000000001, 100000, 0),
+                    (14, 18, 7, 1, 5000000001, 1, 1, 4096, 4096, 4096, 0, 5000000001, 100000, 1);
+             INSERT INTO preview_intents(incident, route) VALUES (13, 2001), (13, 2002);
+             INSERT INTO preview_intents(incident, route, failure)
+             VALUES (14, 2001, 'unrecoverable');",
+        )
+        .unwrap();
+        let directory = fixture.0.join("spool");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let path = directory.join("preview-20.mp4");
+        fs::write(&path, b"clip").unwrap();
+        let file = File::open(&path).unwrap();
+        file.sync_all().unwrap();
+        let claim = observe_identity(&file, &file.metadata().unwrap())
+            .unwrap()
+            .encode()
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO incidents VALUES (15, 3);
+             INSERT INTO event_parts VALUES (19, 15);
+             INSERT INTO owned_preview_requests(incident, first_part, epoch, trigger_ns,
+                 end_ns, clock_ns, clock_ms, source_limit, journal_limit, output_limit, custody,
+                 closed_ns, expires_ms, custody_acquired)
+             VALUES (15, 19, 7, 1, 5000000001, 1, 1, 4096, 4096, 4096, 0, 5000000001, 100000, 1);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO media(id, spool_incident, phase, source_bytes, closed_ms, automatic_preview,
+                               owned_preview, preview_final_bytes, preview_final_identity,
+                               preview_final_digest, preview_final_generation, output_generation)
+             VALUES (20, 15, 'ready', 4, 3, 1, 1, 4, ?, ?, 1, 1)",
+            (claim.as_slice(), Sha256::digest(b"clip").as_slice()),
+        ).unwrap();
+        db.execute_batch(
+            "INSERT INTO media_jobs(id, media, media_key, incident_key, route, kind)
+             VALUES (21, 20, 20, 15, 2001, 'preview');
+             INSERT INTO preview_intents(incident, route, job) VALUES (15, 2001, 21);",
+        )
+        .unwrap();
+        let mut store = MediaStorage::open(&settings).unwrap();
+        assert_eq!(
+            store.storage.restore_intent().unwrap(),
+            crate::orchestrator::DesiredState::Armed
+        );
+        let epoch = SessionId::restore(9);
+        let request = OwnedPreviewRequest::live(&settings, epoch, 23, 100, 5_000_000_100, 500);
+        let part = store.start_owned_preview_incident(request).unwrap();
+        let saved_grace = store.retention_ms;
+        drop(store);
+        let changed = Settings::parse(
+            &fixture
+                .settings_text(routes)
+                .replace("retention_days = 30", "retention_days = 2"),
+        )
+        .unwrap();
+        let mut store = MediaStorage::open(&changed).unwrap();
+        store
+            .close_preview_window(part.incident, epoch, request.end_ns, false, None)
+            .unwrap();
+        let live = store.preview_declaration(part.incident).unwrap();
+        assert_eq!(live.request, request);
+        assert_eq!(live.grace_ms, Some(saved_grace));
+        assert_eq!(
+            db.query_row(
+                "SELECT expires_ms FROM owned_preview_requests WHERE incident = ?",
+                [part.incident.0],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            5_500 + saved_grace,
+        );
+        assert_eq!(
+            store.owned_allocation(IncidentId(15)).unwrap(),
+            Some((MediaId(20), "ready".into()))
+        );
+        assert_eq!(
+            store.jobs_after_at(MediaId(20), None, 4, true).unwrap(),
+            [(MediaJobId(21), RouteId(2001))]
+        );
+        assert_eq!(
+            db.query_row(USED_BYTES, [true], |row| row.get::<_, u64>(0))
+                .unwrap(),
+            4
+        );
+        assert_eq!(fs::read(path).unwrap(), b"clip");
+        let legacy = store.preview_declaration(IncidentId(13)).unwrap();
+        assert_eq!(legacy.grace_ms, None);
+        assert_eq!(legacy.request.custody, PreviewCustody::RetainArchivePrefix);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM preview_intents WHERE incident = 13",
+                [],
+                |row| row.get::<_, u64>(0)
+            )
+            .unwrap(),
+            2,
+        );
+        assert!(db.query_row(
+            "SELECT terminal AND expires_ms = 100000 FROM owned_preview_requests WHERE incident = 14",
+            [], |row| row.get::<_, bool>(0),
+        ).unwrap());
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            12
+        );
+    }
+
+    #[test]
+    fn live_preview_recording_registration_rolls_back_with_the_first_grant() {
+        let fixture = Fixture::new();
+        let store = fixture.open();
+        let request = OwnedPreviewRequest {
+            custody: PreviewCustody::Live {
+                generation: 0,
+                audio: false,
+            },
+            ..request()
+        };
+        store
+            .storage
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_grant BEFORE INSERT ON media
+                 BEGIN SELECT raise(ABORT, 'fixture interruption'); END;",
+            )
+            .unwrap();
+        let limits = RecordingLimits {
+            source: 4096,
+            output: 4096,
+            journal_fragments: 4096,
+            journal_terminal: 256,
+        };
+        let start = RecordingStart::OwnedPreview(request);
+        let store = Mutex::new(store);
+        let reserve = || MediaProducer::new(&store).reserve_handoff(start, limits, 10_138);
+        assert!(reserve().is_err());
+        {
+            let store = store.lock().unwrap();
+            for table in [
+                "incidents",
+                "event_parts",
+                "preview_intents",
+                "owned_preview_requests",
+                "media",
+            ] {
+                let count: u64 = store
+                    .storage
+                    .db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0, "{table}");
+            }
+            store
+                .storage
+                .db
+                .execute_batch("DROP TRIGGER reject_grant")
+                .unwrap();
+        }
+        let allocation = reserve().unwrap();
+        drop(store);
+
+        let store = fixture.open();
+        let declaration = store.preview_declaration(allocation.part.incident).unwrap();
+        assert_eq!(declaration.part, allocation.part);
+        assert_eq!(declaration.request, request);
+        let (triggered_at, routes) = store
+            .storage
+            .db
+            .query_row(
+                "SELECT triggered_at_ms, (SELECT count(*) FROM preview_intents WHERE incident = ?1)
+                 FROM incidents WHERE id = ?1",
+                [allocation.part.incident.0],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!((triggered_at, routes), (10_137, 2));
+    }
+
+    #[test]
+    fn live_preview_closure_retry_preserves_the_first_close_and_bypasses_legacy_recovery() {
+        let fixture = Fixture::new();
+        let routes = "delivery_routes = [2001, 2002]";
+        let mut store = fixture.open();
+        let live = OwnedPreviewRequest {
+            custody: PreviewCustody::Live {
+                generation: 23,
+                audio: true,
+            },
+            ..request()
+        };
+        let part = store.start_owned_preview_incident(live).unwrap();
+        let incident = part.incident;
+        let end = live.end_ns - 1_000_000_000;
+        let expires_ms = 14_137 + store.retention_ms;
+        assert_eq!(
+            store.close_preview_window(incident, SessionId::restore(8), end, true, Some(false)),
+            Err(MediaError::Unavailable)
+        );
+        assert_eq!(
+            store.close_preview_window(incident, epoch(), live.trigger_ns - 1, true, None),
+            Err(MediaError::Unavailable)
+        );
+        store
+            .storage
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_close BEFORE UPDATE OF closed_ns ON owned_preview_requests
+                 BEGIN SELECT raise(ABORT, 'fixture interruption'); END;",
+            )
+            .unwrap();
+        store.queue_preview_closure(incident, epoch(), end, true, Some(false));
+        assert!(store.persist_next_preview_closure().is_err());
+        assert!(store.has_pending_preview_closures());
+        assert_eq!(store.preview_declaration(incident).unwrap().closed_ns, None);
+        store.queue_preview_closure(incident, epoch(), live.end_ns, false, Some(true));
+        store
+            .storage
+            .db
+            .execute_batch("DROP TRIGGER reject_close")
+            .unwrap();
+        assert!(!store.persist_next_preview_closure().unwrap());
+        drop(store);
+
+        let changed = Settings::parse(
+            &fixture
+                .settings_text(routes)
+                .replace("retention_days = 30", "retention_days = 2"),
+        )
+        .unwrap();
+        let mut store = MediaStorage::open(&changed).unwrap();
+        store
+            .close_preview_window(incident, epoch(), end, true, Some(true))
+            .unwrap();
+        for (closed_ns, interrupted) in [(end, false), (live.end_ns, true)] {
+            assert_eq!(
+                store.close_preview_window(incident, epoch(), closed_ns, interrupted, None),
+                Err(MediaError::Unavailable)
+            );
+        }
+        let saved: (i64, i64, bool, bool) = store
+            .storage
+            .db
+            .query_row(
+                "SELECT closed_ns, expires_ms, interrupted, audio_at_close
+                 FROM owned_preview_requests WHERE incident = ?",
+                [incident.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, (end, expires_ms, true, false));
+
+        // The legacy producer terminalizes closed empty input. A live declaration
+        // must never reach that path.
+        let path = fixture.0.join("empty");
+        fs::write(&path, []).unwrap();
+        let empty = File::open(path).unwrap();
+        let store = Mutex::new(store);
+        assert_eq!(
+            MediaProducer::new(&store).produce_owned_preview(
+                incident,
+                Some(OwnedPreviewInput {
+                    request: live.engine(part),
+                    source: &empty,
+                    journal: &empty,
+                    source_end: 0,
+                    journal_records: 0..0,
+                    coverage_end_ns: end,
+                    interrupted: true,
+                }),
+                14_137,
+                Instant::now() + Duration::from_secs(2),
+                &AtomicBool::new(false),
+            ),
+            Err(MediaError::Unavailable)
+        );
+        let mut store = store.into_inner().unwrap();
+        store.eligible_owned_preview(incident, 14_137).unwrap();
+        let legacy = store.start_owned_preview_incident(request()).unwrap();
+        store
+            .close_owned_preview(legacy.incident, epoch(), end)
+            .unwrap();
+        store
+            .reconcile_preview_intents_at(PreviewClock::new(expires_ms), |_, _| {
+                panic!("owned declarations never reach the legacy callback")
+            })
+            .unwrap();
+        let pending: Vec<i64> = store
+            .storage
+            .db
+            .prepare("SELECT incident FROM pending_preview_intents ORDER BY incident")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(pending, [incident.0, incident.0]);
     }
 
     fn assert_fenced(store: &mut MediaStorage, part: EventPart) {

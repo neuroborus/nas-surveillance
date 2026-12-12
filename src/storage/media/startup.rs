@@ -513,7 +513,8 @@ impl MediaStorage {
             .storage
             .db
             .prepare_cached(
-                "SELECT m.id, m.phase, r.incident IS NOT NULL FROM (SELECT ?1 AS incident) i
+                "SELECT m.id, m.phase, r.incident IS NOT NULL, r.capture_generation IS NOT NULL
+             FROM (SELECT ?1 AS incident) i
              LEFT JOIN media m ON m.spool_incident = i.incident AND m.automatic_preview = 1
              LEFT JOIN owned_preview_requests r ON r.incident = i.incident
              WHERE EXISTS (SELECT 1 FROM pending_preview_intents p WHERE p.incident = i.incident)",
@@ -523,10 +524,11 @@ impl MediaStorage {
                     row.get::<_, Option<i64>>(0)?.map(MediaId),
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             })
             .optional()?;
-        let Some((id, phase, owned)) = pending else {
+        let Some((id, phase, owned, live)) = pending else {
             return Ok(PreviewSelection::Skip);
         };
         if owned {
@@ -535,6 +537,7 @@ impl MediaStorage {
                     return Ok(PreviewSelection::OwnedPublication(id));
                 }
                 (_, Some("ready")) => {}
+                _ if live => return Ok(PreviewSelection::Skip),
                 _ => return Ok(PreviewSelection::OwnedUnbound),
             }
         }

@@ -616,7 +616,7 @@ impl MediaStorage {
                     request.wall_time(request.trigger_ns)?,
                     &self.storage.delivery_routes,
                 )?;
-                request.insert(&tx, part)?;
+                request.insert(&tx, part, self.retention_ms)?;
                 part
             }
             RecordingStart::Successor(incident) => insert_part(&tx, incident)?,
