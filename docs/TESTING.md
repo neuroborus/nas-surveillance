@@ -343,10 +343,18 @@ writeback check. The lock prevents recording the sync error. The pending
 check still blocks publication after unlocking and reopening. Retirement
 remains available.
 A separate-pool fixture holds the spool lock while writing to the archive.
-Cap and headroom refusal preserve the original and the
-prior grant. Capacity recovery permits growth. Publication tests interrupt
-after durable intent on either side of archive installation and verify the
-recorded time, destination identities and denial of revoked routes on restart.
+The shared-producer fixtures stall descriptor work during growth, publication
+and retirement and block growth on the pool lock. The accepted standalone
+patch reported unrelated automatic dispatch and receipt settlement during
+each stall. The descriptor fixture also checked that competing operations against
+the same media ID were refused, and that growth kept an older writer's lease.
+A competing-growth fixture verified the archive cap again before persisting
+the grant, returned the refused pool reservation once, and reused the saved
+claims for the same media ID after reopening. Cap and headroom refusal
+preserve the original and the prior grant. Capacity recovery permits growth.
+Publication fixtures interrupt after durable intent, after installation and
+after staging cleanup. On reopen they verify the recorded time, destination
+identities and denial of revoked routes.
 They also verify a foreign destination name survives restart, its failed
 publication remains retryable, and unrelated grants and jobs remain available.
 Synthetic identity inputs exercise pool and subvolume boundaries and reopen
@@ -357,6 +365,43 @@ An interrupted spool retirement fixture verifies that replay releases the
 reservation and preserves a foreign replacement.
 
 ### Archive and durable delivery
+
+The pending-claim retirement fixture verifies that the descriptor stays open
+after the owner unlocks and that the per-media fence stays live through cleanup.
+
+The accepted standalone patch reported seventeen passing focused recording
+grant tests. Its populated v7 migration and reopen preserved armed intent,
+legacy file claims, writer ceilings, publication replay and preview-held route
+obligations.
+Generated fixtures covered shared and separate pool saturation with preview
+and transfer reservations, concurrent successors, retention before
+admission, and refusal without extra incidents or deletion of unexpired
+originals. They exercised cancellation between claims, short journal writes
+with a reserved terminal record, checkpoint sync failure, foreign aliases and
+unverified files. They reopened on both sides of grant persistence and
+publication installation, and verified that repeated cleanup released the
+grant once. The reopen fixtures verified that checkpointed prefixes remain
+protected, a partial output rewrite invalidates its saved generation, and
+verified staging earns exact-fit credit before the writer reopens. A written
+transfer earned credit during preparation and after attachment, while new
+reservations preserved legacy rewrite headroom. Exact-fit admission stayed
+available during a stalled publication before and after restart. A pending
+retirement with a persistent unlink failure also retained exact-fit credit
+across restart and released its grant once cleanup succeeded. A shorter
+rebuild published only its new bytes. Concurrent admission stayed blocked
+until closing descriptors were released after publication or retirement.
+The collision fixture verified that abandoning a part prunes empty history
+and preserves live preview work.
+
+On the assembled preflight successor with the v8 import, focused offline
+development runs with Rust 1.100.1 passed 18 owned-grant, 30 media-storage,
+29 scheduler and one competing-growth unit test, plus 11 storage, six
+storage/delivery and eight preflight integration tests. These runs used
+workspace-local temporary files. The Native workspace gate for the v8
+integration passed repository validation, formatting, Clippy, Rustdoc and
+238 tests, including populated v7 migration and stalled-I/O receipt settlement.
+Deployment-identity mount acceptance remains assigned to the supervising
+operator.
 
 Automatic delivery readiness fixtures migrate a populated v3 database and
 verify intent, history, file claims, accounting, job identities and terminal

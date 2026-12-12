@@ -1,5 +1,5 @@
 use super::{
-    BATCH, FileIo, GrantRelease, Media, MediaError, MediaId, MediaJobId, MediaStorage,
+    BATCH, FileCleanup, FileTransition, MediaError, MediaId, MediaJobId, MediaStorage,
     RecoveryTransition, retention::RetirementPage, wall_time_ms,
 };
 use crate::{
@@ -65,18 +65,6 @@ pub(crate) enum FileCandidate {
     Publication(MediaId),
     Preview(MediaId, String),
     Retirement(MediaId, bool),
-}
-
-pub(crate) struct MaintenanceFile {
-    media: Media,
-    transition: RecoveryTransition,
-    io: FileIo,
-}
-
-impl MaintenanceFile {
-    pub(crate) fn run(&self) -> Result<u64, MediaError> {
-        self.io.run(&self.media, self.transition)
-    }
 }
 
 impl MediaStorage {
@@ -386,12 +374,16 @@ impl MediaStorage {
         &mut self,
         candidate: FileCandidate,
         now: i64,
-    ) -> Option<MaintenanceFile> {
+    ) -> Option<FileTransition> {
         let (id, transition, selected) = match candidate {
             FileCandidate::Publication(id) => (
                 id,
                 RecoveryTransition::Publication,
-                self.get(id, "publishing").map(Some),
+                self.require_idle_writer(id)
+                    .and_then(|()| self.get(id, "publishing"))
+                    .map(|media| {
+                        self.select_file_transition(media, RecoveryTransition::Publication)
+                    }),
             ),
             FileCandidate::Preview(id, phase) => {
                 let transition = if phase == "ready" {
@@ -399,36 +391,23 @@ impl MediaStorage {
                 } else {
                     RecoveryTransition::Retirement
                 };
-                (id, transition, self.select_preview_cleanup(id, &phase))
+                (
+                    id,
+                    transition,
+                    self.select_preview_cleanup(id, &phase)
+                        .and_then(|media| media.ok_or(MediaError::Unavailable))
+                        .map(|media| self.select_file_transition(media, transition)),
+                )
             }
-            FileCandidate::Retirement(id, select) => {
-                let selected = if self.is_leased(id) {
-                    Ok(None)
-                } else if select {
-                    self.select_retirement(id, now).and_then(|selected| {
-                        if selected {
-                            self.get(id, "deleting").map(Some)
-                        } else {
-                            Ok(None)
-                        }
-                    })
-                } else {
-                    self.get(id, "deleting").map(Some)
-                };
-                (id, RecoveryTransition::Retirement, selected)
-            }
+            FileCandidate::Retirement(id, start) => (
+                id,
+                RecoveryTransition::Retirement,
+                self.select_retirement_file(id, now, start),
+            ),
         };
         match selected {
-            Ok(Some(media)) => {
-                let io = self.file_io(&media);
-                self.maintenance_file = Some(id);
-                Some(MaintenanceFile {
-                    media,
-                    transition,
-                    io,
-                })
-            }
-            Ok(None) | Err(MediaError::Unavailable) => None,
+            Ok(file) => Some(file),
+            Err(MediaError::Unavailable) => None,
             Err(error) => {
                 self.record_recovery_failure(id, transition, error);
                 None
@@ -436,22 +415,18 @@ impl MediaStorage {
         }
     }
 
-    pub(crate) fn finish_maintenance_file(
+    pub(crate) fn finish_maintenance_file<'a>(
         &mut self,
-        file: MaintenanceFile,
+        file: &'a FileTransition,
         result: Result<u64, MediaError>,
-    ) -> Option<GrantRelease> {
-        self.maintenance_file = None;
-        let result =
-            result.and_then(|size| self.commit_file_transition(&file.media, file.transition, size));
-        if let Err(error) = result {
-            self.record_recovery_failure(file.media.id, file.transition, error);
-            return None;
+    ) -> Option<FileCleanup<'a>> {
+        match result.and_then(|size| self.finish_file_transition(file, size)) {
+            Ok(cleanup) => Some(cleanup),
+            Err(error) => {
+                self.record_recovery_failure(file.media.id, file.transition, error);
+                None
+            }
         }
-        (file.transition == RecoveryTransition::Publication
-            || (file.transition == RecoveryTransition::Retirement
-                && file.media.closed_ms.is_none()))
-        .then(|| self.grant_release(&file.media))
     }
 
     fn reconcile_intent_page(&mut self) -> Result<bool, MediaError> {

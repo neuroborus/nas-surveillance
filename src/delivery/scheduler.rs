@@ -551,9 +551,9 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
                     let file = lock(&storage)?.prepare_maintenance_file(candidate, now);
                     if let Some(file) = file {
                         let result = file.run();
-                        let grant = lock(&storage)?.finish_maintenance_file(file, result);
-                        if let Some(grant) = grant {
-                            grant.run()?;
+                        let cleanup = lock(&storage)?.finish_maintenance_file(&file, result);
+                        if let Some(cleanup) = cleanup {
+                            cleanup.run()?;
                         }
                     }
                 }

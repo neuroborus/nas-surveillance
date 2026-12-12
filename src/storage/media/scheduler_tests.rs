@@ -1923,6 +1923,7 @@ fn expiry_suppresses_retention_notices_for_revoked_routes_in_every_order() {
 
 #[test]
 fn file_maintenance_rotates_before_publication_replay_drains() {
+    use crate::storage::{MediaError, MediaProducer};
     use std::{fs, os::unix::fs::MetadataExt};
     type PublicationGate = (u64, Sender<()>, Receiver<()>);
     static GATE: Mutex<Option<PublicationGate>> = Mutex::new(None);
@@ -1983,6 +1984,10 @@ fn file_maintenance_rotates_before_publication_replay_drains() {
         started |= wait.try_recv().is_ok();
         started
     });
+    assert_eq!(
+        MediaProducer::new(&harness.store).publish(publications[0], now, &[ROUTE]),
+        Err(MediaError::Unavailable)
+    );
     // The first file page is still blocked while the database-only cursor wraps.
     for _ in 0..4 {
         harness.scheduler.tick().unwrap();
@@ -2012,4 +2017,151 @@ fn file_maintenance_rotates_before_publication_replay_drains() {
         assert!(store.get(last, "publishing").is_ok());
     }
     harness.drive(|store| store.get(last, "ready").is_ok());
+}
+
+#[test]
+fn producer_file_stalls_allow_unrelated_dispatch_and_receipt_settlement() {
+    use crate::storage::{MediaError, MediaProducer};
+    use std::{fs, os::unix::fs::MetadataExt};
+    type Gate = (u64, Sender<()>, Receiver<()>);
+    static GATE: Mutex<Option<Gate>> = Mutex::new(None);
+
+    for operation in ["growth", "publication", "retirement"] {
+        let fixture = Fixture::new();
+        let now = wall_time_ms().unwrap();
+        let settings = fixture.settings("delivery_routes = [2001]");
+        let mut store = MediaStorage::open_with_identity(&settings, |file, metadata| {
+            let gate = {
+                let mut gate = GATE.lock().unwrap();
+                gate.as_ref()
+                    .is_some_and(|(ino, ..)| *ino == metadata.ino())
+                    .then(|| gate.take().unwrap())
+            };
+            if let Some((_, entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.recv_timeout(WATCHDOG).unwrap();
+            }
+            super::observe_identity(file, metadata)
+        })
+        .unwrap();
+
+        let (event, ready) = original(&mut store, now);
+        store.fail_preview(event.incident).unwrap();
+        let job = job_for(&store, ready, ROUTE);
+        let staging = store.begin_spool(None).unwrap();
+        let mut writer = store.grow(staging, 4, 0).unwrap().source;
+        writer.write_all(b"clip").unwrap();
+        // Keep the existing writer during growth to exercise the shared
+        // writer lease. Publication and retirement require it to close.
+        let writer = (operation == "growth").then_some(writer);
+        let media = store.get(staging, "writing").unwrap();
+        let inode = fs::metadata(store.source_path(&media)).unwrap().ino();
+        let (entered, wait) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        *GATE.lock().unwrap() = Some((inode, entered, gate));
+
+        let mut harness = Harness::new(store, now, HashMap::new());
+        let storage = Arc::clone(&harness.store);
+        let worker = thread::spawn(move || {
+            let producer = MediaProducer::new(&storage);
+            match operation {
+                "growth" => {
+                    let grant = producer.grow(staging, 2, 0).unwrap();
+                    assert_eq!(grant.source.limit(), 6);
+                }
+                "publication" => producer.publish(staging, now, &[ROUTE]).unwrap(),
+                "retirement" => producer.retire_at(staging, now).unwrap(),
+                _ => unreachable!(),
+            }
+        });
+        wait.recv_timeout(WATCHDOG).unwrap();
+        let producer = MediaProducer::new(&harness.store);
+        assert_eq!(
+            producer.grow(staging, 0, 0).err(),
+            Some(MediaError::Unavailable)
+        );
+        assert_eq!(
+            producer.publish(staging, now, &[ROUTE]),
+            Err(MediaError::Unavailable)
+        );
+        assert_eq!(
+            producer.retire_at(staging, now),
+            Err(MediaError::Unavailable)
+        );
+        harness.drive(|store| store.delivery_status(job).unwrap().confirmed);
+        assert_eq!(harness.next_send().0.job, job);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+
+        let producer = MediaProducer::new(&harness.store);
+        match operation {
+            "growth" => {
+                assert_eq!(
+                    producer.retire_at(staging, now),
+                    Err(MediaError::Unavailable)
+                );
+                drop(writer);
+                assert_eq!(producer.grow(staging, 0, 0).unwrap().source.limit(), 6);
+                producer.retire_at(staging, now).unwrap();
+            }
+            "publication" => {
+                assert!(harness.store.lock().unwrap().get(staging, "ready").is_ok());
+            }
+            "retirement" => {
+                assert_eq!(
+                    producer.grow(staging, 0, 0).err(),
+                    Some(MediaError::Unavailable)
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn producer_waiting_on_pool_leaves_shared_owner_available() {
+    use crate::storage::MediaProducer;
+
+    let fixture = Fixture::new();
+    let now = wall_time_ms().unwrap();
+    let mut store = fixture.open();
+    let (event, media) = original(&mut store, now);
+    store.fail_preview(event.incident).unwrap();
+    let job = job_for(&store, media, ROUTE);
+    let staging = store.begin_spool(None).unwrap();
+    let space = Arc::clone(&store.spaces[store.writer_budget(super::Volume::Spool).pool]);
+    let pool = space.lock().unwrap();
+
+    let mut harness = Harness::new(store, now, HashMap::new());
+    let storage = Arc::clone(&harness.store);
+    let worker = thread::spawn(move || {
+        assert_eq!(
+            MediaProducer::new(&storage)
+                .grow(staging, 4, 0)
+                .unwrap()
+                .source
+                .limit(),
+            4
+        );
+    });
+
+    let deadline = Instant::now() + WATCHDOG;
+    loop {
+        if harness
+            .store
+            .try_lock()
+            .is_ok_and(|store| store.file_operation_active(staging))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "producer did not release the owner before waiting for the pool"
+        );
+        thread::yield_now();
+    }
+    harness.drive(|store| store.delivery_status(job).unwrap().confirmed);
+    assert!(!worker.is_finished());
+    drop(pool);
+    worker.join().unwrap();
 }

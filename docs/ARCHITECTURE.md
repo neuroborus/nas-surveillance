@@ -257,102 +257,94 @@ if the transport is stalled and no receipt arrives.
 
 ## Durable state and event metadata
 
-The SQLite adapter opens `surveillance.db` under the validated state directory.
-Place state and spool on a user application volume and reserve the HDD volume
-for the archive. Keep the UGOS factory SSD outside these paths. Give the
-service a private, writable state directory with trusted parents. The
-adapter requests mode `0700` for directories it creates and rejects a
-symlink at the final state directory or database path. The supervisor still
-verifies volume placement and access on the target.
+The shared SQLite adapter opens `surveillance.db` in the validated state
+directory. Use a private state directory with trusted parents. The adapter
+requests mode `0700` for directories it creates and rejects final symlinks.
+Use an application volume for state and spool and the HDD for the archive,
+outside the UGOS factory SSD. Target acceptance verifies placement and access.
 
-The adapter links the system SQLite library through rusqlite. The distro
-supplies the library and the service runs without a database server.
-SQLite 3.37 or later is required for strict tables. Foreign
-keys enforce part ownership and full synchronous commits protect acknowledged
-intent. Storage checks the SQLite application ID, version and canonical schema
-before applying migrations to an existing database. The sequence extends
-accounting v3 with retention v4, readiness v5, checkpoints v6 and scheduler v7
-in one transaction.
-Delivery-only and mixed branch schemas fail with a typed incompatibility.
-A fresh database starts disarmed, and an unreadable intent fails startup.
-Short operations have a 100 ms SQLite lock wait, with contention reported for
-the caller to handle.
+The adapter uses the system SQLite library through rusqlite and requires
+SQLite 3.37 for strict tables. Foreign keys enforce part ownership and full
+synchronous commits protect acknowledged intent. Storage verifies the application
+ID, version and canonical schema before migrating. One transaction extends
+accounting v3 through retention v4, readiness v5, delivery checkpoints v6,
+scheduler v7 and recording grants v8. Delivery-only and mixed schemas fail
+with a typed error. Fresh state starts disarmed. An unreadable intent fails
+startup. Short operations wait up to 100 ms for SQLite locks.
 
-The adapter restores committed intent into the existing orchestrator before
-acquisition. A rejected write leaves the previous intent in effect and clears
-the pending operation so an authorized request can retry. The service's
-storage worker owns the synchronous connection and reports the transaction
-result with the original intent write identifier. An admitted history read
-has its own command and report capacity on that worker. One event history
-or media-open request can be pending at a time. Intent commits and backlog
-polling retain their reserved slots. Shutdown settles the pending event
-ticket with a stopped result and discards late worker results, including
-any open file.
+The service restores intent before acquisition. Its storage worker reports
+commits with the original write identifier. Rejection leaves the previous
+intent in effect and clears the pending operation. One event history or media-open
+request can be pending, with separate capacity for intent commits and backlog
+polling. Shutdown settles the event ticket and discards late results and leases.
 
-One transaction assigns a durable incident ID and its initial part ID and
-registers a preview intent for each configured destination. Later parts join
-the same incident. IDs are monotonic within the database and
-history reads return up to 100 rows per call. Each part ID allocates a stable
-`part-<id>.mp4` name relative to the configured archive. Keep the archive and
-its database paired across moves or restores. Media bytes stay on the filesystem.
-[Original publication](#original-publication) reconciles and reclaims
-caller-reserved staging. Production composition still needs to connect
-reservation discovery, metadata and delivery obligations to that worker.
+Incident creation commits the first part and per-route preview intents together.
+Later parts join the same incident. IDs are monotonic within the database and
+history reads return up to 100 incidents. Part IDs determine stable archive
+names `part-<id>.mp4`. Keep the archive files and database paired across moves
+or restores. Production composition will connect these storage transitions to
+the [recording worker](#original-publication).
 
 ### Media reservations and publication
 
-`MediaStorage` opens archive and spool directories with trusted parents and
-requires the service identity to own them, with group and other write access
-disabled. File claims record filesystem identity, inode and creation time.
-On Btrfs, they use the filesystem UUID and subvolume ID so ownership survives
-mount device-number changes. Other Linux filesystems use the kernel filesystem
-ID. Opening a media volume requires birth-time support and, on Btrfs, a
-readable subvolume ID. The optional archive cap and separate spool cap count
-committed bytes and granted bytes. Admission checks available space against
-each full writable ceiling rounded to the file's allocation unit. Existing
-blocks do not offset the ceiling because copy-on-write can allocate new blocks
-for an overwrite. Each writable file also reserves one block of transient
-space for appends to a partial tail. Finalization output can use its transient
-block for a seek-back patch.
-The source and finalization output both count. Btrfs subvolumes in the same
-filesystem share outstanding grants and the archive free-space floor.
-Typed pressure preserves existing grants and unexpired originals.
+`MediaStorage` requires trusted archive and spool parents and service-owned
+directories without group or other write access. Claims record filesystem
+identity, inode and birth time. Btrfs uses UUID and subvolume ID so claims
+survive mount device-number changes. Other Linux filesystems use the kernel
+filesystem ID. Volumes require birth times and readable Btrfs subvolume IDs.
 
-Writers use bounded handles that stay live until individually closed. Writes
-cannot create holes. Partial-tail appends and finalization patches check
-headroom for remaining allocations. A patch that replaces several blocks
-requires extra space beyond the transient block. Source seek-back rewrites
-still check the full grant totals. Storage credits only observed blocks after
-syncing writes. If a file observation fails, that file loses its credit and
-storage records the failure on its reservation in SQLite. Before a sync,
-storage commits a pending check so publication stays blocked if the process
-stops or SQLite cannot record the result. A successful guarded sync clears
-its pending check. Publication rejects a failed or unresolved check and
-syncs the tracked writer descriptors before recording intent. Retiring the
-affected staging allows a new reservation for the same part. A pressure
-refusal leaves the file and its grant intact.
-Each filesystem pool synchronizes its own writes and headroom observations.
-Staging and regular database operations run outside that synchronization.
-A pool uses a separate connection for short writeback check and result
-transactions. The filesystem sync runs between transactions.
-A stopped writer can reopen its saved grant after restart or retire its
-staging. Retirement records the transition before unlinking, and restart
-retries it.
-If creation was interrupted before ownership could be recorded, storage leaves
-the unverified entry in place.
+Eligible retention precedes owned recording admission. Storage reserves a
+writer slot and the complete source, output and journal grant. One transaction
+commits the grant with the incident and its first part and preview intents,
+or with the successor part. Pressure preserves existing grants and unexpired
+originals and leaves no partial incident or successor. Slots stay charged
+through descriptor cleanup and pool settlement. The archive and spool caps
+count committed and granted bytes. Pool charges round each file ceiling to
+its allocation unit and include partial-tail headroom and, for owned recording
+files, a metadata block. Btrfs subvolumes on the same filesystem share pool
+charges and the archive free-space floor. Preview and transfer reservations
+count against their spool pool. Transfers can sync an append-only anonymous
+payload or attach a completed one, keeping its descriptor through cleanup.
+
+Bounded writers forbid holes. Rewrite headroom covers copy-on-write, including
+the conservative legacy source budget and extra blocks for multi-block output
+patches. Guarded sync credits observed allocations. A failed observation
+removes credit and records the failure. Publication requires the original
+guarded sync to commit its successful result. An interrupted check leaves
+the grant ineligible for publication across reopen. The caller can retire
+the staging. Each pool serializes writes and headroom observations and uses
+a separate SQLite connection for short writeback transactions around sync.
+
+`MediaProducer` shares the storage owner with delivery. It selects and commits
+transitions under the owner mutex and releases it for descriptor opens, pool
+waits, sync, install and unlink. Standalone storage and maintenance replay
+reuse these transitions. A per-media fence protects file work through pool
+settlement. Growth can share the writer lease. Publication and retirement
+require closed writers, and retirement respects upload leases.
+
+File setup retries with the saved media ID. Writers open after the directory
+sync and claim commit. Unverified entries survive interrupted creation.
+The journal reserves separate space for fragment and terminal records.
+Checkpointing syncs all staging descriptors before saving protected source
+and journal offsets and an output generation. Output writes and truncation
+invalidate that generation until another checkpoint. Truncation permits a
+shorter rebuild. Reopen verifies claims and restores credit for writing,
+publishing and retiring grants. A stopped writer can reopen or retire its
+grant. Retirement commits before unlink and replays after restart. Abandoned
+owned parts are pruned while surviving preview and delivery work is retained.
+Legacy grants keep their existing contract. Migrated rows have no recording
+checkpoint or publication timing.
+
 The recorder owns format validation and closes its handles before publication.
-Storage syncs the output and records the closure time and accepted destination
-set before linking the final archive name with exclusive creation. It syncs the
-directory, removes staging, then makes the file and jobs ready together.
-Recovery installs the staged file or verifies the already installed file, then
-uses the recorded time and destinations. An entry that fails replay stays
-pending in SQLite. Other entries still recover and the store remains available.
-`MediaStorage::recovery_failures` retains up to 32 recent failures with their
-transitions and errors. `MediaStorage::pending_recovery_after` pages through
-durable publication and staging retirement IDs for live retry, including
-entries whose diagnostics have been evicted. Successful retries clear
-corresponding diagnostics.
-Live handles keep the media owner lock held.
+Storage syncs the output and commits the closure time and accepted destinations
+before linking the archive name without replacement. It syncs the directory,
+removes owned staging and commits ready media and jobs together. Replay installs
+the staged file or verifies the existing link, reusing the accepted IDs and
+times. Failed entries stay pending while other entries recover.
+`MediaStorage::recovery_failures` keeps up to 32 recent failures.
+`MediaStorage::pending_recovery_after` pages durable publication and retirement
+IDs after diagnostics are evicted. Successful retries clear their diagnostics.
+Live handles retain the media owner lock.
 
 ### Automatic delivery readiness
 
@@ -499,10 +491,14 @@ replay settles them.
 One maintenance worker runs file replay and cleanup outside the storage mutex.
 Storage selects work and records or claims its durable transition before the
 worker performs filesystem I/O. It commits metadata after the worker finishes.
-A stalled filesystem operation leaves preview admission and receipt settlement
-available. Database-only turns preserve the next file category, so a long
-publication replay yields to preview and archive cleanup between pages.
-Shutdown joins the maintenance worker.
+Database-only turns preserve the next file category, so a long publication
+replay yields to preview and archive cleanup between pages. Shutdown joins
+the maintenance worker.
+
+The Native workspace gate for the v8 integration covered the producer stalls.
+The fixtures observed dispatch and receipt settlement during file and pool waits.
+[Archive and delivery fixtures](TESTING.md#archive-and-durable-delivery)
+
 Revocation and expiry release the affected preview hold. Terminal previews
 become reclaimable after their last lease releases. The archive retention
 component owns physical archive deletion. Pending producer, failure and

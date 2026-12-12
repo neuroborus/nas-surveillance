@@ -90,24 +90,30 @@ impl MediaStorage {
     /// Retire stopped ordinary staging, an expired original or terminal legacy spool.
     /// Use the same Unix millisecond clock as publication.
     pub fn retire_at(&mut self, id: MediaId, now_ms: i64) -> Result<(), MediaError> {
+        super::producer::Owner::Local(self).retire_at(id, now_ms)
+    }
+
+    pub(super) fn select_retirement_file(
+        &mut self,
+        id: MediaId,
+        now_ms: i64,
+        start: bool,
+    ) -> Result<super::FileTransition, MediaError> {
         self.require_idle_writer(id)?;
         if self.is_leased(id) {
             return Err(MediaError::Unavailable);
         }
-        if !self.select_retirement(id, now_ms)? {
-            let media = self.get(id, "deleting")?;
-            if media.automatic_preview {
-                return Err(MediaError::Unavailable);
-            }
+        if start {
+            self.select_retirement(id, now_ms)?;
         }
-        self.finish_retirement(id)
+        let media = self.get(id, "deleting")?;
+        if media.automatic_preview {
+            return Err(MediaError::Unavailable);
+        }
+        Ok(self.select_file_transition(media, RecoveryTransition::Retirement))
     }
 
-    pub(super) fn select_retirement(
-        &mut self,
-        id: MediaId,
-        now_ms: i64,
-    ) -> Result<bool, MediaError> {
+    fn select_retirement(&mut self, id: MediaId, now_ms: i64) -> Result<(), MediaError> {
         let cutoff = self.delivery_age_cutoff(now_ms);
         let tx = self.storage.db.transaction()?;
         let selected = tx
@@ -147,25 +153,24 @@ impl MediaStorage {
         if selected.is_some() {
             self.writers.remove(&id);
         }
-        Ok(selected.is_some())
-    }
-
-    pub(super) fn finish_retirement(&mut self, id: MediaId) -> Result<(), MediaError> {
-        let media = self.get(id, "deleting")?;
-        let io = self.file_io(&media);
-        io.run(&media, RecoveryTransition::Retirement)?;
-        self.commit_file_transition(&media, RecoveryTransition::Retirement, 0)?;
-        if media.closed_ms.is_none() {
-            self.grant_release(&media).run()?;
-        }
         Ok(())
     }
 
     pub(super) fn commit_retirement(&mut self, media: &super::Media) -> Result<(), MediaError> {
         let tx = self.storage.db.transaction()?;
-        tx.execute("DELETE FROM media WHERE id = ?", [media.id.0])?;
+        let deleted = tx.execute(
+            "DELETE FROM media WHERE id = ? AND phase = 'deleting'",
+            [media.id.0],
+        )?;
+        if deleted != 1 {
+            return Err(MediaError::Unavailable);
+        }
         let mut incident = media.spool_incident;
-        if let Some(part) = media.part.filter(|_| media.closed_ms.is_some()) {
+        let abandoned = media.closed_ms.is_none() && media.journal_bytes() != 0;
+        if let Some(part) = media
+            .part
+            .filter(|_| media.closed_ms.is_some() || abandoned)
+        {
             incident = Some(tx.query_row(
                 "DELETE FROM event_parts WHERE id = ? RETURNING incident_id",
                 [part],
@@ -173,6 +178,16 @@ impl MediaStorage {
             )?);
         }
         if let Some(incident) = incident {
+            if abandoned {
+                tx.execute(
+                    "DELETE FROM preview_intents WHERE incident = ?1
+                       AND job IS NULL AND failure IS NULL AND route_revoked = 0 AND notice_pending = 0
+                       AND NOT EXISTS (SELECT 1 FROM event_parts WHERE incident_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM media WHERE spool_incident = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM media_jobs WHERE incident_key = ?1)",
+                    [incident],
+                )?;
+            }
             tx.execute(
                 "DELETE FROM incidents WHERE id = ?1
                  AND NOT EXISTS (SELECT 1 FROM event_parts WHERE incident_id = ?1)
@@ -224,19 +239,11 @@ impl MediaStorage {
     ) -> Result<bool, MediaError> {
         let (page, more) = self.retirement_candidates(category, now_ms)?;
         for id in page {
-            if self.is_leased(id) || self.maintenance_file == Some(id) {
-                continue;
-            }
-            let result = if matches!(category, RetirementPage::Deleting) {
-                self.finish_retirement(id)
-            } else {
-                self.select_retirement(id, now_ms).and_then(|selected| {
-                    if selected {
-                        self.finish_retirement(id)
-                    } else {
-                        Ok(())
-                    }
-                })
+            let start = !matches!(category, RetirementPage::Deleting);
+            let result = match self.select_retirement_file(id, now_ms, start) {
+                Ok(file) => super::producer::Owner::Local(self).run_file_transition(file),
+                Err(MediaError::Unavailable) => continue,
+                Err(error) => Err(error),
             };
             record_failure(failures, id, result);
         }

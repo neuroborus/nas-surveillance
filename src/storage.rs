@@ -22,8 +22,10 @@ mod media;
 mod preflight;
 pub(crate) use media::{AdmissionPass, FileCandidate, Maintenance, PendingSource};
 pub use media::{
-    ExpiryNotice, MediaError, MediaId, MediaJobId, MediaStorage, MediaWriter, PreviewRecovery,
-    RecoveryFailure, RecoveryTransition, UploadLease, WriteGrant,
+    ExpiryNotice, JournalWriter, MediaError, MediaId, MediaJobId, MediaProducer, MediaStorage,
+    MediaWriter, PreviewRecovery, RecordingAllocation, RecordingCheckpoint, RecordingGrant,
+    RecordingLimits, RecordingStart, RecordingState, RecoveryFailure, RecoveryTransition,
+    TransferReservation, TransferWriter, UploadLease, WriteGrant,
 };
 pub use preflight::{PreflightError, PreflightFailure, StoragePreflight, StorageRole};
 
@@ -55,6 +57,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("storage/delivery_readiness.sql"),
     include_str!("storage/delivery_checkpoints.sql"),
     include_str!("storage/delivery_scheduler.sql"),
+    include_str!("storage/recording_grants.sql"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,19 +227,28 @@ impl Storage {
     /// Allocate the incident, its first part and its preview intents together.
     pub fn start_incident(&mut self, triggered_at_ms: i64) -> Result<EventPart, StorageError> {
         let tx = self.db.transaction()?;
+        let part = Self::insert_incident(&tx, triggered_at_ms, &self.delivery_routes)?;
+        tx.commit()?;
+        Ok(part)
+    }
+
+    fn insert_incident(
+        tx: &rusqlite::Transaction<'_>,
+        triggered_at_ms: i64,
+        routes: &[RouteId],
+    ) -> Result<EventPart, StorageError> {
         tx.execute(
             "INSERT INTO incidents (triggered_at_ms) VALUES (?)",
             [triggered_at_ms],
         )?;
         let incident = IncidentId(tx.last_insert_rowid());
-        let part = insert_part(&tx, incident)?;
-        for route in &self.delivery_routes {
+        let part = insert_part(tx, incident)?;
+        for route in routes {
             tx.execute(
                 "INSERT INTO preview_intents(incident, route) VALUES (?, ?)",
                 (incident.0, route.0 as i64),
             )?;
         }
-        tx.commit()?;
         Ok(part)
     }
 

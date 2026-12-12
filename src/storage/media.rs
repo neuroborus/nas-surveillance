@@ -6,7 +6,7 @@ use crate::{
     delivery::DeliverySignal,
     orchestrator::{ActorId, RouteId},
 };
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row};
 use std::{
     collections::HashMap,
     ffi::CString,
@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -34,6 +34,13 @@ pub use retention::ExpiryNotice;
 use retention::{CleanupCursors, LAST_MEDIA, Sweep};
 mod checkpoints;
 pub(crate) use checkpoints::PendingSource;
+mod producer;
+pub use producer::MediaProducer;
+mod recording_grants;
+pub use recording_grants::{
+    JournalWriter, RecordingAllocation, RecordingCheckpoint, RecordingGrant, RecordingLimits,
+    RecordingStart, RecordingState, TransferReservation, TransferWriter,
+};
 mod scheduler;
 pub(crate) use scheduler::{AdmissionPass, FileCandidate, Maintenance};
 
@@ -128,9 +135,14 @@ pub struct WriteGrant {
 pub struct MediaWriter {
     file: Arc<File>,
     limit: u64,
-    key: (MediaId, bool),
+    key: (MediaId, WriterFile),
     space: Arc<Mutex<WriteSpace>>,
     budget: WriterBudget,
+    exclusive: bool,
+    protected_prefix: u64,
+    invalidate_output: bool,
+    #[cfg(test)]
+    max_write: usize,
     _held: Arc<()>,
     _owner: Arc<File>,
 }
@@ -138,6 +150,29 @@ pub struct MediaWriter {
 impl MediaWriter {
     pub fn limit(&self) -> u64 {
         self.limit
+    }
+
+    /// Shorten an owned output without creating holes or changing its cursor.
+    pub fn truncate(&mut self, length: u64) -> io::Result<()> {
+        if !self.exclusive || self.key.1 != WriterFile::Output {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut space = self.space.lock().map_err(|_| io::ErrorKind::Other)?;
+        let metadata = self.file.metadata()?;
+        if metadata.nlink() != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if length > metadata.len().min(self.limit) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if length == metadata.len() {
+            return Ok(());
+        }
+        invalidate_output(&mut self.invalidate_output, &space.failure_db, self.key.0)?;
+        let tracked = space.files.get_mut(&self.key).ok_or(io::ErrorKind::Other)?;
+        tracked.placed = 0;
+        tracked.dirty = true;
+        self.file.set_len(length)
     }
 
     pub fn sync_all(&self) -> io::Result<()> {
@@ -158,33 +193,41 @@ impl Seek for MediaWriter {
     }
 }
 
-impl Write for MediaWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+impl MediaWriter {
+    fn write_bounded(&mut self, buf: &[u8], limit: u64) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
         let mut space = self.space.lock().map_err(|_| io::ErrorKind::Other)?;
         let mut file = &*self.file;
         let position = file.stream_position()?;
-        if buf.len() as u64 > self.limit.saturating_sub(position) {
+        if buf.len() as u64 > limit.saturating_sub(position) {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        let length = self.file.metadata()?.len();
+        if position < self.protected_prefix {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let metadata = self.file.metadata()?;
+        if self.exclusive && metadata.nlink() != 1 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let length = metadata.len();
         if position > length {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let unit = self.budget.unit;
         // Appending into a partial block can also replace a COW extent.
         if position < rounded(length, unit) {
-            space.settle(self.key.0)?;
-            let needed = if position == length || self.key.1 {
+            space.settle(Some(self.key.0))?;
+            let needed = if position == length || self.key.1 != WriterFile::Source || self.exclusive
+            {
                 let end = position + buf.len() as u64;
                 let replaced = rounded(end.min(length), unit) - position / unit * unit;
                 // The transient block covers one replacement. Any additional
                 // replacements require fresh space beyond all other grants.
                 space.reserved - space.placed() + u128::from(replaced.saturating_sub(unit))
             } else {
-                space.reserved
+                space.reserved - space.owned_placed()
             };
             if !space.fits(&self.budget, needed).map_err(io::Error::other)? {
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
@@ -194,14 +237,23 @@ impl Write for MediaWriter {
             .get(&self.key)
             .is_some_and(|tracked| tracked.failed)
         {
-            space.settle(self.key.0)?;
+            space.settle(Some(self.key.0))?;
         }
+        invalidate_output(&mut self.invalidate_output, &space.failure_db, self.key.0)?;
         space
             .files
             .get_mut(&self.key)
             .ok_or(io::ErrorKind::Other)?
             .dirty = true;
+        #[cfg(test)]
+        let buf = &buf[..buf.len().min(self.max_write)];
         file.write(buf)
+    }
+}
+
+impl Write for MediaWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_bounded(buf, self.limit)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -306,12 +358,24 @@ struct WriterBudget {
     floor: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum WriterFile {
+    Source,
+    Output,
+    Journal,
+}
+
+impl WriterFile {
+    const ALL: [Self; 3] = [Self::Source, Self::Output, Self::Journal];
+}
+
 struct TrackedFile {
     file: Arc<File>,
     unit: u64,
     ceiling: u64,
     placed: u64,
     dirty: bool,
+    owned: bool,
     failed: bool,
     failure: Option<WritebackFailure>,
     #[cfg(test)]
@@ -355,24 +419,38 @@ impl TrackedFile {
         Ok(())
     }
 
-    fn observe_placed(&self) -> io::Result<u64> {
+    fn check_sync(&self) -> io::Result<()> {
         #[cfg(test)]
         if self.fail_sync {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
-        self.file.sync_data()?;
-        let metadata = self.file.metadata()?;
-        let blocks = metadata.blocks().saturating_mul(512) / self.unit;
-        Ok((blocks * self.unit)
-            .min(rounded(metadata.len(), self.unit))
-            .min(self.ceiling))
+        Ok(())
     }
+
+    fn observe_placed(&self) -> io::Result<u64> {
+        self.check_sync()?;
+        self.file.sync_data()?;
+        self.placed_blocks()
+    }
+
+    fn placed_blocks(&self) -> io::Result<u64> {
+        observed_blocks(&self.file, self.unit, self.ceiling)
+    }
+}
+
+fn observed_blocks(file: &File, unit: u64, ceiling: u64) -> io::Result<u64> {
+    let metadata = file.metadata()?;
+    let blocks = metadata.blocks().saturating_mul(512) / unit;
+    Ok((blocks * unit)
+        .min(rounded(metadata.len(), unit))
+        .min(ceiling))
 }
 
 struct WriteSpace {
     failure_db: Connection,
     reserved: u128,
-    files: HashMap<(MediaId, bool), TrackedFile>,
+    transfer_blocks: HashMap<(u64, u64), u64>,
+    files: HashMap<(MediaId, WriterFile), TrackedFile>,
     #[cfg(test)]
     available_override: Option<u64>,
     #[cfg(test)]
@@ -384,6 +462,7 @@ impl WriteSpace {
         Ok(Self {
             failure_db: Storage::open_database(database)?,
             reserved: 0,
+            transfer_blocks: HashMap::new(),
             files: HashMap::new(),
             #[cfg(test)]
             available_override: None,
@@ -392,7 +471,14 @@ impl WriteSpace {
         })
     }
 
-    fn track(&mut self, key: (MediaId, bool), file: &Arc<File>, unit: u64, limit: u64) {
+    fn track(
+        &mut self,
+        key: (MediaId, WriterFile),
+        file: &Arc<File>,
+        unit: u64,
+        limit: u64,
+        owned: bool,
+    ) {
         let ceiling = rounded(limit, unit);
         self.files
             .entry(key)
@@ -402,6 +488,7 @@ impl WriteSpace {
                 ceiling,
                 placed: 0,
                 dirty: true,
+                owned,
                 failed: false,
                 failure: None,
                 #[cfg(test)]
@@ -410,35 +497,40 @@ impl WriteSpace {
             .ceiling = ceiling;
     }
 
-    fn settle(&mut self, current: MediaId) -> io::Result<()> {
-        self.report_pending_failure(current)?;
+    fn settle(&mut self, current: Option<MediaId>) -> io::Result<()> {
+        if let Some(id) = current {
+            self.report_pending_failure(id)?;
+        }
         let mut failure = None;
         for (&(media, _), tracked) in &mut self.files {
             tracked.persist_failure(&self.failure_db, media)?;
-            if !tracked.dirty || (tracked.failed && media != current) {
+            if !tracked.dirty || (tracked.failed && Some(media) != current) {
                 continue;
             }
             let guarded = tracked.failure.is_none();
             if guarded && !begin_writeback_check(&self.failure_db, media)? {
                 tracked.placed = 0;
-                if media == current {
+                if Some(media) == current {
                     failure.get_or_insert_with(writeback_unverified);
                 }
                 continue;
             }
+            tracked.placed = 0;
             match tracked.observe_placed() {
                 Ok(placed) => {
                     if guarded {
                         finish_writeback_check(&self.failure_db, media)?;
                     }
-                    tracked.placed = placed;
+                    if guarded || !tracked.owned {
+                        tracked.placed = placed;
+                    }
                     tracked.dirty = false;
                     tracked.failed = false;
                 }
                 Err(error) => {
-                    tracked.record_failure(&error, media != current);
+                    tracked.record_failure(&error, Some(media) != current);
                     tracked.persist_failure(&self.failure_db, media)?;
-                    if media == current {
+                    if Some(media) == current {
                         failure.get_or_insert(error);
                     }
                 }
@@ -447,7 +539,7 @@ impl WriteSpace {
         failure.map_or(Ok(()), Err)
     }
 
-    fn sync_writer(&mut self, key: (MediaId, bool), file: &File) -> io::Result<()> {
+    fn sync_writer(&mut self, key: (MediaId, WriterFile), file: &File) -> io::Result<()> {
         self.report_pending_failure(key.0)?;
         let tracked = self.files.get_mut(&key).ok_or(io::ErrorKind::Other)?;
         tracked.persist_failure(&self.failure_db, key.0)?;
@@ -455,7 +547,7 @@ impl WriteSpace {
         if guarded && !begin_writeback_check(&self.failure_db, key.0)? {
             return Err(writeback_unverified());
         }
-        if let Err(error) = file.sync_all() {
+        if let Err(error) = tracked.check_sync().and_then(|()| file.sync_all()) {
             tracked.record_failure(&error, false);
             tracked.persist_failure(&self.failure_db, key.0)?;
             return Err(error);
@@ -467,7 +559,7 @@ impl WriteSpace {
     }
 
     fn report_pending_failure(&mut self, id: MediaId) -> io::Result<()> {
-        for key in [(id, false), (id, true)] {
+        for key in WriterFile::ALL.map(|kind| (id, kind)) {
             if let Some(tracked) = self.files.get_mut(&key) {
                 tracked.persist_failure(&self.failure_db, id)?;
                 if let Some(failure) = &mut tracked.failure
@@ -481,56 +573,90 @@ impl WriteSpace {
         Ok(())
     }
 
-    fn sync_for_publication(&mut self, media: &Media, output: &File) -> io::Result<()> {
+    fn sync_staging(&mut self, id: MediaId, files: &[(WriterFile, &File)]) -> io::Result<()> {
         // A later successful sync does not establish that the earlier failed
         // writeback reached disk. Keep the staging ineligible for publication.
-        let keys = [(media.id, false), (media.id, true)];
+        let keys = WriterFile::ALL.map(|kind| (id, kind));
         for key in keys {
             if let Some(tracked) = self.files.get_mut(&key) {
-                tracked.persist_failure(&self.failure_db, media.id)?;
+                tracked.persist_failure(&self.failure_db, id)?;
                 if let Some(failure) = &tracked.failure {
                     return Err(failure.error());
                 }
             }
         }
-        if !begin_writeback_check(&self.failure_db, media.id)? {
+        if !begin_writeback_check(&self.failure_db, id)? {
             return Err(writeback_unverified());
         }
-        let output_key = (media.id, media.part.is_some());
-        for key in keys {
+        let mut observed = [0; WriterFile::ALL.len()];
+        for (key, placed) in keys.into_iter().zip(&mut observed) {
             if let Some(tracked) = self.files.get_mut(&key) {
-                if let Err(error) = tracked.file.sync_all() {
-                    tracked.record_failure(&error, false);
-                    tracked.persist_failure(&self.failure_db, media.id)?;
-                    return Err(error);
-                }
-                tracked.dirty = false;
                 tracked.placed = 0;
+                let result = tracked.check_sync().and_then(|()| tracked.file.sync_all());
+                let result = result.and_then(|()| {
+                    if tracked.owned {
+                        tracked.placed_blocks()
+                    } else {
+                        Ok(0)
+                    }
+                });
+                match result {
+                    Ok(blocks) => *placed = blocks,
+                    Err(error) => {
+                        tracked.record_failure(&error, false);
+                        tracked.persist_failure(&self.failure_db, id)?;
+                        return Err(error);
+                    }
+                }
             }
         }
-        if !self.files.contains_key(&output_key) {
+        for &(kind, file) in files {
+            if self.files.contains_key(&(id, kind)) {
+                continue;
+            }
             #[cfg(test)]
             let result = if let Some(blocker) = &self.publication_sync_blocker {
                 blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
                 Err(writeback_unverified())
             } else {
-                output.sync_all()
+                file.sync_all()
             };
             #[cfg(not(test))]
-            let result = output.sync_all();
+            let result = file.sync_all();
             if let Err(error) = result {
-                persist_writeback_failure(&self.failure_db, media.id)?;
+                persist_writeback_failure(&self.failure_db, id)?;
                 return Err(error);
             }
         }
-        finish_writeback_check(&self.failure_db, media.id)
+        finish_writeback_check(&self.failure_db, id)?;
+        for (key, placed) in keys.into_iter().zip(observed) {
+            if let Some(tracked) = self.files.get_mut(&key) {
+                tracked.dirty = false;
+                tracked.placed = placed;
+            }
+        }
+        Ok(())
+    }
+
+    fn transfer_placed(&self) -> u128 {
+        self.transfer_blocks.values().copied().map(u128::from).sum()
+    }
+
+    fn owned_placed(&self) -> u128 {
+        self.files
+            .values()
+            .filter(|file| file.owned && file.failure.is_none())
+            .map(|file| u128::from(file.placed))
+            .sum::<u128>()
+            + self.transfer_placed()
     }
 
     fn placed(&self) -> u128 {
         self.files
             .values()
             .map(|tracked| u128::from(tracked.placed))
-            .sum()
+            .sum::<u128>()
+            + self.transfer_placed()
     }
 
     fn fits(&self, budget: &WriterBudget, needed: u128) -> Result<bool, MediaError> {
@@ -555,6 +681,21 @@ fn update_writeback(db: &Connection, id: MediaId, sql: &str) -> io::Result<usize
     db.execute(sql, [id.0])
         .map_err(StorageError::from)
         .map_err(io::Error::other)
+}
+
+fn invalidate_output(required: &mut bool, db: &Connection, id: MediaId) -> io::Result<()> {
+    if *required {
+        let changed = update_writeback(
+            db,
+            id,
+            "UPDATE media SET output_dirty = 1 WHERE id = ? AND phase = 'writing'",
+        )?;
+        if changed != 1 {
+            return Err(writeback_unverified());
+        }
+        *required = false;
+    }
+    Ok(())
 }
 
 fn begin_writeback_check(db: &Connection, id: MediaId) -> io::Result<bool> {
@@ -595,6 +736,12 @@ struct Media {
     output_bytes: u64,
     source: Option<Vec<u8>>,
     output: Option<Vec<u8>>,
+    journal: Option<Vec<u8>>,
+    journal_fragment_bytes: u64,
+    journal_terminal_bytes: u64,
+    replay_source_bytes: Option<u64>,
+    replay_journal_bytes: Option<u64>,
+    output_dirty: bool,
     writeback_failed: bool,
     writeback_pending: bool,
     automatic_preview: bool,
@@ -614,7 +761,17 @@ impl Media {
             spool_incident: row.get(8)?,
             closed_ms: row.get(9)?,
             automatic_preview: row.get(10)?,
+            journal: row.get(11)?,
+            journal_fragment_bytes: row.get(12)?,
+            journal_terminal_bytes: row.get(13)?,
+            replay_source_bytes: row.get(14)?,
+            replay_journal_bytes: row.get(15)?,
+            output_dirty: row.get(16)?,
         })
+    }
+
+    fn journal_bytes(&self) -> u64 {
+        self.journal_fragment_bytes + self.journal_terminal_bytes
     }
 
     fn volume(&self) -> Volume {
@@ -626,7 +783,7 @@ impl Media {
     }
 }
 
-const FIELDS: &str = "id, part, source_bytes, output_bytes, source_identity, output_identity, writeback_failed, writeback_pending, spool_incident, closed_ms, automatic_preview";
+const FIELDS: &str = "id, part, source_bytes, output_bytes, source_identity, output_identity, writeback_failed, writeback_pending, spool_incident, closed_ms, automatic_preview, journal_identity, journal_fragment_bytes, journal_terminal_bytes, replay_source_bytes, replay_journal_bytes, output_dirty";
 
 const CLAIM_BYTES: usize = 45;
 
@@ -645,6 +802,7 @@ struct FileIdentity {
 }
 
 type ObserveIdentity = fn(&File, &fs::Metadata) -> Result<FileIdentity, MediaError>;
+type PendingClaims = HashMap<PathBuf, (File, [u8; CLAIM_BYTES])>;
 
 const USED_BYTES: &str = "SELECT bytes FROM media_usage WHERE spool = ?";
 
@@ -662,12 +820,13 @@ pub struct MediaStorage {
     spool: Budget,
     archive_writers: i64,
     writers: HashMap<MediaId, Weak<()>>,
+    closing_writers: Vec<(bool, Weak<()>)>,
     leases: HashMap<MediaJobId, (MediaId, Weak<AtomicBool>)>,
     cleanup: CleanupCursors,
     publication_replay: Sweep,
-    maintenance_file: Option<MediaId>,
+    file_operations: HashMap<MediaId, Weak<()>>,
     preview_sweep: Sweep,
-    pending_claims: HashMap<PathBuf, (File, [u8; CLAIM_BYTES])>,
+    pending_claims: PendingClaims,
     recovery_failures: Vec<RecoveryFailure>,
     archive_floor: u64,
     lease_limit: usize,
@@ -686,6 +845,7 @@ pub struct MediaStorage {
     retention_ms: i64,
     owner: Arc<File>,
     spaces: [Arc<Mutex<WriteSpace>>; 2],
+    transfer_bytes: Arc<AtomicU64>,
     observe_identity: ObserveIdentity,
     #[cfg(test)]
     unlink: fn(&Path) -> io::Result<()>,
@@ -699,6 +859,19 @@ impl MediaStorage {
     fn open_with_identity(
         settings: &Settings,
         observe_identity: ObserveIdentity,
+    ) -> Result<Self, MediaError> {
+        Self::open_with_file_ops(
+            settings,
+            observe_identity,
+            #[cfg(test)]
+            |path| fs::remove_file(path),
+        )
+    }
+
+    fn open_with_file_ops(
+        settings: &Settings,
+        observe_identity: ObserveIdentity,
+        #[cfg(test)] unlink: fn(&Path) -> io::Result<()>,
     ) -> Result<Self, MediaError> {
         let config = settings.storage();
         let storage = Storage::open(settings)?;
@@ -730,10 +903,11 @@ impl MediaStorage {
             spool,
             archive_writers: i64::from(settings.recording().pending_parts),
             writers: HashMap::new(),
+            closing_writers: Vec::new(),
             leases: HashMap::new(),
             cleanup: CleanupCursors::default(),
             publication_replay: Sweep::default(),
-            maintenance_file: None,
+            file_operations: HashMap::new(),
             preview_sweep: Sweep::default(),
             pending_claims: HashMap::new(),
             recovery_failures: Vec::new(),
@@ -757,9 +931,10 @@ impl MediaStorage {
                 Arc::new(Mutex::new(WriteSpace::open(&database)?)),
                 Arc::new(Mutex::new(WriteSpace::open(&database)?)),
             ],
+            transfer_bytes: Arc::new(AtomicU64::new(0)),
             observe_identity,
             #[cfg(test)]
-            unlink: |path| fs::remove_file(path),
+            unlink,
         };
         for (pool, reserved) in store.saved_grants()?.into_iter().enumerate() {
             store.spaces[pool]
@@ -769,6 +944,7 @@ impl MediaStorage {
         }
         store.save_delivery_routes(settings.delivery_routes())?;
         store.recover()?;
+        store.restore_recording_credit()?;
         store.recover_delivery_attempts()?;
         store.sweep_previews()?;
         Ok(store)
@@ -837,21 +1013,8 @@ impl MediaStorage {
         incident: Option<IncidentId>,
         preview: bool,
     ) -> Result<MediaId, MediaError> {
+        self.require_writer_slot(part.is_none())?;
         let db = &self.storage.db;
-        let writers: i64 = db.query_row(
-            "SELECT count(*) FROM media INDEXED BY media_writers
-             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL) AND (part IS NULL) = ?",
-            [part.is_none()],
-            |row| row.get(0),
-        )?;
-        let limit = if part.is_some() {
-            self.archive_writers
-        } else {
-            MAX_SPOOL_WRITERS
-        };
-        if writers >= limit {
-            return Err(MediaError::Pressure);
-        }
         let inserted = db.execute(
             "INSERT INTO media(part, spool_incident, phase, automatic_preview)
              SELECT ?1, ?2, 'writing', ?3 WHERE NOT ?3 OR (
@@ -866,6 +1029,29 @@ impl MediaStorage {
             return Err(MediaError::Unavailable);
         }
         Ok(MediaId(db.last_insert_rowid()))
+    }
+
+    fn require_writer_slot(&self, spool: bool) -> Result<(), MediaError> {
+        let writers: i64 = self.storage.db.query_row(
+            "SELECT count(*) FROM media INDEXED BY media_writers
+             WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL) AND (part IS NULL) = ?",
+            [spool],
+            |row| row.get(0),
+        )?;
+        let limit = if !spool {
+            self.archive_writers
+        } else {
+            MAX_SPOOL_WRITERS
+        };
+        let closing = self
+            .closing_writers
+            .iter()
+            .filter(|(on_spool, slot)| *on_spool == spool && slot.strong_count() != 0)
+            .count() as i64;
+        if writers + closing >= limit {
+            return Err(MediaError::Pressure);
+        }
+        Ok(())
     }
 
     /// Record a producer failure before publication is accepted. Recovery
@@ -905,7 +1091,7 @@ impl MediaStorage {
             }
             for (incident, media, ready) in pending {
                 cursor = incident.0;
-                if media.is_some_and(|id| self.maintenance_file == Some(id)) {
+                if media.is_some_and(|id| self.file_operation_active(id)) {
                     continue;
                 }
                 if let Some(id) = media.filter(|_| ready) {
@@ -976,113 +1162,7 @@ impl MediaStorage {
         source: u64,
         output: u64,
     ) -> Result<WriteGrant, MediaError> {
-        const STEP: u64 = 64 * 1024 * 1024;
-        let media = self.get(id, "writing")?;
-        if source > STEP || output > STEP {
-            return Err(MediaError::Unavailable);
-        }
-        let source_bytes = media.source_bytes + source;
-        let output_bytes = media.output_bytes + output;
-        if source_bytes == 0
-            || (media.part.is_none() != (output_bytes == 0))
-            || source_bytes.saturating_add(output_bytes) > i64::MAX as u64
-        {
-            return Err(MediaError::Unavailable);
-        }
-        let volume = media.volume();
-        let budget = self.writer_budget(volume);
-        let shared_space = Arc::clone(&self.spaces[budget.pool]);
-        let extra = grant_blocks(source_bytes, output_bytes, budget.unit)
-            - grant_blocks(media.source_bytes, media.output_bytes, budget.unit);
-        if source != 0 || output != 0 {
-            let used: u64 =
-                self.storage
-                    .db
-                    .query_row(USED_BYTES, [volume == Volume::Spool], |row| row.get(0))?;
-            if used.saturating_add(source + output)
-                > self.budget(volume).cap.unwrap_or(i64::MAX as u64)
-            {
-                return Err(MediaError::Pressure);
-            }
-            let mut space = shared_space.lock().map_err(|_| MediaError::File)?;
-            space.settle(id)?;
-            if !space.fits(&budget, space.reserved + extra)? {
-                return Err(MediaError::Pressure);
-            }
-            // Protect the admitted bytes while opening staging and persisting
-            // the grant outside the pool lock.
-            space.reserved += extra;
-        }
-
-        let files = self.open_granted_files(&media, source_bytes, output_bytes);
-        let mut space = shared_space.lock().map_err(|_| MediaError::File)?;
-        let (source_file, output_file) = match files {
-            Ok(files) => files,
-            Err(error) => {
-                space.reserved -= extra;
-                return Err(error);
-            }
-        };
-        let held = self
-            .writers
-            .get(&id)
-            .and_then(Weak::upgrade)
-            .unwrap_or_default();
-        self.writers.insert(id, Arc::downgrade(&held));
-        let mut writer = |file, limit, output| {
-            let key = (id, output);
-            let file = Arc::new(file);
-            space.track(key, &file, budget.unit, limit);
-            MediaWriter {
-                file,
-                limit,
-                key,
-                space: Arc::clone(&shared_space),
-                budget: budget.clone(),
-                _held: Arc::clone(&held),
-                _owner: Arc::clone(&self.owner),
-            }
-        };
-        Ok(WriteGrant {
-            source: writer(source_file, source_bytes, false),
-            output: output_file.map(|file| writer(file, output_bytes, true)),
-        })
-    }
-
-    fn open_granted_files(
-        &mut self,
-        media: &Media,
-        source_bytes: u64,
-        output_bytes: u64,
-    ) -> Result<(File, Option<File>), MediaError> {
-        let source_path = self.source_path(media);
-        let output_path = self.output_path(media.id);
-        self.check_claim_path(&source_path, media.source.as_deref())?;
-        if media.part.is_some() {
-            self.check_claim_path(&output_path, media.output.as_deref())?;
-            require_absent(&self.ready_path(media))?;
-        }
-        self.claim_path(media, &source_path, false)?;
-        if media.part.is_some() {
-            self.claim_path(media, &output_path, true)?;
-        }
-        let media = self.get(media.id, "writing")?;
-        let source_file = self
-            .owned(&source_path, media.source.as_deref(), true)?
-            .ok_or(MediaError::File)?;
-        let output_file = if media.part.is_some() {
-            Some(
-                self.owned(&output_path, media.output.as_deref(), true)?
-                    .ok_or(MediaError::File)?,
-            )
-        } else {
-            None
-        };
-        self.storage.db.execute(
-            "UPDATE media SET source_bytes = ?, output_bytes = ? WHERE id = ?",
-            (source_bytes, output_bytes, media.id.0),
-        )?;
-        Ok((source_file, output_file))
+        producer::Owner::Local(self).grow(id, source, output)
     }
 
     fn writer_budget(&self, volume: Volume) -> WriterBudget {
@@ -1102,7 +1182,8 @@ impl MediaStorage {
 
     fn saved_grants(&self) -> Result<[u128; 2], MediaError> {
         let mut query = self.storage.db.prepare(
-            "SELECT part IS NULL, source_bytes, output_bytes FROM media INDEXED BY media_writers
+            "SELECT part IS NULL, source_bytes, output_bytes, journal_fragment_bytes + journal_terminal_bytes
+             FROM media INDEXED BY media_writers
              WHERE phase != 'ready' AND (phase != 'deleting' OR closed_ms IS NULL)",
         )?;
         let rows = query.query_map([], |row| {
@@ -1110,17 +1191,18 @@ impl MediaStorage {
                 row.get::<_, bool>(0)?,
                 row.get::<_, u64>(1)?,
                 row.get::<_, u64>(2)?,
+                row.get::<_, u64>(3)?,
             ))
         })?;
         let mut reserved = [0; 2];
         for entry in rows {
-            let (spool, source, output) = entry?;
+            let (spool, source, output, journal) = entry?;
             let budget = self.writer_budget(if spool {
                 Volume::Spool
             } else {
                 Volume::Archive
             });
-            reserved[budget.pool] += grant_blocks(source, output, budget.unit);
+            reserved[budget.pool] += grant_blocks(source, output, journal, budget.unit);
         }
         Ok(reserved)
     }
@@ -1130,7 +1212,12 @@ impl MediaStorage {
         GrantRelease {
             space: Arc::clone(&self.spaces[budget.pool]),
             id: media.id,
-            blocks: grant_blocks(media.source_bytes, media.output_bytes, budget.unit),
+            blocks: grant_blocks(
+                media.source_bytes,
+                media.output_bytes,
+                media.journal_bytes(),
+                budget.unit,
+            ),
         }
     }
 
@@ -1144,42 +1231,24 @@ impl MediaStorage {
         closed_ms: i64,
         routes: &[RouteId],
     ) -> Result<(), MediaError> {
-        self.require_idle_writer(id)?;
-        match self.get(id, "publishing") {
-            Ok(_) => {}
-            Err(MediaError::Unavailable) => self.prepare_publication(id, closed_ms, routes)?,
-            Err(error) => return Err(error),
-        }
-        self.finish_publication(id)
+        producer::Owner::Local(self).publish(id, closed_ms, routes)
     }
 
-    fn prepare_publication(
+    fn accept_publication(
         &mut self,
-        id: MediaId,
+        media: &Media,
         closed_ms: i64,
         routes: &[RouteId],
     ) -> Result<(), MediaError> {
-        self.require_idle_writer(id)?;
-        let media = self.get(id, "writing")?;
-        if media.writeback_failed || media.writeback_pending {
-            return Err(MediaError::File);
-        }
-        if closed_ms < 0 || (media.automatic_preview && !routes.is_empty()) {
-            return Err(MediaError::Unavailable);
-        }
-        if media.part.is_some() {
-            require_absent(&self.ready_path(&media))?;
-        }
-        let file = self.staged_output(&media)?;
-        self.spaces[self.writer_budget(media.volume()).pool]
-            .lock()
-            .map_err(|_| MediaError::File)?
-            .sync_for_publication(&media, &file)?;
+        let id = media.id;
+        let started_ms = (media.journal_bytes() != 0)
+            .then(wall_time_ms)
+            .transpose()?;
         let tx = self.storage.db.transaction()?;
         let updated = tx.execute(
-            "UPDATE media SET phase = 'publishing', closed_ms = ?
-             WHERE id = ? AND phase = 'writing' AND writeback_failed = 0 AND writeback_pending = 0",
-            (closed_ms, id.0),
+            "UPDATE media SET phase = 'publishing', closed_ms = ?1, publication_started_ms = ?3
+             WHERE id = ?2 AND phase = 'writing' AND writeback_failed = 0 AND writeback_pending = 0",
+            (closed_ms, id.0, started_ms),
         )?;
         if updated != 1 {
             return Err(MediaError::File);
@@ -1235,21 +1304,15 @@ impl MediaStorage {
         Ok(())
     }
 
-    fn staged_output(&self, media: &Media) -> Result<File, MediaError> {
-        let (path, claim, limit) = if media.part.is_some() {
-            (
-                self.output_path(media.id),
-                &media.output,
-                media.output_bytes,
-            )
-        } else {
-            (self.source_path(media), &media.source, media.source_bytes)
-        };
-        let file = self
-            .owned(&path, claim.as_deref(), false)?
-            .ok_or(MediaError::File)?;
-        check_output(&file, limit)?;
-        Ok(file)
+    #[cfg(test)]
+    fn prepare_publication(
+        &mut self,
+        id: MediaId,
+        closed_ms: i64,
+        routes: &[RouteId],
+    ) -> Result<(), MediaError> {
+        producer::Owner::Local(self).select_publication(id, closed_ms, routes)?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1257,19 +1320,20 @@ impl MediaStorage {
         self.file_io(media).install(media)
     }
 
-    fn finish_publication(&mut self, id: MediaId) -> Result<(), MediaError> {
-        let media = self.get(id, "publishing")?;
-        let io = self.file_io(&media);
-        let size = io.run(&media, RecoveryTransition::Publication)?;
-        self.commit_file_transition(&media, RecoveryTransition::Publication, size)?;
-        self.grant_release(&media).run()
-    }
-
     fn commit_publication(&mut self, media: &Media, size: u64) -> Result<(), MediaError> {
-        self.storage.db.execute(
-            "UPDATE media SET phase = 'ready', source_bytes = ?, output_bytes = 0 WHERE id = ?",
-            (size, media.id.0),
+        let published_ms = (media.journal_bytes() != 0)
+            .then(wall_time_ms)
+            .transpose()?;
+        let updated = self.storage.db.execute(
+            "UPDATE media SET phase = 'ready', source_bytes = ?1, output_bytes = 0,
+               journal_fragment_bytes = 0, journal_terminal_bytes = 0, journal_identity = NULL,
+               published_ms = max(publication_started_ms, ?3)
+             WHERE id = ?2 AND phase = 'publishing'",
+            (size, media.id.0, published_ms),
         )?;
+        if updated != 1 {
+            return Err(MediaError::Unavailable);
+        }
         self.wake_delivery();
         self.recovery_failures
             .retain(|failure| failure.media != media.id);
@@ -1495,17 +1559,11 @@ impl MediaStorage {
     /// its live leases have stopped. Call again after a live lease is dropped.
     /// Returns true if this call removed the storage row.
     pub fn reclaim_preview(&mut self, id: MediaId) -> Result<bool, MediaError> {
-        let Some(media) = self.select_preview_deletion(id)? else {
-            return Ok(false);
-        };
-        let io = self.file_io(&media);
-        io.run(&media, RecoveryTransition::PreviewDeletion)?;
-        self.commit_file_transition(&media, RecoveryTransition::PreviewDeletion, 0)?;
-        Ok(true)
+        producer::Owner::Local(self).reclaim_preview(id)
     }
 
     fn select_preview_deletion(&mut self, id: MediaId) -> Result<Option<Media>, MediaError> {
-        if self.is_leased(id) || self.maintenance_file == Some(id) {
+        if self.is_leased(id) || self.file_operation_active(id) {
             return Ok(None);
         }
         let updated = self.storage.db.execute(
@@ -1522,10 +1580,13 @@ impl MediaStorage {
     }
 
     fn commit_preview_deletion(&mut self, id: MediaId) -> Result<(), MediaError> {
-        self.storage.db.execute(
-            "DELETE FROM media WHERE id = ? AND preview_deleting = 1",
+        let deleted = self.storage.db.execute(
+            "DELETE FROM media WHERE id = ? AND phase = 'ready' AND preview_deleting = 1",
             [id.0],
         )?;
+        if deleted != 1 {
+            return Err(MediaError::Unavailable);
+        }
         self.recovery_failures.retain(|failure| failure.media != id);
         Ok(())
     }
@@ -1545,12 +1606,8 @@ impl MediaStorage {
             };
             let result = self.select_preview_cleanup(id, &phase).and_then(|media| {
                 if let Some(media) = media {
-                    let io = self.file_io(&media);
-                    let size = io.run(&media, transition)?;
-                    self.commit_file_transition(&media, transition, size)?;
-                    if transition == RecoveryTransition::Retirement {
-                        self.grant_release(&media).run()?;
-                    }
+                    let file = self.select_file_transition(media, transition);
+                    producer::Owner::Local(self).run_file_transition(file)?;
                 }
                 Ok(())
             });
@@ -1615,8 +1672,78 @@ impl MediaStorage {
         });
     }
 
+    fn file_operation_active(&self, id: MediaId) -> bool {
+        self.file_operations
+            .get(&id)
+            .is_some_and(|operation| operation.strong_count() > 0)
+    }
+
+    fn start_file_operation(&mut self, id: MediaId) -> FileOperation {
+        debug_assert!(!self.file_operation_active(id));
+        self.file_operations
+            .retain(|_, operation| operation.strong_count() > 0);
+        let token = Arc::new(());
+        self.file_operations.insert(id, Arc::downgrade(&token));
+        FileOperation {
+            _token: token,
+            owner: Arc::clone(&self.owner),
+        }
+    }
+
+    fn select_file_transition(
+        &mut self,
+        media: Media,
+        transition: RecoveryTransition,
+    ) -> FileTransition {
+        let operation = self.start_file_operation(media.id);
+        FileTransition {
+            io: self.file_io(&media),
+            media,
+            transition,
+            _operation: operation,
+        }
+    }
+
+    fn finish_file_transition<'a>(
+        &mut self,
+        file: &'a FileTransition,
+        size: u64,
+    ) -> Result<FileCleanup<'a>, MediaError> {
+        let media = &file.media;
+        match file.transition {
+            RecoveryTransition::Publication => self.commit_publication(media, size)?,
+            RecoveryTransition::Retirement => self.commit_retirement(media)?,
+            RecoveryTransition::PreviewDeletion => self.commit_preview_deletion(media.id)?,
+            RecoveryTransition::PreviewVerification => {
+                unreachable!("verification has no file transition")
+            }
+        }
+        let claims = [
+            self.pending_claims.remove(&self.source_path(media)),
+            self.pending_claims.remove(&self.output_path(media.id)),
+            self.pending_claims.remove(&self.journal_path(media.id)),
+        ];
+        let grant = (file.transition == RecoveryTransition::Publication
+            || (file.transition == RecoveryTransition::Retirement && media.closed_ms.is_none()))
+        .then(|| self.grant_release(media));
+        let slot = grant.as_ref().map(|_| {
+            self.closing_writers
+                .retain(|(_, slot)| slot.strong_count() != 0);
+            let slot = Arc::new(());
+            self.closing_writers
+                .push((media.part.is_none(), Arc::downgrade(&slot)));
+            slot
+        });
+        Ok(FileCleanup {
+            claims,
+            grant,
+            _slot: slot,
+            _transition: file,
+        })
+    }
+
     fn require_idle_writer(&self, id: MediaId) -> Result<(), MediaError> {
-        if self.maintenance_file == Some(id)
+        if self.file_operation_active(id)
             || self
                 .writers
                 .get(&id)
@@ -1645,32 +1772,12 @@ impl MediaStorage {
         FileIo {
             source: claim(source, media.source.as_ref()),
             output: claim(output, media.output.as_ref()),
+            journal: claim(self.journal_path(media.id), media.journal.as_ref()),
             ready: self.source_claim(media),
             directory: Arc::clone(&self.budget(media.volume()).directory),
             #[cfg(test)]
             unlink: self.unlink,
         }
-    }
-
-    fn commit_file_transition(
-        &mut self,
-        media: &Media,
-        transition: RecoveryTransition,
-        size: u64,
-    ) -> Result<(), MediaError> {
-        let result = match transition {
-            RecoveryTransition::Publication => self.commit_publication(media, size),
-            RecoveryTransition::Retirement => self.commit_retirement(media),
-            RecoveryTransition::PreviewDeletion => self.commit_preview_deletion(media.id),
-            RecoveryTransition::PreviewVerification => {
-                unreachable!("verification has no file transition")
-            }
-        };
-        if result.is_ok() {
-            self.pending_claims.remove(&self.source_path(media));
-            self.pending_claims.remove(&self.output_path(media.id));
-        }
-        result
     }
 
     fn publication_page(&mut self) -> Result<(Vec<MediaId>, bool), MediaError> {
@@ -1691,7 +1798,13 @@ impl MediaStorage {
     fn replay_publication_page(&mut self) -> Result<bool, MediaError> {
         let (pending, more) = self.publication_page()?;
         for id in pending {
-            if let Err(error) = self.finish_publication(id) {
+            let result = (|| {
+                self.require_idle_writer(id)?;
+                let media = self.get(id, "publishing")?;
+                let file = self.select_file_transition(media, RecoveryTransition::Publication);
+                producer::Owner::Local(self).run_file_transition(file)
+            })();
+            if let Err(error) = result {
                 self.record_recovery_failure(id, RecoveryTransition::Publication, error);
             }
         }
@@ -1716,70 +1829,6 @@ impl MediaStorage {
             .ok_or(MediaError::Unavailable)
     }
 
-    fn check_claim_path(&self, path: &Path, registered: Option<&[u8]>) -> Result<(), MediaError> {
-        let expected = registered.or_else(|| {
-            self.pending_claims
-                .get(path)
-                .map(|(_, expected)| expected.as_slice())
-        });
-        if let Some(expected) = expected {
-            self.owned(path, Some(expected), false)?
-                .ok_or(MediaError::File)?;
-            return Ok(());
-        }
-        match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            _ => Err(MediaError::File),
-        }
-    }
-
-    fn claim_path(&mut self, media: &Media, path: &Path, output: bool) -> Result<(), MediaError> {
-        let registered = if output { &media.output } else { &media.source };
-        if let Some(expected) = registered {
-            self.owned(path, Some(expected), false)?
-                .ok_or(MediaError::File)?;
-            return Ok(());
-        }
-        if !self.pending_claims.contains_key(path) {
-            if self.pending_claims.len() as i64 >= 2 * (self.archive_writers + MAX_SPOOL_WRITERS) {
-                return Err(MediaError::Pressure);
-            }
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)?;
-            let expected = (self.observe_identity)(&file, &file.metadata()?)?.encode()?;
-            // Keep the inode open until registration or cleanup succeeds.
-            self.pending_claims
-                .insert(path.to_owned(), (file, expected));
-        }
-        let (_, expected) = &self.pending_claims[path];
-        self.owned(path, Some(expected), false)?
-            .ok_or(MediaError::File)?;
-        self.budget(media.volume()).directory.sync_all()?;
-        let column = if output {
-            "output_identity"
-        } else {
-            "source_identity"
-        };
-        self.storage.db.execute(
-            &format!("UPDATE media SET {column} = ? WHERE id = ?"),
-            params![expected.as_slice(), media.id.0],
-        )?;
-        self.pending_claims.remove(path);
-        Ok(())
-    }
-
-    fn owned(
-        &self,
-        path: &Path,
-        expected: Option<&[u8]>,
-        writable: bool,
-    ) -> Result<Option<File>, MediaError> {
-        open_owned(path, expected, writable, self.observe_identity, || Ok(()))
-    }
-
     fn budget(&self, volume: Volume) -> &Budget {
         match volume {
             Volume::Archive => &self.archive,
@@ -1797,6 +1846,10 @@ impl MediaStorage {
         self.archive.path.join(format!("media-{}.output", id.0))
     }
 
+    fn journal_path(&self, id: MediaId) -> PathBuf {
+        self.archive.path.join(format!("media-{}.journal", id.0))
+    }
+
     fn ready_path(&self, media: &Media) -> PathBuf {
         match media.part {
             Some(part) => self.archive.path.join(format!("part-{part}.mp4")),
@@ -1805,18 +1858,55 @@ impl MediaStorage {
     }
 }
 
-pub(crate) struct GrantRelease {
+struct FileOperation {
+    _token: Arc<()>,
+    owner: Arc<File>,
+}
+
+pub(crate) struct FileTransition {
+    media: Media,
+    transition: RecoveryTransition,
+    io: FileIo,
+    _operation: FileOperation,
+}
+
+impl FileTransition {
+    pub(crate) fn run(&self) -> Result<u64, MediaError> {
+        self.io.run(&self.media, self.transition)
+    }
+}
+
+pub(crate) struct FileCleanup<'a> {
+    claims: [Option<(File, [u8; CLAIM_BYTES])>; 3],
+    grant: Option<GrantRelease>,
+    _slot: Option<Arc<()>>,
+    _transition: &'a FileTransition,
+}
+
+impl FileCleanup<'_> {
+    /// Run outside the storage mutex while the transition still holds its fence.
+    pub(crate) fn run(self) -> Result<(), MediaError> {
+        drop(self.claims);
+        if let Some(grant) = self.grant {
+            grant.run()?;
+        }
+        Ok(())
+    }
+}
+
+struct GrantRelease {
     space: Arc<Mutex<WriteSpace>>,
     id: MediaId,
     blocks: u128,
 }
 
 impl GrantRelease {
-    pub(crate) fn run(self) -> Result<(), MediaError> {
+    fn run(self) -> Result<(), MediaError> {
         let mut space = self.space.lock().map_err(|_| MediaError::File)?;
+        for kind in WriterFile::ALL {
+            space.files.remove(&(self.id, kind));
+        }
         space.reserved -= self.blocks;
-        space.files.remove(&(self.id, false));
-        space.files.remove(&(self.id, true));
         Ok(())
     }
 }
@@ -1824,6 +1914,7 @@ impl GrantRelease {
 struct FileIo {
     source: SourceClaim,
     output: SourceClaim,
+    journal: SourceClaim,
     ready: SourceClaim,
     directory: Arc<File>,
     #[cfg(test)]
@@ -1878,6 +1969,9 @@ impl FileIo {
         self.unlink(&self.source)?;
         if media.part.is_some() {
             self.unlink(&self.output)?;
+        }
+        if media.journal_bytes() != 0 {
+            self.unlink(&self.journal)?;
         }
         self.directory.sync_all()?;
         Ok(())
@@ -2170,11 +2264,16 @@ fn rounded(limit: u64, unit: u64) -> u64 {
     limit.div_ceil(unit).saturating_mul(unit)
 }
 
-fn grant_blocks(source: u64, output: u64, unit: u64) -> u128 {
-    let data = u128::from(rounded(source, unit)) + u128::from(rounded(output, unit));
-    // One replacement block per writable file for sequential partial tails.
-    let tails = u128::from(source != 0) + u128::from(output != 0);
-    data + tails * u128::from(unit)
+fn grant_blocks(source: u64, output: u64, journal: u64, unit: u64) -> u128 {
+    let files = [source, output, journal];
+    let data: u128 = files
+        .into_iter()
+        .map(|limit| u128::from(rounded(limit, unit)))
+        .sum();
+    let tails = files.into_iter().filter(|&limit| limit != 0).count() as u128;
+    // Each owned staging entry also needs filesystem metadata headroom.
+    let metadata = if journal == 0 { 0 } else { tails };
+    data + (tails + metadata) * u128::from(unit)
 }
 
 fn wall_time_ms() -> Result<i64, MediaError> {
@@ -2233,7 +2332,7 @@ mod scheduler_tests;
 mod tests {
     use super::*;
     use crate::storage::EventPartId;
-    use rusqlite::Connection;
+    use rusqlite::{Connection, params};
     use std::{
         os::unix::fs::symlink,
         sync::atomic::{AtomicUsize, Ordering},
@@ -2507,11 +2606,14 @@ mod tests {
             let part = legacy_incident(&mut store, 1).unwrap();
             let id = ready_archive(&mut store, part, 1, &[ROUTE, OTHER]);
             let original = fixture.0.join("recordings").join(part.archive_name());
-            assert!(store.select_retirement(id, 1 + 30 * DAY_MS).unwrap());
+            let retirement = store
+                .select_retirement_file(id, 1 + 30 * DAY_MS, true)
+                .unwrap();
             assert_eq!(store.notices_after(ROUTE, None).unwrap().len(), 1);
             if state != "owned" {
-                fs::remove_file(&original).unwrap();
+                retirement.run().unwrap();
             }
+            drop(retirement);
             if state == "symlink" {
                 let target = fixture.0.join("untouched");
                 fs::write(&target, b"foreign").unwrap();
@@ -3700,7 +3802,7 @@ mod tests {
 
     #[test]
     fn media_replays_publication_on_both_sides_of_install_with_recorded_routes() {
-        for installed in [false, true] {
+        for checkpoint in ["before_install", "after_link", "after_cleanup"] {
             let fixture = Fixture::new();
             let mut store = fixture.open();
             let (part, id) = archive(&mut store);
@@ -3721,13 +3823,25 @@ mod tests {
                 .join("recordings")
                 .join(format!("media-{}.output", id.0));
             let original = fixture.0.join("recordings").join(part.archive_name());
-            if installed {
-                store.install(&media).unwrap();
+            match checkpoint {
+                "before_install" => {}
+                "after_link" => {
+                    store.install(&media).unwrap();
+                }
+                "after_cleanup" => {
+                    let file = store.select_file_transition(media, RecoveryTransition::Publication);
+                    assert_eq!(file.run().unwrap(), 8);
+                }
+                _ => unreachable!(),
             }
             assert_eq!(store.retire_at(id, 1), Err(MediaError::Unavailable));
             assert_eq!(store.grow(id, 0, 0).err(), Some(MediaError::Unavailable));
-            assert_eq!(fs::read(&output).unwrap(), b"original");
-            assert_eq!(original.exists(), installed);
+            if checkpoint == "after_cleanup" {
+                assert!(!output.exists());
+            } else {
+                assert_eq!(fs::read(&output).unwrap(), b"original");
+            }
+            assert_eq!(original.exists(), checkpoint != "before_install");
             drop(store);
 
             let mut store =
@@ -3905,7 +4019,7 @@ mod tests {
 
         {
             let mut space = store.spaces[0].lock().unwrap();
-            let tracked = space.files.get_mut(&(bad, false)).unwrap();
+            let tracked = space.files.get_mut(&(bad, WriterFile::Source)).unwrap();
             assert_eq!(tracked.placed, unit);
             tracked.fail_sync = true;
             tracked.dirty = true;
@@ -3916,7 +4030,7 @@ mod tests {
             Some(libc::ENOSPC)
         );
         assert_eq!(
-            store.spaces[0].lock().unwrap().files[&(bad, false)].placed,
+            store.spaces[0].lock().unwrap().files[&(bad, WriterFile::Source)].placed,
             0
         );
 
@@ -3935,7 +4049,7 @@ mod tests {
             .lock()
             .unwrap()
             .files
-            .get_mut(&(bad, false))
+            .get_mut(&(bad, WriterFile::Source))
             .unwrap()
             .fail_sync = false;
         bad_grant.source.write_all(b"x").unwrap();
@@ -3954,7 +4068,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .files
-                .get_mut(&(id, true))
+                .get_mut(&(id, WriterFile::Output))
                 .unwrap()
                 .fail_sync = true;
 
@@ -3962,7 +4076,7 @@ mod tests {
             store.grow(unrelated, 1, 0).unwrap();
             {
                 let mut space = store.spaces[0].lock().unwrap();
-                let tracked = space.files.get_mut(&(id, true)).unwrap();
+                let tracked = space.files.get_mut(&(id, WriterFile::Output)).unwrap();
                 assert!(tracked.failure.as_ref().unwrap().pending);
                 tracked.fail_sync = false;
                 assert!(tracked.observe_placed().is_ok());
@@ -4160,6 +4274,39 @@ mod tests {
     }
 
     #[test]
+    fn retirement_returns_unregistered_claims_for_cleanup_outside_the_owner() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let id = store.begin_spool(None).unwrap();
+        let media = store.get(id, "writing").unwrap();
+        let path = store.source_path(&media);
+        let file = File::create(&path).unwrap();
+        let claim = observe_identity(&file, &file.metadata().unwrap())
+            .unwrap()
+            .encode()
+            .unwrap();
+        store.pending_claims.insert(path.clone(), (file, claim));
+        let storage = Mutex::new(store);
+        let transition = storage
+            .lock()
+            .unwrap()
+            .select_retirement_file(id, 1, true)
+            .unwrap();
+        let result = transition.run();
+        let cleanup = storage
+            .lock()
+            .unwrap()
+            .finish_maintenance_file(&transition, result)
+            .unwrap();
+        assert!(!path.exists());
+        assert!(cleanup.claims[0].as_ref().unwrap().0.metadata().is_ok());
+        assert!(storage.try_lock().unwrap().file_operation_active(id));
+        cleanup.run().unwrap();
+        drop(transition);
+        assert!(!storage.try_lock().unwrap().file_operation_active(id));
+    }
+
+    #[test]
     fn media_spool_cap_recovers_after_interrupted_staging_retirement() {
         let fixture = Fixture::new();
         let mut store = fixture.open();
@@ -4246,7 +4393,9 @@ mod tests {
         assert_eq!(store.retire_at(id, 1), Err(MediaError::Unavailable));
 
         fs::remove_file(&ready).unwrap();
-        store.publish(id, 5, &[]).unwrap();
+        let storage = Mutex::new(store);
+        MediaProducer::new(&storage).publish(id, 5, &[]).unwrap();
+        let store = storage.into_inner().unwrap();
         assert_eq!(store.recovery_failures().len(), 0);
         assert_eq!(fs::read(ready).unwrap(), b"owned");
         assert_eq!(store.jobs_after_at(id, None, 5, false).unwrap()[0].1, ROUTE);
