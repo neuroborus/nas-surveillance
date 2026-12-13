@@ -1,18 +1,21 @@
 use std::{
     io::{self, Write},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{SyncSender, sync_channel},
+    },
     thread::{self, JoinHandle},
     time::Instant,
 };
 
 use crate::{
     delivery::DeliveryHandle,
-    service::{Admission, Control, POLL, runtime::RuntimeError},
+    service::{Admission, Control, ManualCommand, POLL, runtime::RuntimeError},
 };
 
 use super::{
     Adapter, Binding, BotClient, Error, Outbound, Pending, PollSession, PollSource,
-    REQUESTER_CAPACITY, Request, Step, dispatch, manual_busy, requester_operation,
+    REQUESTER_CAPACITY, Request, Step, dispatch, manual_busy, requester_operation, typing,
 };
 use crate::adapters::telegram::{
     DeliveryVerifier, Update,
@@ -46,8 +49,23 @@ impl Adapter {
                 .lock()
                 .expect("workers have not started")
                 .start_manual(true)?;
+            let (activity, queue) = sync_channel(REQUESTER_CAPACITY);
+            let typing = launch(
+                &mut workers,
+                "telegram-typing",
+                &binding,
+                &control,
+                move |binding| {
+                    let (control, client) = ports(&binding)?;
+                    typing::run(&control, &client, &queue);
+                    // Typing can exit early if its runtime cannot start.
+                    None
+                },
+            )
+            .ok()
+            .map(|()| activity);
             launch(&mut workers, POLLING, &binding, &control, move |binding| {
-                polling(binding, session)
+                polling(binding, session, typing)
             })?;
             launch(
                 &mut workers,
@@ -157,7 +175,11 @@ impl PollSource for Polling {
     }
 }
 
-fn polling(binding: Arc<Mutex<Binding>>, mut session: PollSession) -> Option<()> {
+fn polling(
+    binding: Arc<Mutex<Binding>>,
+    mut session: PollSession,
+    typing: Option<SyncSender<typing::Activity>>,
+) -> Option<()> {
     let (control, client, ack_tx) = {
         let binding = binding.lock().ok()?;
         (
@@ -186,8 +208,9 @@ fn polling(binding: Arc<Mutex<Binding>>, mut session: PollSession) -> Option<()>
                 dispatch(
                     &control,
                     &mut binding.requests,
-                    Request { origin, target },
+                    Request::new(origin, target),
                     action,
+                    typing.as_ref(),
                 )
             },
             &ack_tx,
@@ -247,11 +270,28 @@ fn manual(binding: Arc<Mutex<Binding>>) -> Option<()> {
                 if control.authorize_requester(request.origin).is_err() {
                     return false;
                 }
-                pending.refresh(request.origin);
+                pending.refresh(request);
                 let Pending::Captured(media) = pending else {
                     return !matches!(pending, Pending::Discard);
                 };
-                if let Err(Admission::Busy) = worker.enqueue(*request, *media) {
+                // Open a read-only retention watch before transferring the job.
+                if request
+                    .typing
+                    .as_ref()
+                    .is_some_and(|typing| !typing.watches_media())
+                {
+                    if let Ok(ticket) =
+                        control.submit_manual(request.origin, ManualCommand::Open(media.handle))
+                    {
+                        *pending = Pending::Opening(*media, ticket);
+                        return true;
+                    }
+                    drop(request.typing.take());
+                }
+                if let Err((Admission::Busy, returned)) =
+                    worker.enqueue(request.take_typing(), *media)
+                {
+                    *request = returned;
                     *pending = manual_busy();
                     return true;
                 }

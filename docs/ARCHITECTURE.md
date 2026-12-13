@@ -859,13 +859,13 @@ Skip, permanent refusal or acceptance advances the cursor. Backpressure retains 
 item. Pre-dispatch interruption retries at the same offset with capped backoff. Rate
 limits use the full delay. Oversize reduces batch size and stops polling at limit one.
 Invalid or terminal responses stop polling. Higher offsets confirm earlier IDs.
-Restart can replay unconfirmed updates. Independent acknowledgement, reply, manual
-handoff and notice lanes release the binding before HTTP and cancel on shutdown.
+Restart can replay unconfirmed updates. Hosted lanes release the binding before HTTP.
+Bounded concurrent typing targets four-second renewals per chat until answer, cancellation,
+revocation or shutdown. Queued manual typing follows the capture’s retention.
 
-After local binding, advisory menu setup runs alongside polling. For each distinct
-positive control chat ID, `getChat` must return the exact ID and private type before
-`setMyCommands` registers the catalog in that chat's scope. Each request has five seconds.
-A rate limit ends the pass. Shutdown cancels and joins it. Delivery proofs stay separate.
+Advisory menu setup runs alongside polling. `getChat` verifies each positive control
+chat's exact ID and private type before chat-scoped `setMyCommands`. Each request has five
+seconds and a rate limit ends the pass. Shutdown joins it. Delivery proofs stay separate.
 
 Dispatch reserves one of 32 requester slots. Busy ingress frees the slot and
 retains the offset. Legacy disconnected ingress consumes the update as a refusal.

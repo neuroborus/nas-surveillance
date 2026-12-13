@@ -2,6 +2,7 @@
 
 mod hosted;
 mod manual;
+mod typing;
 
 pub use manual::ManualShutdown;
 
@@ -57,10 +58,28 @@ enum TextStyle {
     Menu,
 }
 
-#[derive(Clone, Copy)]
 struct Request {
     origin: ControlOrigin,
     target: ReplyTarget,
+    typing: Option<Arc<typing::Lifetime>>,
+}
+
+impl Request {
+    fn new(origin: ControlOrigin, target: ReplyTarget) -> Self {
+        Self {
+            origin,
+            target,
+            typing: None,
+        }
+    }
+
+    fn take_typing(&mut self) -> Self {
+        Self {
+            origin: self.origin,
+            target: self.target,
+            typing: self.typing.take(),
+        }
+    }
 }
 
 enum TextOrigin {
@@ -219,7 +238,13 @@ impl Adapter {
                         .is_some_and(|worker| worker.shutdown().is_requested())
             },
             |origin, action, target| {
-                dispatch(control, requests, Request { origin, target }, action)
+                dispatch(
+                    control,
+                    requests,
+                    Request::new(origin, target),
+                    action,
+                    None,
+                )
             },
             ack_tx,
         );
@@ -247,7 +272,7 @@ impl Adapter {
             .iter_mut()
             .find_map(|(request, pending)| {
                 if request.origin == requester
-                    && pending.refresh(request.origin)
+                    && pending.refresh(request)
                     && let Pending::Captured(media) = pending
                 {
                     return Some(*media);
@@ -291,31 +316,32 @@ impl Binding {
 
     fn take_requester_outbound(&mut self, handoff_manual: bool) -> Option<Outbound> {
         for _ in 0..self.requests.len() {
-            let (request, mut pending) = self.requests.pop_front()?;
+            let (mut request, mut pending) = self.requests.pop_front()?;
             let origin = request.origin;
             if self.control.authorize_requester(origin).is_err() {
                 continue;
             }
-            if !pending.refresh(origin)
+            if !pending.refresh(&mut request)
                 || (!handoff_manual && matches!(pending, Pending::Captured(_)))
             {
                 self.requests.push_back((request, pending));
                 continue;
             }
-            let outbound = pending.take(&self.control, request);
-            if self.control.authorize_requester(origin).is_ok() {
-                if matches!(&pending, Pending::Text { pages, .. } if !pages.is_empty()) {
-                    self.requests.push_back((request, pending));
+            if self.control.authorize_requester(origin).is_err() {
+                continue;
+            }
+            if let (Pending::Captured(media), Some(worker)) = (&pending, &self.manual) {
+                if let Err((Admission::Busy, request)) = worker.enqueue(request, *media) {
+                    return manual_busy().take(&self.control, request);
                 }
-                match (outbound, &self.manual) {
-                    (Some(Outbound::Manual { media, .. }), Some(worker)) => {
-                        if let Err(Admission::Busy) = worker.enqueue(request, media) {
-                            return manual_busy().take(&self.control, request);
-                        }
-                    }
-                    (Some(outbound), _) => return Some(outbound),
-                    (None, _) => {}
-                }
+                continue;
+            }
+            let outbound = pending.take(&self.control, request.take_typing());
+            if matches!(&pending, Pending::Text { pages, .. } if !pages.is_empty()) {
+                self.requests.push_back((request, pending));
+            }
+            if outbound.is_some() {
+                return outbound;
             }
         }
         if handoff_manual && let Some(worker) = &self.manual {
@@ -434,8 +460,9 @@ fn manual_busy() -> Pending {
 fn dispatch(
     control: &Control,
     requests: &mut VecDeque<(Request, Pending)>,
-    request: Request,
+    mut request: Request,
     action: Action,
+    typing: Option<&SyncSender<typing::Activity>>,
 ) -> Dispatch {
     let origin = request.origin;
     if control.is_shutting_down() || control.authorize_requester(origin).is_err() {
@@ -447,6 +474,7 @@ fn dispatch(
     }
     match submit(control, origin, action) {
         Ok(pending) => {
+            request.typing = typing.and_then(|lane| typing::Activity::start(lane, origin));
             requests.push_back((request, pending));
             Dispatch::Accepted
         }
@@ -464,6 +492,7 @@ enum Pending {
         style: TextStyle,
     },
     Captured(ManualMedia),
+    Opening(ManualMedia, RequestTicket<Result<ManualReply, ManualError>>),
     Discard,
 }
 
@@ -483,11 +512,37 @@ impl Pending {
     }
 
     // True when this reservation can hand off a result or be released.
-    fn refresh(&mut self, origin: ControlOrigin) -> bool {
+    fn refresh(&mut self, request: &mut Request) -> bool {
+        let origin = request.origin;
         let result = match self {
             Self::Control(ticket) => routed(ticket, origin, control_reply),
             Self::Events(ticket) => routed(ticket, origin, event_reply),
-            Self::Manual(ticket) => routed(ticket, origin, manual_reply),
+            Self::Manual(ticket) => routed(ticket, origin, |result| {
+                if matches!(result, Err(ManualError::Cancelled | ManualError::TimedOut)) {
+                    drop(request.typing.take());
+                }
+                manual_reply(result)
+            }),
+            Self::Opening(media, ticket) => {
+                let media = *media;
+                match ticket.try_recv() {
+                    Ok(reply) if reply.requester == origin => {
+                        if let (Ok(ManualReply::Opened(reader)), Some(typing)) =
+                            (reply.result, &request.typing)
+                        {
+                            typing.watch_media(reader);
+                        } else {
+                            drop(request.typing.take());
+                        }
+                        Poll::Ready(Self::Captured(media))
+                    }
+                    Err(TryRecvError::Empty) => Poll::Pending,
+                    _ => {
+                        drop(request.typing.take());
+                        Poll::Ready(Self::Captured(media))
+                    }
+                }
+            }
             _ => return true,
         };
         match result {

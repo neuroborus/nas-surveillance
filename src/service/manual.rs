@@ -133,6 +133,33 @@ impl ManualRead {
     }
 
     #[cfg(test)]
+    pub(crate) fn retention_fixture(expires: Instant) -> (ManualMedia, Self, impl FnOnce()) {
+        let reader = Self {
+            payload: Arc::new(Payload {
+                revoked: Arc::default(),
+                storage: Mutex::new(PayloadStorage {
+                    file: Some(Arc::new(File::open("/dev/null").unwrap())),
+                    expires,
+                    delivery_stop: None,
+                }),
+            }),
+            transfer: None,
+        };
+        let media = ManualMedia {
+            handle: ManualHandle {
+                service: 0,
+                request: 0,
+            },
+            kind: ManualKind::Snapshot,
+            bytes: 1,
+            audio: ManualAudio::NotRequested,
+            expires_at: expires,
+        };
+        let payload = reader.payload.clone();
+        (media, reader, move || payload.revoke())
+    }
+
+    #[cfg(test)]
     pub(super) fn released(&self) -> bool {
         self.payload.storage.lock().unwrap().file.is_none()
     }

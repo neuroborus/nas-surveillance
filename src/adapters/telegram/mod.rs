@@ -562,6 +562,20 @@ impl BotClient {
         })
     }
 
+    async fn send_typing(&self, chat: ChatId, operation: &Operation) -> Result<(), Error> {
+        let sent: bool = self
+            .send_http
+            .call(Method::SendChatAction, operation, |request| {
+                request.json(&json!({"chat_id": chat, "action": "typing"}))
+            })
+            .await?;
+        if sent {
+            Ok(())
+        } else {
+            Err(Method::SendChatAction.unconfirmed(Failure::InvalidResponse))
+        }
+    }
+
     fn answer_callback_cancellable(
         &self,
         callback_query_id: &str,
@@ -871,6 +885,7 @@ enum Method {
     SetMyCommands,
     GetUpdates,
     AnswerCallbackQuery,
+    SendChatAction,
     SendMessage,
     SendPhoto,
     SendVideo,
@@ -883,6 +898,7 @@ impl Method {
             Self::SetMyCommands => "setMyCommands",
             Self::GetUpdates => "getUpdates",
             Self::AnswerCallbackQuery => "answerCallbackQuery",
+            Self::SendChatAction => "sendChatAction",
             Self::SendMessage => "sendMessage",
             Self::SendPhoto => "sendPhoto",
             Self::SendVideo => "sendVideo",

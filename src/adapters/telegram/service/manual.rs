@@ -12,6 +12,7 @@ use std::{
 
 use crate::{
     delivery::Operation,
+    orchestrator::ControlOrigin,
     service::{
         Admission, Control, DeliveryOutcome, ManualAttempt, ManualAudio, ManualCommand,
         ManualError, ManualKind, ManualMedia, ManualRead, ManualReply,
@@ -74,13 +75,20 @@ impl Worker {
                         };
                         let route = Route {
                             control: control.clone(),
-                            requester: job.requester,
+                            requester: job.requester.origin,
+                            target: job.requester.target,
                             stop: stopping.clone(),
                         };
-                        if let Some(notice) = route.deliver(&client, job.media) {
+                        let mut requester = job.requester;
+                        let notice = route.deliver(&client, job.media, &mut requester.typing);
+                        if let Some(notice) = notice {
+                            let mut outcome = (requester, notice);
                             while route.authorized() {
-                                match outcomes.try_send((job.requester, notice)) {
-                                    Err(TrySendError::Full(_)) => thread::sleep(POLL),
+                                match outcomes.try_send(outcome) {
+                                    Err(TrySendError::Full(returned)) => {
+                                        outcome = returned;
+                                        thread::sleep(POLL);
+                                    }
                                     _ => break,
                                 }
                             }
@@ -103,15 +111,19 @@ impl Worker {
         })
     }
 
-    pub(super) fn enqueue(&self, requester: Request, media: ManualMedia) -> Result<(), Admission> {
+    pub(super) fn enqueue(
+        &self,
+        requester: Request,
+        media: ManualMedia,
+    ) -> Result<(), (Admission, Request)> {
         if self.stop.is_requested() {
-            return Err(Admission::Stopped);
+            return Err((Admission::Stopped, requester));
         }
         self.jobs
             .try_send(Job { requester, media })
             .map_err(|error| match error {
-                TrySendError::Full(_) => Admission::Busy,
-                TrySendError::Disconnected(_) => Admission::Stopped,
+                TrySendError::Full(job) => (Admission::Busy, job.requester),
+                TrySendError::Disconnected(job) => (Admission::Stopped, job.requester),
             })
     }
 
@@ -146,7 +158,8 @@ struct Job {
 #[derive(Clone)]
 struct Route {
     control: Control,
-    requester: Request,
+    requester: ControlOrigin,
+    target: ReplyTarget,
     stop: ManualShutdown,
 }
 
@@ -154,14 +167,16 @@ impl Route {
     fn authorized(&self) -> bool {
         !self.stop.is_requested()
             && !self.control.is_shutting_down()
-            && self
-                .control
-                .authorize_requester(self.requester.origin)
-                .is_ok()
+            && self.control.authorize_requester(self.requester).is_ok()
     }
 
-    fn deliver(&self, client: &BotClient, media: ManualMedia) -> Option<&'static str> {
-        let chat = ChatId(i64::try_from(self.requester.origin.route?.0).ok()?);
+    fn deliver(
+        &self,
+        client: &BotClient,
+        media: ManualMedia,
+        typing: &mut Option<Arc<super::typing::Lifetime>>,
+    ) -> Option<&'static str> {
+        let chat = ChatId(i64::try_from(self.requester.route?.0).ok()?);
         let mut expires_at = media.expires_at;
         while self.authorized() && Instant::now() < expires_at {
             let command = ManualCommand::BeginDelivery(media.handle);
@@ -176,6 +191,7 @@ impl Route {
                     continue;
                 }
                 Err(ManualError::StaleHandle) => {
+                    drop(typing.take());
                     return Some("Manual capture expired or was cancelled.");
                 }
                 _ => return None,
@@ -205,13 +221,16 @@ impl Route {
             let result = send(
                 client,
                 chat,
-                Some(self.requester.target),
+                Some(self.target),
                 stream,
                 media.bytes,
                 &|offset, buf| reader.read_at(offset, buf),
                 &operation,
             );
             let (outcome, delay) = classify(result);
+            if outcome == DeliveryOutcome::Delivered || reader.is_cancelled() {
+                drop(typing.take());
+            }
             let retry_at = Instant::now() + delay;
             if !self.report(expires_at, attempt, outcome, &reader) {
                 return None;
@@ -227,6 +246,7 @@ impl Route {
                         let Some(expiry) =
                             reader.retained_until().filter(|&expiry| retry_at < expiry)
                         else {
+                            drop(typing.take());
                             return Some("Manual delivery retry is outside the retention window.");
                         };
                         expires_at = expiry;
@@ -239,6 +259,7 @@ impl Route {
                 }
             }
         }
+        drop(typing.take());
         self.authorized()
             .then_some("Manual capture expired or was cancelled.")
     }
@@ -268,14 +289,10 @@ impl Route {
                 return None;
             }
             let admission = match command {
-                ManualCommand::BeginDelivery(handle) => {
-                    self.control.begin_cancellable_manual_delivery(
-                        self.requester.origin,
-                        handle,
-                        self.stop.0.clone(),
-                    )
-                }
-                _ => self.control.submit_manual(self.requester.origin, command),
+                ManualCommand::BeginDelivery(handle) => self
+                    .control
+                    .begin_cancellable_manual_delivery(self.requester, handle, self.stop.0.clone()),
+                _ => self.control.submit_manual(self.requester, command),
             };
             match admission {
                 Ok(ticket) => break ticket,
@@ -287,7 +304,7 @@ impl Route {
         // admitted, wait for that ticket and never submit it again.
         while live() {
             match ticket.try_recv() {
-                Ok(reply) if reply.requester == self.requester.origin => return Some(reply.result),
+                Ok(reply) if reply.requester == self.requester => return Some(reply.result),
                 Ok(_) | Err(TryRecvError::Disconnected) => return None,
                 Err(TryRecvError::Empty) => thread::sleep(POLL),
             }
@@ -691,6 +708,35 @@ mod tests {
 
     use super::*;
     use crate::adapters::telegram::tests::mock_send;
+
+    #[test]
+    fn queued_job_loses_typing_when_its_capture_is_cancelled() {
+        let origin = ControlOrigin {
+            actor: Some(crate::orchestrator::ActorId(1001)),
+            route: Some(crate::orchestrator::RouteId(2001)),
+        };
+        let (activity, schedule) = sync_channel(1);
+        let mut requester = Request::new(
+            origin,
+            ReplyTarget {
+                chat: ChatId(2001),
+                message_id: 1,
+            },
+        );
+        requester.typing = super::super::typing::Activity::start(&activity, origin);
+        let (media, reader, cancel) =
+            ManualRead::retention_fixture(Instant::now() + Duration::from_secs(30));
+        requester.typing.as_ref().unwrap().watch_media(reader);
+        let (jobs, queue) = sync_channel::<Job>(CAPACITY);
+        assert!(jobs.try_send(Job { requester, media }).is_ok());
+        let typing = schedule.try_recv().unwrap();
+        assert!(typing.live(|_| true));
+
+        // The worker has not dequeued the job when the capture is revoked.
+        cancel();
+        assert!(!typing.live(|_| true));
+        assert!(queue.try_recv().unwrap().requester.typing.is_some());
+    }
 
     #[test]
     fn stalled_validation_latches_cancellation_before_the_read_returns() {

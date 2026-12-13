@@ -100,6 +100,7 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
                         .unwrap();
                     Ok(response.await.unwrap())
                 }
+                "/botsynthetic/sendChatAction" => Ok(async_response(200, CALLBACK_OK)),
                 "/botsynthetic/answerCallbackQuery" => {
                     let body: Value =
                         serde_json::from_slice(&request_bytes(request).await?).unwrap();
@@ -332,6 +333,91 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
 }
 
 #[test]
+fn hosted_typing_is_authorized_and_cancels_when_the_request_ends() {
+    enum Stop {
+        Answer,
+        Revoke,
+        Shutdown,
+    }
+
+    for stop in [Stop::Answer, Stop::Revoke, Stop::Shutdown] {
+        let fixture = Fixture::new();
+        let settings = fixture.archive_settings_with_routes(false, "2002");
+        let preflight = checked(&settings);
+        let (actions, action_started) =
+            mpsc::channel::<(Instant, oneshot::Sender<reqwest::Response>)>();
+        let (replies, reply_started) = mpsc::channel::<oneshot::Sender<reqwest::Response>>();
+        let (client, _) = with_hosted_send(lookup_client(&settings), move |request| {
+            let actions = actions.clone();
+            let replies = replies.clone();
+            async move {
+                let path = request.url().path().to_owned();
+                let timeout = request.timeout().copied();
+                let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                match path.as_str() {
+                    "/botsynthetic/getUpdates" if body["offset"] == 0 => {
+                        let denied = ControlOrigin {
+                            actor: ALICE.actor,
+                            route: BOB.route,
+                        };
+                        Ok(batch(vec![
+                            update_body(1, denied, "status", true),
+                            update_body(2, ALICE, "status", true),
+                        ]))
+                    }
+                    "/botsynthetic/getUpdates" => std::future::pending().await,
+                    "/botsynthetic/answerCallbackQuery" => {
+                        assert_eq!(body["callback_query_id"], "query-2");
+                        Ok(async_response(200, CALLBACK_OK))
+                    }
+                    "/botsynthetic/sendChatAction" => {
+                        assert_eq!(body, json!({"chat_id": 2001, "action": "typing"}));
+                        let (release, response) = oneshot::channel();
+                        let deadline = Instant::now() + timeout.expect("bounded typing exchange");
+                        actions.send((deadline, release)).unwrap();
+                        Ok(response.await.unwrap())
+                    }
+                    "/botsynthetic/sendMessage" if body["chat_id"] == 2002 => {
+                        Ok(async_response(200, PREVIEW_RECEIPT))
+                    }
+                    "/botsynthetic/sendMessage" => {
+                        assert_eq!(body["chat_id"], 2001);
+                        Ok(held(&replies).await)
+                    }
+                    _ => panic!("unexpected dispatch: {path}"),
+                }
+            }
+        });
+        let runtime = run(settings, preflight, client);
+        let (deadline, action) = pending(&action_started);
+        let reply = pending(&reply_started);
+        match stop {
+            Stop::Answer => assert!(
+                reply
+                    .send(async_response(
+                        200,
+                        r#"{"ok":true,"result":{"message_id":62,"chat":{"id":2001}}}"#,
+                    ))
+                    .is_ok()
+            ),
+            Stop::Revoke => assert!(runtime.control().revoke_requester(ALICE)),
+            Stop::Shutdown => {
+                runtime.shutdown().unwrap();
+                assert!(action.is_closed());
+                continue;
+            }
+        }
+        eventually(|| action.is_closed().then_some(()));
+        assert!(Instant::now() + Duration::from_secs(1) < deadline);
+        assert!(matches!(
+            action_started.recv_timeout(Duration::from_millis(4100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        runtime.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn hosted_application_worker_panic_cancels_pending_reply() {
     worker_panic_cancels_pending_reply(false);
 }
@@ -364,6 +450,7 @@ fn worker_panic_cancels_pending_reply(verifier_panics: bool) {
                         panic!("injected poll worker failure");
                     }
                 }
+                "/botsynthetic/sendChatAction" => Ok(async_response(200, CALLBACK_OK)),
                 "/botsynthetic/sendMessage" => {
                     let body: Value =
                         serde_json::from_slice(&request_bytes(request).await?).unwrap();
@@ -688,6 +775,7 @@ fn hosted_application_paces_acknowledgements_replies_and_notices_after_rate_limi
             let path = request.url().path().to_owned();
             let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
             let (lane, content, first) = match path.as_str() {
+                "/botsynthetic/sendChatAction" => return Ok(async_response(200, CALLBACK_OK)),
                 "/botsynthetic/getUpdates" => {
                     if body["offset"] == 0 {
                         return Ok(batch(vec![

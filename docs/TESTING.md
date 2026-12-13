@@ -691,10 +691,10 @@ Workspace fixtures cover the catalog, bounded help, exact-pair authorization, re
 writes, reply suppression, same-offset Busy retry, stopped ingress and bounded queues with overflow handling.
 Fake HTTP exercises exact private menu scope and payload, deduplication, separate
 delivery proofs, invalid chats, both rate-limit stages and shutdown during setup.
-An authorized `/start` gets its keyboard during menu lookup. A stalled clip leaves status responsive.
-Fake HTTP covers escaped HTML and bounded history pages with 100 rows and unavailable media.
-Overlapping requests keep distinct reply targets with same-chat fallback. Denied or mismatched
-targets are rejected before sending. Notices cover startup, health and private routes.
+Menu lookup leaves `/start` responsive, and a stalled clip leaves status responsive.
+Fake HTTP covers escaped HTML, bounded history, distinct reply targets and same-chat fallback.
+Typing fixtures cover independent chat renewals, failures, queued capture cancellation,
+answer, revocation and shutdown. Denied requests produce no typing. Notices cover private routes.
 Media cases cover forged selectors, requester binding, expiry and same-payload retry.
 [Adapter contract](ARCHITECTURE.md#telegram-control-input)
 
