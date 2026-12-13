@@ -692,9 +692,9 @@ exact-pair authorization, revocation during intent writes, reply suppression,
 same-offset Busy retry, stopped ingress and bounded queues with overflow handling.
 Fake HTTP exercises exact private menu scope and payload, deduplication, separate
 delivery proofs, invalid chats, both rate-limit stages and shutdown during setup.
-An authorized `/start` gets its keyboard while the menu lookup is pending.
-A stalled clip leaves status responsive. History covers 100 rows and unavailable
-media. Notices cover startup, health and withheld handles on delivery-only routes.
+An authorized `/start` gets its keyboard during menu lookup, and a stalled clip
+leaves status responsive. Fake HTTP covers escaped HTML and bounded history pages
+with 100 rows and unavailable media. Notices cover startup, health and private routes.
 Media cases cover forged selectors, requester binding, expiry and same-payload retry.
 [Adapter contract](ARCHITECTURE.md#telegram-control-input)
 

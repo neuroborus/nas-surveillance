@@ -3817,7 +3817,8 @@ mod telegram {
                     }
                     "sendMessage" => {
                         if body["chat_id"] == 2001 {
-                            assert_eq!(body["text"], "Surveillance controls");
+                            assert_eq!(body["text"], "<b>Surveillance controls</b>");
+                            assert_eq!(body["parse_mode"], "HTML");
                             assert!(body["reply_markup"]["inline_keyboard"].is_array());
                             reply_seen.send(()).unwrap();
                         } else {
@@ -4002,8 +4003,8 @@ mod telegram {
         let commands: Vec<_> = help
             .text
             .lines()
-            .filter_map(|line| line.strip_prefix('/'))
-            .map(|line| line.split_once(" - ").unwrap())
+            .filter_map(|line| line.strip_prefix("<code>/"))
+            .map(|line| line.split_once("</code> — ").unwrap())
             .map(|(command, description)| {
                 assert!(!description.is_empty());
                 command
@@ -4267,6 +4268,22 @@ mod telegram {
         let control = service.control();
         let (mut client, lookups) = scripted_lookup(&fixture.settings_with_routes("2003, 2004"));
         let clock = TestClock::install(&mut client);
+        let (wire, sent) = mpsc::channel();
+        let (client, calls) = with_mock_send(client, move |request| {
+            let wire = wire.clone();
+            async move {
+                assert_eq!(request.url().path(), "/botsynthetic/sendMessage");
+                let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                assert_eq!(body["chat_id"], 2001);
+                assert_eq!(body["parse_mode"], "HTML");
+                wire.send(body["text"].as_str().unwrap().to_owned())
+                    .unwrap();
+                Ok(async_response(
+                    200,
+                    r#"{"ok":true,"result":{"message_id":46,"chat":{"id":2001}}}"#,
+                ))
+            }
+        });
         let client = Arc::new(client);
         let verifier = start_test_verifier(&client);
         let mut adapter = Adapter::new(control.clone(), Arc::clone(&client), 1, None).unwrap();
@@ -4355,25 +4372,33 @@ mod telegram {
 
         let mut source = Poller::batch([update(3, ALICE, "events", true)]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
-        let first = next_text(&mut adapter);
-        let mut pages = vec![first.text];
-        pages
-            .extend(std::iter::from_fn(|| adapter.take_outbound()).map(|intent| text(intent).text));
+        let mut page = Some(next_text(&mut adapter));
+        let mut pages = Vec::new();
+        while let Some(reply) = page {
+            let expected = reply.text.clone();
+            adapter.send_text(reply).unwrap();
+            let rendered = sent.recv_timeout(WAIT).unwrap();
+            assert_eq!(rendered, expected);
+            pages.push(rendered);
+            page = adapter.take_outbound().map(text);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), pages.len());
         assert!(pages.len() > 1);
         let mut rows = Vec::new();
         for page in &pages {
             assert!(page.is_ascii() && page.len() <= 4096);
             let mut lines = page.lines();
-            assert_eq!(lines.next(), Some("Recent events"));
+            assert_eq!(lines.next(), Some("<b>Recent events</b>"));
             rows.extend(lines);
         }
         assert_eq!(rows.len(), 100);
         for (row, event) in rows.iter().zip(events.iter().rev()) {
             assert!(row.starts_with(&format!(
-                "Event {} at {} ",
+                "<b>Event {} at {} ",
                 event.id.get(),
                 event.triggered_at_ms
             )));
+            assert_eq!(row.matches("</b>").count(), 1);
             assert!(row.contains(if event.id == latest.id {
                 "preview available | original available | duration 8.500 s"
             } else if event.id == unavailable.id {
@@ -4385,7 +4410,11 @@ mod telegram {
         assert_eq!(adapter.take_acknowledgement().unwrap().requester, ALICE);
         let mut source = Poller::batch([update(4, ALICE, "events", true)]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
-        assert!(next_text(&mut adapter).text.starts_with("Recent events"));
+        assert!(
+            next_text(&mut adapter)
+                .text
+                .starts_with("<b>Recent events</b>")
+        );
         assert!(control.revoke_requester(ALICE));
         assert!(adapter.take_outbound().is_none());
         assert!(adapter.take_acknowledgement().is_none());
@@ -4421,14 +4450,18 @@ mod telegram {
             let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
             assert_eq!(body["chat_id"], 2001);
             match body["text"].as_str().unwrap() {
-                "Surveillance controls" => assert_eq!(
-                    body["reply_markup"]["inline_keyboard"][0]
-                        .as_array()
-                        .unwrap()
-                        .len(),
-                    8
-                ),
+                "<b>Surveillance controls</b>" => {
+                    assert_eq!(body["parse_mode"], "HTML");
+                    assert_eq!(
+                        body["reply_markup"]["inline_keyboard"][0]
+                            .as_array()
+                            .unwrap()
+                            .len(),
+                        8
+                    );
+                }
                 "Surveillance service started (3 occurrences)" => {
+                    assert!(body.get("parse_mode").is_none());
                     assert!(body.get("reply_markup").is_none());
                 }
                 other => panic!("unexpected reply: {other}"),
@@ -4964,7 +4997,7 @@ mod telegram {
                 Outbound::Manual { requester, media } => break (requester, media),
                 Outbound::Text(reply) => {
                     assert_eq!(reply.destination, BOB.route.unwrap());
-                    assert!(reply.text.starts_with("Available commands"));
+                    assert!(reply.text.starts_with("<b>Available commands</b>"));
                     helps += 1;
                 }
             }
@@ -5016,11 +5049,15 @@ mod telegram {
 
         let mut source = Poller::batch([update(end + 1, ALICE, "arm", false)]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
-        assert!(next_text(&mut adapter).text.contains("set to armed"));
+        assert!(next_text(&mut adapter).text.contains("set to <b>armed</b>"));
         let _camera = sessions.recv_timeout(WAIT).unwrap();
         let mut source = Poller::batch([update(end + 2, ALICE, "disarm", false)]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
-        assert!(next_text(&mut adapter).text.contains("set to disarmed"));
+        assert!(
+            next_text(&mut adapter)
+                .text
+                .contains("set to <b>disarmed</b>")
+        );
         service.shutdown().unwrap();
     }
 
@@ -5728,9 +5765,9 @@ mod telegram {
                 })
                 .collect::<Vec<_>>();
             replies.sort_unstable();
-            assert!(replies[0].starts_with("Available commands"));
+            assert!(replies[0].starts_with("<b>Available commands</b>"));
             assert!(replies[1].contains("Desired state: disarmed"));
-            assert_eq!(replies[2], "Manual capture is busy. Try again.");
+            assert_eq!(replies[2], "⚠️ <i>Manual capture is busy. Try again.</i>");
             assert!(sessions.try_recv().is_err());
             assert_eq!(calls.load(Ordering::Relaxed), 1);
 
@@ -5750,10 +5787,10 @@ mod telegram {
                 for _ in 0..REQUESTER_CAPACITY {
                     let reply = next_text(&mut adapter);
                     assert_eq!(reply.destination, BOB.route.unwrap());
-                    if reply.text == "Manual capture is busy. Try again." {
+                    if reply.text == "⚠️ <i>Manual capture is busy. Try again.</i>" {
                         busy += 1;
                     } else {
-                        assert!(reply.text.starts_with("Available commands"));
+                        assert!(reply.text.starts_with("<b>Available commands</b>"));
                     }
                 }
                 assert_eq!(busy, 1);
@@ -5779,7 +5816,7 @@ mod telegram {
                     );
                     let reply = next_text(&mut adapter);
                     assert_eq!(reply.destination, BOB.route.unwrap());
-                    assert!(reply.text.contains("set to disarmed"));
+                    assert!(reply.text.contains("set to <b>disarmed</b>"));
                 }
                 Stop::Shutdown => transport.0.request_shutdown(),
             }

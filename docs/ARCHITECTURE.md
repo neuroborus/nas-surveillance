@@ -871,12 +871,12 @@ Dispatch reserves one of 32 requester slots. Busy ingress frees the slot and
 retains the offset. Legacy disconnected ingress consumes the update as a refusal.
 Outbound handoff scans ready tickets independently so a pending clip cannot delay a
 ready status reply. History holds its slot through the last page, splitting up to 100
-rows on row boundaries within the 4,096-character text limit.
+rows into complete HTML pages within 4,096 bytes, including markup.
 
 The coordinator checks authorization before executing queued commands. An
 authorized intent write already underway settles normally and a successful
 commit dispatches its lifecycle effect. The adapter verifies the routed
-result and rechecks the requester at each reply, page and media handoff.
+result and rechecks authorization at each handoff. Command replies use escaped Telegram HTML.
 Accepted callbacks use a separate 32-entry acknowledgement queue with the
 callback ID and requester pair. A full or disconnected queue drops the
 acknowledgement and increments the session's drop counter. Handoff discards

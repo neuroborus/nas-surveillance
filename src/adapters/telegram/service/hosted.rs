@@ -12,7 +12,7 @@ use crate::{
 
 use super::{
     Adapter, Binding, BotClient, Error, Outbound, Pending, PollSession, PollSource,
-    REQUESTER_CAPACITY, Step, dispatch, manual_busy, requester_operation,
+    REQUESTER_CAPACITY, Step, TextStyle, dispatch, manual_busy, requester_operation,
 };
 use crate::adapters::telegram::{
     DeliveryVerifier, Update,
@@ -259,7 +259,7 @@ fn manual(binding: Arc<Mutex<Binding>>) -> Option<()> {
                 && requests.len() < REQUESTER_CAPACITY
                 && control.authorize_requester(requester).is_ok()
             {
-                requests.push_back((requester, Pending::text(notice)));
+                requests.push_back((requester, Pending::text(notice, TextStyle::Plain)));
             }
         }
         thread::park_timeout(POLL);

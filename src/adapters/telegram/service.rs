@@ -48,8 +48,15 @@ const MAX_TEXT: usize = 4096;
 pub struct Text {
     pub destination: RouteId,
     pub text: String,
-    menu: bool,
+    style: TextStyle,
     origin: TextOrigin,
+}
+
+#[derive(Clone, Copy)]
+enum TextStyle {
+    Plain,
+    Html,
+    Menu,
 }
 
 enum TextOrigin {
@@ -59,7 +66,7 @@ enum TextOrigin {
 
 impl Text {
     pub fn keyboard(&self) -> Option<[InlineButton<'static>; 8]> {
-        self.menu.then(buttons)
+        matches!(self.style, TextStyle::Menu).then(buttons)
     }
 
     /// Send a requester reply, rechecking the original pair throughout the
@@ -75,11 +82,15 @@ impl Text {
             .ok_or(Error::NotStarted)?;
         let operation = requester_operation(control.clone(), *requester, client);
         let keyboard = self.keyboard();
-        match keyboard.as_ref() {
-            Some(buttons) => {
-                client.send_message_cancellable(chat, &self.text, &[buttons], &operation)
+        let row = keyboard.as_ref().map(|buttons| buttons.as_slice());
+        let rows = row.as_slice();
+        match self.style {
+            TextStyle::Plain => client.send_message_cancellable(chat, &self.text, rows, &operation),
+            // Count the complete HTML source against a conservative byte budget.
+            _ if self.text.is_empty() || self.text.len() > MAX_TEXT => {
+                Err(Error::Terminal(Failure::RequestSetup))
             }
-            None => client.send_message_cancellable(chat, &self.text, &[], &operation),
+            _ => client.send_html_message(chat, &self.text, rows, &operation),
         }
     }
 
@@ -87,12 +98,12 @@ impl Text {
         control: &Control,
         requester: ControlOrigin,
         text: String,
-        menu: bool,
+        style: TextStyle,
     ) -> Option<Self> {
         Some(Self {
             destination: requester.route?,
             text,
-            menu,
+            style,
             origin: TextOrigin::Requester(control.clone(), requester),
         })
     }
@@ -311,8 +322,13 @@ impl Binding {
                 if !self.control.is_shutting_down()
                     && self.control.authorize_requester(requester).is_ok()
                 {
-                    return Text::for_requester(&self.control, requester, notice.into(), false)
-                        .map(Outbound::Text);
+                    return Text::for_requester(
+                        &self.control,
+                        requester,
+                        notice.into(),
+                        TextStyle::Plain,
+                    )
+                    .map(Outbound::Text);
                 }
             }
         }
@@ -360,7 +376,7 @@ impl Binding {
         Some(Text {
             destination,
             text,
-            menu: false,
+            style: TextStyle::Plain,
             origin: TextOrigin::Automatic(scope, handoff),
         })
     }
@@ -415,7 +431,7 @@ fn requester_operation(
 }
 
 fn manual_busy() -> Pending {
-    Pending::text("Manual delivery is busy. Try again.")
+    Pending::warning("Manual delivery is busy. Try again.")
 }
 
 fn dispatch(
@@ -445,17 +461,27 @@ enum Pending {
     Control(RequestTicket),
     Events(RequestTicket<Result<EventReply, EventError>>),
     Manual(RequestTicket<Result<ManualReply, ManualError>>),
-    Text { pages: VecDeque<String>, menu: bool },
+    Text {
+        pages: VecDeque<String>,
+        style: TextStyle,
+    },
     Captured(ManualMedia),
     Discard,
 }
 
 impl Pending {
-    fn text(text: impl Into<String>) -> Self {
+    fn text(text: impl Into<String>, style: TextStyle) -> Self {
         Self::Text {
             pages: VecDeque::from([text.into()]),
-            menu: false,
+            style,
         }
+    }
+
+    fn warning(message: &str) -> Self {
+        Self::text(
+            format!("⚠️ <i>{}</i>", escape_html(message)),
+            TextStyle::Html,
+        )
     }
 
     // True when this reservation can hand off a result or be released.
@@ -477,8 +503,8 @@ impl Pending {
 
     fn take(&mut self, control: &Control, requester: ControlOrigin) -> Option<Outbound> {
         match self {
-            Self::Text { pages, menu } => {
-                Text::for_requester(control, requester, pages.pop_front()?, *menu)
+            Self::Text { pages, style } => {
+                Text::for_requester(control, requester, pages.pop_front()?, *style)
                     .map(Outbound::Text)
             }
             Self::Captured(media) => Some(Outbound::Manual {
@@ -502,17 +528,36 @@ fn routed<T>(
     }
 }
 
+fn escape_html(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
 fn help_text() -> String {
-    let mut text = String::from("Available commands");
+    use std::fmt::Write as _;
+
+    let mut text = String::from("<b>Available commands</b>");
     for command in COMMANDS {
-        text.push_str("\n/");
-        text.push_str(command.name);
-        text.push_str(" - ");
-        text.push_str(command.description);
+        let _ = write!(
+            text,
+            "\n<code>/{}</code> — {}",
+            escape_html(command.name),
+            escape_html(command.description)
+        );
     }
     text.push_str(
-        "\n\nCommands require an exact configured Telegram user ID and private chat ID pair. \
-         Automatic delivery uses a separate list of verified private chats.\n\nDisarming \
+        "\n\n<i>Commands require an exact configured Telegram user ID and private chat ID pair. \
+         Automatic delivery uses a separate list of verified private chats.</i>\n\nDisarming \
          cancels active manual work. Status and new manual captures remain available while disarmed.",
     );
     text
@@ -521,12 +566,12 @@ fn help_text() -> String {
 fn submit(control: &Control, origin: ControlOrigin, action: Action) -> Result<Pending, Admission> {
     let command = match action {
         Action::Start => {
-            return Ok(Pending::Text {
-                pages: VecDeque::from(["Surveillance controls".into()]),
-                menu: true,
-            });
+            return Ok(Pending::text(
+                "<b>Surveillance controls</b>",
+                TextStyle::Menu,
+            ));
         }
-        Action::Help => return Ok(Pending::text(help_text())),
+        Action::Help => return Ok(Pending::text(help_text(), TextStyle::Html)),
         Action::Arm => Command::Arm,
         Action::Disarm => Command::Disarm,
         Action::Status => Command::Status,
@@ -552,26 +597,28 @@ fn submit(control: &Control, origin: ControlOrigin, action: Action) -> Result<Pe
 fn control_reply(reply: Reply) -> Pending {
     match reply {
         Reply::Denied(_) => Pending::Discard,
-        Reply::Busy => Pending::text("Control is busy. Try again."),
-        Reply::Status(status) => Pending::text(status_text(status)),
-        Reply::Acknowledged(state) => {
-            Pending::text(format!("Desired state set to {}.", desired(state)))
-        }
-        Reply::WriteFailed(_) => Pending::text("Could not save the requested state."),
+        Reply::Busy => Pending::warning("Control is busy. Try again."),
+        Reply::Status(status) => Pending::text(status_text(status), TextStyle::Html),
+        Reply::Acknowledged(state) => Pending::text(
+            format!("✅ Desired state set to <b>{}</b>.", desired(state)),
+            TextStyle::Html,
+        ),
+        Reply::WriteFailed(_) => Pending::warning("Could not save the requested state."),
     }
 }
 
 fn event_reply(reply: Result<EventReply, EventError>) -> Pending {
     match reply {
-        Ok(EventReply::Recent(events)) if events.is_empty() => Pending::text("No recent events."),
+        Ok(EventReply::Recent(events)) if events.is_empty() => {
+            Pending::text("<i>No recent events.</i>", TextStyle::Html)
+        }
         Ok(EventReply::Recent(events)) => {
             let mut pages = VecDeque::new();
-            let heading = "Recent events";
+            let heading = "<b>Recent events</b>";
             let mut page = heading.to_owned();
             for event in events {
                 let row = event_row(&event);
-                // All prose and numeric fields are ASCII and each row has a
-                // fixed number of bounded fields.
+                // Rows contain only bounded fields and complete markup.
                 if page.len() + 1 + row.len() > MAX_TEXT {
                     pages.push_back(std::mem::replace(&mut page, heading.to_owned()));
                 }
@@ -579,11 +626,14 @@ fn event_reply(reply: Result<EventReply, EventError>) -> Pending {
                 page.push_str(&row);
             }
             pages.push_back(page);
-            Pending::Text { pages, menu: false }
+            Pending::Text {
+                pages,
+                style: TextStyle::Html,
+            }
         }
-        Err(EventError::Busy) => Pending::text("Event history is busy. Try again."),
+        Err(EventError::Busy) => Pending::warning("Event history is busy. Try again."),
         Err(EventError::Denied(_) | EventError::Stopped) | Ok(_) => Pending::Discard,
-        Err(_) => Pending::text("Event history is unavailable."),
+        Err(_) => Pending::warning("Event history is unavailable."),
     }
 }
 
@@ -603,14 +653,14 @@ fn manual_reply(reply: Result<ManualReply, ManualError>) -> Pending {
             "Manual capture failed."
         }
     };
-    Pending::text(message)
+    Pending::warning(message)
 }
 
 fn status_text(status: ServiceStatus) -> String {
     use std::fmt::Write as _;
 
     let mut text = format!(
-        "Desired state: {}\nActual state: {}\nCamera: {}\nMicrophone: {}\nRecording: {}\nFree space: {}\nPending deliveries: {}\nLast event: {}\nUptime: {} s",
+        "<b>Surveillance status</b>\nDesired state: {}\nActual state: {}\nCamera: {}\nMicrophone: {}\nRecording: {}\nFree space: {}\nPending deliveries: {}\nLast event: {}\nUptime: {} s",
         desired(status.lifecycle.desired),
         match status.lifecycle.actual {
             ActualState::Disarmed => "disarmed",
@@ -640,17 +690,21 @@ fn status_text(status: ServiceStatus) -> String {
             .map_or_else(|| "unknown".into(), |count| count.to_string()),
         status
             .last_event
-            .map_or_else(|| "none".into(), incident_text),
+            .map_or_else(|| "none".into(), |event| escape_html(&incident_text(event))),
         status.uptime.as_secs(),
     );
     if let Some(failure) = status.lifecycle.last_media_failure {
-        let _ = write!(text, "\n{}", media_failure(failure));
+        let _ = write!(text, "\n⚠️ <i>{}</i>", escape_html(media_failure(failure)));
     }
     if let Some(failure) = status.lifecycle.recording_write_failure {
-        let _ = write!(text, "\n{}", recording_failure(failure));
+        let _ = write!(
+            text,
+            "\n⚠️ <i>{}</i>",
+            escape_html(recording_failure(failure))
+        );
     }
     if status.shutting_down {
-        text.push_str("\nService is shutting down");
+        text.push_str("\n⚠️ <i>Service is shutting down</i>");
     }
     text
 }
@@ -720,8 +774,8 @@ fn event_row(event: &EventSummary) -> String {
         }
     };
     format!(
-        "{} | preview {} | original {} | duration {}",
-        incident_text(event.incident),
+        "<b>{}</b> | preview {} | original {} | duration {}",
+        escape_html(&incident_text(event.incident)),
         availability(event.preview.is_some()),
         availability(
             event
@@ -769,5 +823,44 @@ fn recording_failure(failure: RecordingWriteError) -> &'static str {
     match failure {
         RecordingWriteError::StorageFull => "Recording storage is full",
         RecordingWriteError::WriteFailed => "Recording write failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::telegram::{
+        ChatId,
+        tests::{async_response, mock_send, request_bytes},
+    };
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    #[test]
+    fn escaped_command_warning_reaches_telegram_as_html() {
+        let Pending::Text { mut pages, .. } = Pending::warning("<b> & \"quoted\" ' 📷") else {
+            panic!("expected command warning");
+        };
+        let (client, _) = mock_send(|request| async move {
+            assert_eq!(request.url().path(), "/botsynthetic/sendMessage");
+            let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "chat_id": 2001,
+                    "parse_mode": "HTML",
+                    "text": "⚠️ <i>&lt;b&gt; &amp; &quot;quoted&quot; &#39; 📷</i>"
+                })
+            );
+            Ok(async_response(
+                200,
+                r#"{"ok":true,"result":{"message_id":46,"chat":{"id":2001}}}"#,
+            ))
+        });
+        let operation = Operation::watching(Instant::now() + Duration::from_secs(5), || false);
+        let receipt = client
+            .send_html_message(ChatId(2001), &pages.pop_front().unwrap(), &[], &operation)
+            .unwrap();
+        assert_eq!(receipt.message_id, 46);
     }
 }

@@ -619,7 +619,27 @@ impl BotClient {
         buttons: &[&[InlineButton<'_>]],
         operation: &Operation,
     ) -> Result<Receipt, Error> {
-        let body = message_body(chat_id, text, buttons);
+        self.send_message_body(chat_id, message_body(chat_id, text, buttons), operation)
+    }
+
+    fn send_html_message(
+        &self,
+        chat_id: ChatId,
+        text: &str,
+        buttons: &[&[InlineButton<'_>]],
+        operation: &Operation,
+    ) -> Result<Receipt, Error> {
+        let mut body = message_body(chat_id, text, buttons);
+        body["parse_mode"] = json!("HTML");
+        self.send_message_body(chat_id, body, operation)
+    }
+
+    fn send_message_body(
+        &self,
+        chat_id: ChatId,
+        body: Value,
+        operation: &Operation,
+    ) -> Result<Receipt, Error> {
         receipt(
             chat_id,
             self.json_cancellable(Method::SendMessage, &body, operation)?,

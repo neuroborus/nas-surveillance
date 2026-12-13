@@ -115,9 +115,11 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
                     let body: Value =
                         serde_json::from_slice(&request_bytes(request).await?).unwrap();
                     let text = body["text"].as_str().unwrap();
-                    if text.starts_with("Desired state:") || text.starts_with("Available commands")
+                    if text.starts_with("<b>Surveillance status</b>")
+                        || text.starts_with("<b>Available commands</b>")
                     {
                         assert_eq!(body["chat_id"], 2001);
+                        assert_eq!(body["parse_mode"], "HTML");
                         replies.send(text.to_owned()).unwrap();
                         return Ok(held(&reply_releases).await);
                     }
@@ -203,7 +205,7 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
         .send(batch(vec![update_body(1, ALICE, "status", false)]))
         .unwrap();
     let callback_poll = next_poll(2);
-    assert!(pending(&replied).starts_with("Desired state: armed"));
+    assert!(pending(&replied).contains("Desired state: armed"));
     let first_reply = pending(&held_replies);
     transport.wait_state(|status| status.camera == TrackState::Running);
     detector.gray(0, 1, 0, true);
@@ -263,7 +265,7 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
     for _ in 0..2 {
         assert_eq!(pending(&replied), "Manual capture delivered.");
     }
-    assert!(pending(&replied).starts_with("Available commands"));
+    assert!(pending(&replied).starts_with("<b>Available commands</b>"));
     let last_reply = pending(&held_replies);
     terminal.send(async_response(401, TERMINAL_POLL)).unwrap();
     let status = eventually(|| {
@@ -697,7 +699,8 @@ fn hosted_application_paces_acknowledgements_replies_and_notices_after_rate_limi
                 "/botsynthetic/sendMessage" => {
                     let text = body["text"].as_str().unwrap();
                     if body["chat_id"] == 2001 {
-                        (replies, text, text == "Surveillance controls")
+                        assert_eq!(body["parse_mode"], "HTML");
+                        (replies, text, text == "<b>Surveillance controls</b>")
                     } else {
                         (
                             notices,
@@ -722,10 +725,10 @@ fn hosted_application_paces_acknowledgements_replies_and_notices_after_rate_limi
     let (ack_start, first_ack) = pending(&acked);
     assert_eq!(first_ack, "query-1");
     let (reply_start, first_reply) = pending(&replied);
-    assert_eq!(first_reply, "Surveillance controls");
+    assert_eq!(first_reply, "<b>Surveillance controls</b>");
     for (lane, first, second) in [
         (&acked, ack_start, "query-2"),
-        (&replied, reply_start, "Available commands"),
+        (&replied, reply_start, "<b>Available commands</b>"),
         (&notified, notice_start, "Publication or delivery failed"),
     ] {
         let (sent, text) = pending(lane);
