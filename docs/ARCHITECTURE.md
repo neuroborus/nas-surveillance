@@ -424,8 +424,8 @@ the revised budget. Legacy spool sends remain outside automatic recovery.
 
 `src/delivery/adapter.rs` owns adapter contracts and checked forwarding. The
 scheduler’s `operation` owns deadlines, cancellation, wakeups and shutdown grace.
-Its `worker` owns context, notices, checkpoints and settlement. Checkpoint handles
-retain leases. Concrete adapters own playable segmentation and network I/O.
+Its `worker` owns context, notices and media processing through settlement,
+retaining source versions and leases. Adapters own segmentation and network I/O.
 [Reviewed delivery policy](product/REQUIREMENTS.md#automatic-delivery-after-uncertain-acceptance)
 
 ### Bounded automatic delivery
