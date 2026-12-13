@@ -36,6 +36,20 @@ and the approved isolated pilot in [NAS discovery](NAS_DISCOVERY.md#isolated-pil
   idle, sustained recording through rollover, and outage/recovery for
   growth in memory, descriptors, spool and durable queue.
 
+Use distinct timed intervals for each scenario. Compare the observed
+total-NAS CPU with the specification targets of below 0.5%, 5% and 10%
+for disarmed idle, armed idle and hardware recording. Compare disarmed
+RAM with 30 MiB where practical and armed RAM with 150 MiB. Verify zero
+attributable armed-idle HDD video writes and subsecond detection.
+
+For the approved preview workload, record trigger, readiness, send start
+and acknowledgement separately. Require readiness within seven seconds of
+trigger, send start within two seconds of readiness and acknowledgement
+within 15 seconds of readiness. Use an original upload already in flight,
+an empty preview queue, no rate limit, at most 5 MB of preview payload and
+at least 10 Mbit/s available bandwidth. Report outage, interrupted transfer
+and rate-limit timings in separate intervals.
+
 ## Required scenarios
 
 | Scenario | Exercise |

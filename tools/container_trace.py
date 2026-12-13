@@ -55,7 +55,6 @@ class Trace:
     def __init__(self, args):
         self.events = []
         self.pending = {}
-        self.diagnostics = []
         self.invalid = False
         self.argv = json.dumps([APP, *args])
 
@@ -63,10 +62,7 @@ class Trace:
         line = line.rstrip("\r\n")
         prefix = PREFIX.fullmatch(line)
         if not prefix:
-            if line.startswith("strace:"):
-                self.invalid |= not bool(re.fullmatch(r"strace: Process \d+ attached", line))
-            elif line:
-                self.diagnostics.append(line)
+            self.invalid |= bool(line)
             return
         pid, line = int(prefix[1] or prefix[2]), prefix[3]
         if line.endswith("<unfinished ...>"):
@@ -82,7 +78,8 @@ class Trace:
             line = unfinished + resumed[2]
         matched = CALL.fullmatch(line)
         if matched:
-            self.events.append(Event(pid, *matched.groups()))
+            name, args, outcome = matched.groups()
+            self.events.append(Event(pid, name, args.strip(), outcome))
             return
         if status := re.fullmatch(r"\+\+\+ exited with (\d+) \+\+\+", line):
             self.finished_pending(pid)
@@ -125,14 +122,21 @@ class Trace:
                 spawned.add(event.result)
             if event.name in ("exited", "killed"):
                 exited.add(event.pid)
-        evidence(spawned == exited and {e.pid for e in self.events} <= spawned,
+        evidence(spawned - {1} == exited - {1} and {e.pid for e in self.events} <= spawned,
                  "trace lacks complete descendant exit coverage")
-        evidence(any(e.pid == 1 and e.name == "exited" and e.args == str(status) for e in self.events),
-                 "PID 1 trace exit status differs")
+        terminal = next(e for e in reversed(self.events) if e.pid == 1)
+        if 1 in exited:
+            matches = terminal.name == "exited" and terminal.args == str(status)
+        else:
+            # The kernel can retire the detached tracer when namespace PID 1
+            # exits, after strace printed the syscall but before the summary.
+            matches = (terminal.name == "exit_group" and terminal.args == str(status)
+                       and terminal.outcome == "?")
+        evidence(matches, "PID 1 trace exit status differs")
         return app
 
-    def rejection(self):
-        self.complete(1)
+    def rejection(self, status):
+        self.complete(status)
         for event in self.events:
             if event.name in {"connect", "sendto", "sendmsg", "sendmmsg"}:
                 raise TraceError("rejected startup attempted a network connection or send")
@@ -164,8 +168,8 @@ class Trace:
         self.application()
         return Custody(self.events).ready()
 
-    def shutdown(self, marker):
-        self.complete(0)
+    def shutdown(self, marker, status):
+        self.complete(status)
         Custody(self.events).shutdown(marker)
 
 
@@ -258,8 +262,8 @@ class Custody:
             for (fd, identity), end in zip(ends, ("read", "write")):
                 fds[int(fd)] = Descriptor(identity, end, "O_CLOEXEC" in args)
         elif name == "socketpair" and rv == 0 and args.startswith("AF_UNIX, "):
-            # Unix detector streams have separate endpoint inode numbers.
-            ends = re.findall(r"(\d+)<(UNIX-STREAM:\[\d+(?:->\d+)?\])>", args)
+            # Decoded seqpacket pairs use UNIX: while stream pairs use UNIX-STREAM:.
+            ends = re.findall(r"(\d+)<(UNIX(?:-STREAM)?:\[\d+(?:->\d+)?\])>", args)
             if len(ends) != 2:
                 self.unknown_fd_history = True
                 return
@@ -353,7 +357,7 @@ class Custody:
             if desc and desc.identity == match[2]:
                 source = self.group[pid]
                 output = self.source_outputs.get(source)
-                if name in WRITE and fd == 1 and output and desc.identity == output[0]:
+                if name in WRITE and desc.end == "write" and output and desc.identity == output[0]:
                     self.media.add((source, desc.identity))
                 elif self.group[pid] == 1 and name in READ and desc.end == "read":
                     self.received_media.add(desc.identity)

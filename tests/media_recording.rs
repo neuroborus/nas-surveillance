@@ -377,6 +377,8 @@ fn reservation(directory: PathBuf) -> PartReservation {
 
 struct StagedFragment<'a> {
     codec: String,
+    aac: Option<[i64; 4]>,
+    generation: u64,
     presentation_ns: i64,
     duration_ns: i64,
     coverage: Range<i64>,
@@ -402,6 +404,9 @@ fn committed_fragments<'a>(journal: &str, media: &'a [u8]) -> Vec<StagedFragment
         next_offset += len;
         fragments.push(StagedFragment {
             codec: fields[9].to_owned(),
+            aac: (fields[9] == "aac-lc")
+                .then(|| std::array::from_fn(|index| fields[10 + index].parse().unwrap())),
+            generation: fields[3].parse().unwrap(),
             presentation_ns: fields[4].parse().unwrap(),
             duration_ns: fields[6].parse().unwrap(),
             coverage,
@@ -981,7 +986,7 @@ fn original_keeps_source_audio_offset_gap_and_sample_tails() {
             if event.source == Source::Microphone
                 && event.kind == (EventKind::Reopening { attempt: 1 })
             {
-                assert!(reopen.replace(event.at).is_none());
+                assert!(reopen.replace(event).is_none());
             }
         }
         assert_eq!(stage.collect(monitor, endpoint).unwrap(), None);
@@ -996,13 +1001,27 @@ fn original_keeps_source_audio_offset_gap_and_sample_tails() {
     let fragments = committed_fragments(&journal, &media);
     let fixture_samples = first_run.as_nanos() as i64 / NS_PER_SAMPLE;
     let complete = fixture_samples / SAMPLES;
+    let reopen = reopen.unwrap();
+    let tail_samples = fixture_samples % SAMPLES;
     assert!(
         fragments.iter().any(|fragment| {
-            fragment.codec == "aac-lc"
-                && fragment.duration_ns == fixture_samples % SAMPLES * NS_PER_SAMPLE
+            fragment.generation < reopen.generation
+                && fragment.aac == Some([RATE, SAMPLES, 0, SAMPLES - tail_samples])
+                && fragment.duration_ns == tail_samples * NS_PER_SAMPLE
         }),
         "fixture must stage the padded boundary packet"
     );
+    let reopened_input = fragments
+        .iter()
+        .filter(|fragment| {
+            fragment.generation == reopen.generation
+                && fragment.aac == Some([RATE, SAMPLES, 0, 0])
+                && fragment.duration_ns == SAMPLES * NS_PER_SAMPLE
+        })
+        .map(|fragment| fragment.presentation_ns)
+        .min()
+        .expect("fixture must stage a fully playable reopened AAC unit");
+    assert!(reopened_input >= reopen.at.as_nanos() as i64 - NS_PER_SAMPLE);
 
     let publisher = OriginalPublisher::new(&settings, 1).unwrap();
     let Publication::Ready(report) = publisher
@@ -1056,9 +1075,10 @@ fn original_keeps_source_audio_offset_gap_and_sample_tails() {
     let reopened = frames[complete as usize].0;
     let first_end = first + complete * SAMPLES;
     let gap = timestamp_ns(first_end)..timestamp_ns(reopened);
-    let reopen_ns = reopen.unwrap().as_nanos() as i64;
     assert!(gap.end - gap.start >= 100_000_000);
-    assert!((reopen_ns - NS_PER_SAMPLE..=reopen_ns + 100_000_000).contains(&gap.end));
+    // Reopening starts the attempt. The first fully playable staged unit
+    // anchors resumed audio after source setup and AAC priming.
+    assert!((gap.end - reopened_input).abs() <= NS_PER_SAMPLE);
     assert!(report.missing_audio_ns.iter().any(|span| {
         (span.start - gap.start).abs() <= NS_PER_SAMPLE
             && (span.end - gap.end).abs() <= NS_PER_SAMPLE

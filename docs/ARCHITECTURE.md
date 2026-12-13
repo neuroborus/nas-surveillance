@@ -984,7 +984,7 @@ at that revision. Stable device selection, long-run synchronization and
 full-service acceptance remain pending.
 [Physical qualification](NAS_DISCOVERY.md#va-api-decode-qualification) ·
 [Component measurements](MEASUREMENTS.md#ubuntu-2604-media-assembly) ·
-[Synthetic fixtures](TESTING.md#acceptance-evidence)
+[Component evidence](TESTING.md#component-evidence)
 
 | Decision | Evidence needed |
 | --- | --- |

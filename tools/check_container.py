@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import select
 import shutil
 import signal
 import socket
@@ -46,6 +47,9 @@ DOCKER_MANIFEST = "application/vnd.docker.distribution.manifest.v2+json"
 DOCKER_CONFIG = "application/vnd.docker.container.image.v1+json"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 WORK_SECONDS = 60
+TRACE_DIR = "trace"
+TRACE_TARGET = "/gate-trace"
+TRACE_FILE = "syscalls"
 MAX_TRACE_BYTES = 64 * 1024 * 1024
 MARKER_TOLERANCE = 0.14
 
@@ -755,7 +759,7 @@ class Gate:
         self.receipt = {"revision": self.commit, "platform": "linux/amd64", "bases": bases,
                         "manifest_digest": sha(manifest), "config_digest": sha(config),
                         "diff_ids": diff_ids, "docker_save_digest": file_sha(self.saved),
-                        "host_store": self.docker.store, "local_tag": self.tag,
+                        "host_store": self.docker.store, "buildkit": buildkit, "local_tag": self.tag,
                         "engine_local_image_id": self.image_id}
 
     def claim(self, name):
@@ -816,9 +820,12 @@ class Gate:
                 -f lavfi -i testsrc2=size=32x32:rate=10 -f lavfi -i sine=sample_rate=16000 \
                 -t 0.2 -c:v libx264 -c:a aac -f mpegts -y /dev/null
             """, timeout=45).decode()
+        hwaccels = self.helper("ffmpeg -hide_banner -hwaccels")
+        require(b"vaapi" in hwaccels.splitlines(), "installed image hardware acceleration missing (vaapi)")
         for feature in (r"^ffmpeg version 8\.0\.1-3ubuntu2\b", r"^ffprobe version 8\.0\.1-3ubuntu2\b",
                         r"libsqlite3\.so", r"libasound\.so", r"libavcodec\.so", r"^-readrate_initial_burst\b",
-                        r"^\s+fd\s*$", r"\blibx264\b", r"\baac\b", r"\bh264\b", r"\bvaapi\b",
+                        r"^\s+fd\s*$", r"\blibx264\b", r"\baac\b", r"\bh264\b",
+                        r"^\s*V[.A-Z]{5}\s+h264_vaapi\s",
                         r"\blavfi\b", r"\badts\b", r"\bmpegts\b", r"\brawvideo\b", r"\bpcm_s16le\b"):
             require(re.search(feature, result, re.M), f"installed image capability missing ({feature})")
 
@@ -867,12 +874,17 @@ class Gate:
         entrypoint = entrypoint or [APP]
         if tracer:
             tool_dir, executable = tracer
-            entrypoint = [f"/gate-tracer/{executable}", "-D", "-f", "-yy", "-s", "128",
+            trace_dir = self.work / TRACE_DIR
+            entrypoint = ["/lib64/ld-linux-x86-64.so.2", "--library-path", "/gate-tracer",
+                          "--argv0", "strace", f"/gate-tracer/{executable}",
+                          "-D", "-f", "-q", "-yy", "-s", "128",
                           "-e", "trace=%process,%file,%network,%desc,%signal,futex,memfd_create,"
                                 "io_uring_setup,io_uring_enter,io_uring_register",
-                          "-o", "/proc/self/fd/2", "--", APP]
-            options["volumes"] = [mount(str(tool_dir).replace("$", "$$"), "/gate-tracer", True)]
-            binds.append(bound_mount(tool_dir, "/gate-tracer", True))
+                          "-o", f"{TRACE_TARGET}/{TRACE_FILE}", "--", APP]
+            mounts = [(tool_dir, "/gate-tracer"), (trace_dir, TRACE_TARGET)]
+            options["volumes"] = [mount(str(path).replace("$", "$$"), target, True)
+                                  for path, target in mounts]
+            binds.extend(bound_mount(path, target, True) for path, target in mounts)
         if entrypoint != [APP]:
             options["entrypoint"] = [value.replace("$", "$$") for value in entrypoint]
         override = self.work / "isolated.yml"
@@ -881,7 +893,17 @@ class Gate:
         settings = "".join(f"    {key}: {json.dumps(value)}\n" for key, value in options.items())
         override.write_text("services:\n  surveillance:\n    devices: !reset []\n"
                             "    group_add: !reset []\n" + settings)
-        with cleanup_after(lambda: self.remove_container(name)):
+        with contextlib.ExitStack() as cleanup:
+            if tracer:
+                trace_dir.mkdir(mode=0o755)
+                cleanup.callback(trace_dir.rmdir)
+                trace_fifo = trace_dir / TRACE_FILE
+                os.mkfifo(trace_fifo, 0o600)
+                cleanup.callback(trace_fifo.unlink)
+                # The mapped service only needs to open the FIFO for writing.
+                trace_dir.chmod(0o755)
+                trace_fifo.chmod(0o622)
+            cleanup.enter_context(cleanup_after(lambda: self.remove_container(name)))
             self.claim_scratch(fixture.size)
             self.compose_owned = True
             result = self.compose(fixture, "create", "--pull", "never", "--no-build",
@@ -1080,22 +1102,41 @@ class Attached:
         self.docker = gate.docker
         self.trace = Trace(traced_args) if traced_args is not None else None
         self.lock = threading.Lock()
+        self.trace_done = threading.Event()
+        self.trace_cancelled = threading.Event()
         self.stdout = bytearray()
         self.stderr = bytearray()
         self.failure = None
         self.started = time.monotonic()
-        command = [*self.docker.command(), "container", "start", "-a", name]
+        self.readers = []
+
+    @contextlib.contextmanager
+    def start(self, trace_path):
+        command = [*self.docker.command(), "container", "start", "-a", self.name]
         self.process = subprocess.Popen(command, cwd=ROOT, env=self.docker.env,
                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, start_new_session=True)
-        self.readers = [threading.Thread(target=self.read, args=(self.process.stdout, False)),
-                        threading.Thread(target=self.read, args=(self.process.stderr, True))]
-        for reader in self.readers:
-            reader.start()
+        unclaimed = [self.process.stdout, self.process.stderr]
+        try:
+            with cleanup_after(self.close):
+                for stream, stderr in ((self.process.stdout, False), (self.process.stderr, True)):
+                    self.start_reader(self.read, stream, stderr)
+                    unclaimed.remove(stream)
+                if trace_path is not None:
+                    self.start_reader(self.read_trace, trace_path)
+                yield self
+        finally:
+            for stream in unclaimed:
+                stream.close()
+
+    def start_reader(self, target, *args):
+        reader = threading.Thread(target=target, args=args)
+        reader.start()
+        self.readers.append(reader)
 
     def read(self, stream, stderr):
         try:
-            limit = MAX_TRACE_BYTES if stderr and self.trace else 256 * 1024
+            limit = 256 * 1024
             total = 0
             with stream:
                 for raw in iter(lambda: stream.readline(256 * 1024), b""):
@@ -1103,13 +1144,53 @@ class Attached:
                     with self.lock:
                         if total > limit or len(raw) >= 256 * 1024:
                             self.failure = "attached output exceeded the bounded evidence buffer"
-                        elif stderr and self.trace:
-                            self.trace.feed(raw.decode("utf-8", "replace"))
                         else:
                             (self.stderr if stderr else self.stdout).extend(raw)
         except (OSError, ValueError):
             with self.lock:
                 self.failure = "attached output could not be collected"
+
+    def read_trace(self, path):
+        fd = None
+        pending = b""
+        total = 0
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            while not self.trace_cancelled.is_set():
+                done = self.trace_done.is_set()
+                if not done and not poller.poll(50):
+                    continue
+                try:
+                    chunk = os.read(fd, 64 * 1024)
+                except BlockingIOError:
+                    if done:
+                        break
+                    continue
+                total += len(chunk)
+                lines = (pending + chunk).split(b"\n")
+                pending = lines.pop()
+                require(total <= MAX_TRACE_BYTES and len(pending) < 256 * 1024,
+                        "trace exceeded the bounded evidence buffer")
+                with self.lock:
+                    for line in lines:
+                        self.trace.feed(line.decode("utf-8", "replace"))
+            if not self.trace_cancelled.is_set():
+                require(not pending, "trace ended with an incomplete line")
+        except (GateError, OSError) as error:
+            with self.lock:
+                self.failure = str(error) if isinstance(error, GateError) else "trace could not be collected"
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def join_readers(self):
+        deadline = time.monotonic() + 2
+        for reader in self.readers:
+            reader.join(max(0, deadline - time.monotonic()))
+        require(not any(reader.is_alive() for reader in self.readers),
+                "attached output collectors did not stop")
 
     def elapsed(self):
         return time.monotonic() - self.started
@@ -1120,21 +1201,26 @@ class Attached:
         except subprocess.TimeoutExpired:
             raise GateError("container did not exit within its monotonic deadline") from None
         require(time.monotonic() <= deadline, "container did not exit within its monotonic deadline")
-        for reader in self.readers:
-            reader.join()
-        require(self.failure is None, self.failure)
         state = self.docker.inspect("container", self.name)["State"]
         require(state["Status"] == "exited" and not state["OOMKilled"] and not state.get("Error")
                 and self.process.returncode == state["ExitCode"], "attached and inspected exit states disagree")
+        self.trace_done.set()
+        self.join_readers()
+        require(self.failure is None, self.failure)
         return state["ExitCode"]
 
     def close(self):
-        if self.process.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(self.process.pid, signal.SIGKILL)
-            self.process.wait()
-        for reader in self.readers:
-            reader.join()
+        self.trace_cancelled.set()
+        try:
+            if self.process.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self.process.pid, signal.SIGKILL)
+                try:
+                    self.process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    raise GateError("Docker attachment did not stop") from None
+        finally:
+            self.join_readers()
 
     def ready(self):
         with self.lock:
@@ -1144,11 +1230,15 @@ class Attached:
 
 @contextlib.contextmanager
 def attach(gate, name, traced_args=None):
-    process = Attached(gate, name, traced_args)
-    try:
-        yield process
-    finally:
-        process.close()
+    with contextlib.ExitStack() as cleanup:
+        trace_path = None
+        if traced_args is not None:
+            # Anchor both ends until the separately owned reader has stopped.
+            trace_path = gate.work / TRACE_DIR / TRACE_FILE
+            anchor = os.open(trace_path, os.O_RDWR | os.O_NONBLOCK)
+            cleanup.callback(os.close, anchor)
+        with Attached(gate, name, traced_args).start(trace_path) as process:
+            yield process
 
 
 def verify_live_scratch(output, size):
@@ -1218,13 +1308,11 @@ def startup_trials(gate, tracer):
                             args = ["--config", CONFIG, *option]
                             with gate.trial(inputs, args, tracer=tracer if traced else None) as name:
                                 with attach(gate, name, args if traced else None) as process:
-                                    require(process.wait(process.started + 30) == 1, "expected application exit 1")
+                                    status = process.wait(process.started + 30)
+                                    require(status == 1, "expected application exit 1")
                                     if traced:
-                                        process.trace.rejection()
-                                        stderr = process.trace.diagnostics
-                                    else:
-                                        stderr = process.stderr.decode("utf-8", "replace").splitlines()
-                                    require(not process.stdout and stderr == [message],
+                                        process.trace.rejection(status)
+                                    require(not process.stdout and process.stderr == (message + "\n").encode(),
                                             "expected exact redacted boundary or role diagnostic")
                             require(inputs.snapshot() == before,
                                     "rejected startup changed fixture entries or database bytes")
@@ -1384,9 +1472,9 @@ def shutdown_trial(gate, args, tracer, shutdown_seconds):
                         break
                     time.sleep(0.08)
                 if not marker or process.elapsed() >= WORK_SECONDS:
-                    if process.process.poll() is not None and process.wait(time.monotonic() + 2) == 0:
+                    if process.process.poll() is not None and (status := process.wait(time.monotonic() + 2)) == 0:
                         if tracer:
-                            process.trace.complete(0)
+                            process.trace.complete(status)
                         raise WorkloadRace("application completed before live synthetic source evidence")
                     raise GateError("work window ended without PID 1 and active synthetic FFmpeg"
                                     + (" with open observed source pipes" if tracer else " process inventory"))
@@ -1394,15 +1482,18 @@ def shutdown_trial(gate, args, tracer, shutdown_seconds):
                 delivered = gate.docker.call("container", "kill", "--signal", "SIGTERM", name,
                                              timeout=shutdown_seconds, check=False)
                 if delivered.returncode != 0:
-                    if process.process.poll() is not None and process.wait(deadline) == 0:
+                    if process.process.poll() is not None and (status := process.wait(deadline)) == 0:
                         if tracer:
-                            process.trace.complete(0)
+                            process.trace.complete(status)
                         raise WorkloadRace("synthetic workload completed before Docker SIGTERM")
                     raise GateError("Docker failed to send SIGTERM to the active workload")
-                require(process.wait(deadline) == 0,
+                status = process.wait(deadline)
+                require(status == 0,
                         "SIGTERM shutdown missed the reviewed bound or exited nonzero")
                 if tracer:
-                    process.trace.shutdown(marker)
+                    process.trace.shutdown(marker, status)
+                    require(not process.stdout and not process.stderr,
+                            "traced shutdown emitted unexpected application output")
                 else:
                     for pid, start_time in seen.items():
                         stamp = proc_stamp(pid)

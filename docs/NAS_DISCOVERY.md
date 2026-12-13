@@ -72,13 +72,21 @@ probe below. Service-path permissions remain to be verified.
 
 ## Stock NAS scratch compatibility
 
-On 2026-12-12, a disposable component trial verified receiving image
-identity after save/load on stock UGOS Docker Engine 29.6.2. The daemon
-rejected service-level tmpfs with `noswap` at start. Stock Compose 5.1.3
-successfully mounted an 8,388,608-byte local-driver tmpfs volume with copy-up
-disabled, mode `0700`, UID/GID `65532:65532`, and `noswap,noexec,nodev,nosuid`
-under a read-only root. Scratch was empty after stop/start. The disposable
-resources were removed and the six-service baseline was unchanged.
+On 2026-12-12, disposable save/load trials on stock UGOS Docker Engine
+29.6.2, Compose 5.1.3, overlay2, cgroups v2 and Linux 6.18.15 verified raw
+receiving config bytes, ordered DiffIDs and receiving tag/container image
+identity. The daemon rejected service-level tmpfs with `noswap` at start
+(records `20261212T082659-01` through `20261212T082703-01`). Stock Docker
+CLI and Compose then mounted an 8,388,608-byte local-driver tmpfs volume
+with copy-up disabled, mode `0700`, UID/GID `65532:65532` and live
+`noswap,noexec,nodev,nosuid` under a read-only root. Scratch was empty
+after stop/start. The disposable resources were removed and the six-service
+baseline matched.
+
+| Component | Receiving records | Transfer tar SHA-256 | Raw config SHA-256 |
+| --- | --- | --- | --- |
+| Stock CLI | `20261212T082804-01` through `20261212T082810-01` | `c00aa2460b88a11765ec5c88e2e0a2c0701d6e9fb90942396e1c24a6c5758de5` | `ee74bdcb61e88ab7e3c204e252821c332c5bdd3c4a7b8be47d74051b3e72e02d` |
+| Stock Compose | `20261212T083011-01` through `20261212T083017-01` | `944008881b0952e2ff9a1346ff4aef8dd941e9bb1acf1da4b2b211ae0851a87f` | `f8c6537204291bb354edea756660a010b923bddb78ac921a140832c7b321c492` |
 
 The accepted Compose files resolved in all four variants under stock
 Compose 5.1.3, using read-only configuration access and anonymous in-memory
@@ -86,7 +94,8 @@ definitions. The private component receipts are `nas-scratch-compatibility.md`
 and `nas-compatible-scratch-stock-compose-four-variants.log`. Exact receiving
 image, mounts, scratch and restart acceptance remain with the supervisor
 under the separately authorized NAS pilot.
-[Scratch delta and HOST evidence](TESTING.md#release-package-gates)
+[Scratch delta and HOST evidence](TESTING.md#release-package-gates) ·
+[Release handoff and scratch procedures](OPERATIONS.md#compose-and-scratch)
 
 ## Container probe evidence
 
@@ -202,7 +211,7 @@ their dedicated image tag.
 The normal binary, production image and full-service target acceptance
 remain pending.
 [Resource observations](MEASUREMENTS.md#ubuntu-2604-media-assembly) ·
-[Synthetic fixtures](TESTING.md#acceptance-evidence)
+[Component evidence](TESTING.md#component-evidence)
 
 ## Isolated pilot
 

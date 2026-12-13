@@ -838,43 +838,34 @@ the historical `just check-transfer` recipe.
 
 ## Release package gates
 
-Native FINALIZE owns exactly `CARGO_NET_OFFLINE=true just check`,
-`CARGO_NET_OFFLINE=true just check-media`, and `git diff --check HEAD` for
-this assembly. Runner uses separate gates for the complete
-tracked and untracked inventory, specification byte identity against the parent,
-and `git diff --no-index --check /dev/null <file>` for each added file outside
-the index. The repository validator regression under [local gates](#local-gates)
-belongs to independent inventory review.
+Runner FINALIZE owns the frozen Native workspace and media checks, offline HOST
+regressions, whitespace and release identity checks. Run the workspace gate with
+Rust and Cargo 1.100.1 and `RUST_TEST_THREADS` unset, then the timed media gate
+with one test thread. The two Cargo gates run serially.
 
-In the earlier supervisor dependency experiments, both pinned bases installed
-their signed, locked downloads from read-only mounts with the build network
-disabled. The builder installed six packages and reported Rust 1.100.1 and
-SQLite 3.40.1. The runtime installed 205 packages. FFmpeg and FFprobe reported
-8.0.1-3ubuntu2, and the installed ALSA, SQLite and Intel iHD packages matched
-the recorded versions. A separate disposable dual export on Docker Engine
-29.10.1 and Compose v5.8.1 preserved byte-identical image configs from OCI
-export through Docker load and save. The disposable container's image matched
-the verified local tag. The raw OCI manifest and the engine's
-`.Descriptor.digest` and tag `.Id` were
-`sha256:9cf58871e40cddf629bb5028fad2cf98d327202c0fffc61ff000fdccf1a4cb87`.
-The shared config digest was
-`sha256:0d434d9eacf800763dee63a46e700ec24377a218816def4f1b3f5cc89ec2e831`.
-The exact Docker save archive hashed to
-`sha256:73835f9bb22e501c03133e55c143a917509f75bf42280359bbba0295bcc32a25`.
-These receipts cover dependency experiments and image creation identity.
+The package checkpoint `c1876d08ec468dddbe37923b4c36cf261607d53d` passed
+fresh no-cache `builder-deps` and `runtime-deps` builds and all four normalized
+Compose variants. Pinned bases installed signed, locked downloads from
+read-only mounts with networking disabled. The builder installed six packages
+and verified Rust 1.100.1 and SQLite 3.40.1. The runtime installed 205 packages
+and verified FFmpeg/FFprobe 8.0.1-3ubuntu2, ALSA, SQLite and Intel iHD.
+The earlier parent `09aa780ffa032c9adb32212c1314e3f07e8e2fc5` failed the
+HTTPS bootstrap with APT exit 100. The pinned Rust CA bundle enabled verified
+bootstrap. The runtime used stock Ubuntu CA trust.
 
-On the exact parent `09aa780ffa032c9adb32212c1314e3f07e8e2fc5`, the
-supervisor built `builder-deps` with six locked changes and verified Rust
-1.100.1 and SQLite 3.40.1. All four production Compose variants passed
-configuration checks. `runtime-deps` failed in `ubuntu-bootstrap` with APT
-exit 100 after the HTTP snapshot redirected to HTTPS and the minimal Ubuntu
-base could not verify the TLS certificate.
-
-In an isolated patch experiment, the read-only pinned Rust CA bundle let
-bootstrap verify the signed Ubuntu HTTPS snapshot, exact metadata and locked
-CA package. All 205 locked Ubuntu packages installed with networking disabled
-and the stock Ubuntu CA package supplied runtime trust. The dependency root
-excluded the bootstrap trust mount, archives and APT lists.
+The supervisor's local amd64 Docker socket, dockerd, default seccomp, Engine
+29.10.1 and Compose 5.8.1 trials qualified HOST gate
+`79d918c3efb6114fd7dcd9742870e8f28cab63b4` (private `host-gate-receipt.md`).
+The disposable exporter fixture used BuildKit
+`sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c`.
+The fresh HOST save and OCI export configs matched byte for byte, and the
+disposable container used the verified local tag. An earlier disposable dual
+export recorded the manifest, config and Docker save archive SHA-256 digests
+`9cf58871e40cddf629bb5028fad2cf98d327202c0fffc61ff000fdccf1a4cb87`,
+`0d434d9eacf800763dee63a46e700ec24377a218816def4f1b3f5cc89ec2e831` and
+`73835f9bb22e501c03133e55c143a917509f75bf42280359bbba0295bcc32a25`.
+The exporter fixture established packaging and creation identity.
+The integrated CLI outcome was pending.
 
 The accepted scratch delta starts at `9524685de70c19137c12bcef070973e436805241`
 and includes `4bfc0857cc2916d1d9ffa7f2414e8beb6e985e16` and
@@ -888,111 +879,110 @@ stop/start emptiness and scoped cleanup. Exact release acceptance is pending.
 
 ### Supervisor container gate
 
-Run on the authorized Linux amd64 workstation after Runner releases the clean
-combined revision. Use Python 3.11 or later with SQLite 3.37 or later, local
-Docker Engine, Buildx with both archive exporters and Compose with `!reset`.
-The gate checks Docker and Buildx selections and pins its disposable builder
-to the repository digest of the local `moby/buildkit:buildx-stable-1` image.
+Run on the authorized Linux amd64 workstation after exact clean release.
+Use Python 3.11+, SQLite 3.37+, local Docker, Buildx with both archive
+exporters and Compose with `!reset`. The disposable builder selects an
+immutable BuildKit RepoDigest from the local `moby/buildkit:buildx-stable-1`
+image. Record the selected reference from the export receipt. Use the
+[release handoff command](OPERATIONS.md#build-and-handoff) with a new export
+directory and the independently reviewed private TOML
+receipt. It supplies the full `revision`, measured `shutdown_seconds`, and
+source-crop-derived `flash_seconds.original` and `flash_seconds.preview`
+onsets relative to each first decoded frame. List every complete source-derived
+marker in order within each output's common A/V interval, excluding 140 ms
+at each edge. Each schedule requires at least two usable markers. Missing,
+stale or malformed receipts make the gate unavailable.
 
-```bash
-just check-container --tracer "$tracer_executable" --tracer-dir "$tracer_bundle" \
-  --diagnostic-receipt "$reviewed_diagnostic_receipt"
-```
+Use the signed Ubuntu snapshot `strace` package `6.19+ds-0ubuntu5` and its
+reviewed dependency bundle read-only. The image loader sets a tracer-local
+library search path. Detached `strace -D -f -q` keeps the exact application
+as PID 1 under stock seccomp, with no added privileges. A separate read-only
+FIFO bind carries bounded in-memory trace data while stdout and stderr stay
+independent. An observed terminal PID 1 `exit_group` can back the exact
+attached and inspected result when only its own exit summary is absent.
+Every descendant still requires traced closure.
 
-Supply the supervisor's independently reviewed diagnostic integration receipt
-as a private TOML file outside the release. Set `revision` to the full Git
-commit ID of the accepted combined tree and `shutdown_seconds` to the
-reviewed SIGTERM deadline. Set `flash_seconds.original` and
-`flash_seconds.preview` to the ordered flash onset times for each output in
-seconds from its first decoded video frame. List all complete markers in the
-shared A/V interval, excluding the 140 ms at either end. Each schedule
-requires at least two markers so the gate can measure drift. The gate checks
-the receipt's revision against the clean tree it builds and reports the
-bound it applies. Missing, malformed or stale receipts make the gate
-unavailable.
+The gate verifies signed package and tool versions, VA-API advertisement and
+the H.264 VA-API encoder. Scoped physical hardware remains a NAS check.
+One locked amd64 Buildx build with provenance and SBOM disabled verifies the
+OCI and Docker export identities, raw manifest and config, ordered DiffIDs and
+fresh HOST save config. Retain the exact transfer tar, its SHA-256, metadata,
+bases, engine/store and local tag ID. Inspect all four Compose variants and
+the isolated container before start. Verify scratch mount flags, UID/GID,
+mode and capacity, and emptiness on restart of the same container.
 
-Provision the removable tracer outside the release from the signed Ubuntu
-snapshot `strace` package `6.19+ds-0ubuntu5`. The trial mounts the bundle
-read-only and uses detached `strace -D -f` to let the installed application
-run as PID 1. The supervisor's component experiment used normal seccomp,
-all capabilities dropped, UID/GID 65532, a read-only root and no network.
-A disposable synthetic process stayed PID 1, received Docker SIGTERM, reaped
-its known child with `wait4` before exit 0 and removed its owned artifacts.
-The tracer bundle and raw fixture observations stay outside Runner.
+Ordinary trials check missing binds, read-only validation, exact redacted
+rejection with absent or unchanged pre-migration databases, both decoded
+synthetic outputs and joined SIGTERM shutdown. Traced rejections prove zero
+attempted capture opens or outbound connections. Traced shutdown proves
+both live FFmpeg sources, PID 1 SIGTERM receipt, descendant reaping and
+endpoint release. The offline fixtures use mocked Docker. Exact release
+HOST, physical NAS, live Telegram and performance receipts remain pending.
 
-The supervisor verifies package and tool identity in `builder-deps` and
-`runtime-deps`. The gate builds the locked release and verifies the OCI manifest,
-raw config, exporter archive, exact saved archive and ordered DiffIDs. It
-resolves the [production Compose files](DEVELOPMENT.md#release-package-assets)
-for base, ALSA, VA-API and combined variants using synthetic paths without
-starting services. The contract checks isolation, devices and groups, disjoint
-mount targets, the token file grant and project-local scratch with copy-up disabled.
-The isolated trials verify the engine-local image ID and effective mounts before
-start. The scratch probe checks live mount flags, UID/GID, mode and byte capacity,
-writes a marker, and verifies empty scratch across stop/start using the verified
-container ID. Cleanup removes owned containers by ID before the verified scratch
-volume. Offline restart and cleanup name-reuse regressions run with
-`python3 -B -m unittest discover -s tools -p test_check_container.py`.
-
-Ordinary trials check missing bind sources, read-only config validation, exact
-redacted rejections with absent or unchanged pre-migration databases, both
-decoded synthetic MP4 timelines, and bounded SIGTERM during active capture.
-Traced trials verify exact exec through exit and zero attempted capture-device
-opens or outbound connections on rejection. Traced shutdown observes FFmpeg
-activity and open source endpoints before SIGTERM, then signal receipt, exact
-source reaps and custody release before application exit. Fixture and process
-inventories distinguish application cleanup from supervisor teardown.
-
-Pass `--export-dir` with a new directory to retain `release.tar`, the raw OCI
-manifest and config, and a sanitized receipt. The NAS receiving engine must
-independently verify and load that same archive under the separately
-authorized pilot. Full HOST acceptance, physical camera and microphone
-trials, live Telegram and the performance criteria remain pending.
+The prior Ubuntu 26.04 diagnostic checkpoint `49c525cdd97ac3eab1f64b945608ae42f3da0b40`
+passed five end-to-end and nine media checks under pinned minimal Ubuntu
+26.04.1. The private `diagnostic-ubuntu-component-receipt.md` binds suite log
+SHA-256 `1e4115c53fee50d103aa863e83f17c66ceb23efc85227c91bcd2b1ed9471514a`.
+The private `host-separate-trace-receipt.md` and
+`host-live-source-trace-receipt.md` record FIFO isolation and a 0.1346 s
+SIGTERM trial with both live sources. Keep the two-session waveform and
+source-crop diagnostic receipt private and regenerate it for a changed revision.
+[Other source receipts](#accepted-release-source-receipts)
 
 ## Acceptance evidence
 
-Each criterion in the [product checklist](product/TECHNICAL_SPECIFICATION.md#11-acceptance-criteria)
-currently has status **NOT RUN**. Track each criterion with its observed
-PASS, FAIL, BLOCKED or NOT RUN result, tested version and configuration,
-reproduction procedure, and sanitized evidence. Keep workstation tests distinct
-from live target receipts and distinguish measured results from spec targets.
-The [measurements plan](MEASUREMENTS.md) covers the target resource scenarios.
+Record the result of each [§11 criterion](product/TECHNICAL_SPECIFICATION.md#11-acceptance-criteria)
+as `PASS`, `FAIL`, `BLOCKED` or `NOT RUN`. Each row below targets the exact
+clean packaged commit from Runner, using the HOST-verified image and the
+inspected isolated configuration for that row. The full revision, image
+manifest/config/DiffIDs, configuration and grant identities, scenario
+duration or deadline, and sanitized receipt are pending for every row.
+Record these fields with each result. The supervisor owns the listed phases
+after release. Component receipts are tracked [separately](#component-evidence).
 
-The original Bookworm NAS probe produced valid AAC but no camera frames cleared
-timestamp validation. The timing correction passed capture on Bookworm and
-Ubuntu 24.04. Its initial Ubuntu 26.04 run failed V4L2 startup because FFmpeg 8
-rejected the legacy decoder flag. A wrapper-assisted hardware probe succeeded
-with the explicit argument value, and the exact reviewed FFmpeg correction
-later passed component capture on Ubuntu 26.04 and 24.04 without the wrapper.
-The reviewed VA-API decode component passed a short and a sustained
-Bookworm probe. On 2026-12-11 the supervisor also qualified physical capture
-and independent H.264 decode from exact assembly revision
-`dae38b5dd537f318ecb041fb0a724178cfb4d728` on Ubuntu 26.04 with FFmpeg
-8.0.1-3ubuntu2 and the explicit input option supplied directly by the source.
-On the same revision and runtime, 11/11 recording fixtures passed in 52.27
-seconds and 12/12 transfer fixtures passed in 31.44 seconds. The recording
-cases covered crash recovery, synchronization, coverage and sample-accurate
-caps. The transfer cases covered hard byte ceilings, playable splits, AAC
-sample gaps, exact retry boundaries and cancellation. The synthetic test
-containers were non-root, read-only and network-disabled. The supervisor
-removed the temporary images after the tests.
-[VA-API decode qualification](NAS_DISCOVERY.md#va-api-decode-qualification) ·
+Apply the [pilot egress procedure](OPERATIONS.md#pilot-and-teardown) throughout
+this ledger. Run physical capture with inspected network isolation and
+dedicated stores that stay offline across restart and restore. Use separate,
+fresh stores for authorized synthetic-only Telegram trials. Keep live media
+checks pending, including preview and finalized delivery, oversized-event
+segmentation, snapshots, clips and in-flight transfer recovery, until a
+verified synthetic-only source is available to packaged normal mode.
+Control-only checks may proceed where capture is unnecessary. A row
+requiring physical capture and live control together stays pending if the
+exact release cannot exercise it within this scope. Record partial results
+and standalone synthetic sends as component evidence.
+
+| §11 | Phase | Bounded procedure and pass condition | Status |
+| --- | --- | --- | --- |
+| 1 | NAS and Telegram | Start verified Compose, observe through the preset startup window, inspect redacted logs and check authorized fresh-disarmed status. | NOT RUN |
+| 2 | NAS with Telegram control | During a scoped capture, verify non-root V4L2, ALSA and VA-API with exact grants and active hardware encoding. | NOT RUN |
+| 3 | Telegram | Arm and disarm, restarting after each transition. Verify persisted intent through authorized status. | NOT RUN |
+| 4 | NAS with Telegram control | Disarm after active capture. Verify release of camera, mic and media workers within the approved shutdown bound. | NOT RUN |
+| 5 | NAS with Telegram control | Compare fixed runs with a significant scene change, gradual drift and noise. Decode a playable HDD recording triggered by the significant change and verify no routine activation for the controls. | NOT RUN |
+| 6 | NAS with Telegram control | Apply a timed, rapid global brightness change and decode a playable HDD recording triggered by that change. | NOT RUN |
+| 7 | Telegram | With synthetic media, verify playable first five post-trigger seconds within the approved readiness and delivery bounds, then delivery of the complete finalized event. [Timing protocol](MEASUREMENTS.md#method) | NOT RUN |
+| 8 | NAS with Telegram control and fixtures | Trigger and stabilize. Decode the HDD original with available pre-roll and verify closure. Use a deterministic clock to verify 30-day expiry from closure and cleanup. | NOT RUN |
+| 9 | NAS and Telegram | Decode correlated physical A/V cues locally in original, preview and manual clip wherever the isolated release can exercise them. Interrupt the scoped mic, verify playable video-only output, then verify sync after recovery. Exercise Telegram delivery separately with synthetic media. | NOT RUN |
+| 10 | NAS with Telegram control | Sustain activity through a full real-time 60-minute rollover and seal the next part. Decode adjacent independently playable, keyframe-safe parts in one incident. Measure correlated physical visual/audio cues, decoded frame and packet timestamps, A/V offset and drift through the run and across the boundary. Require no intentional gap and both stream tails within each 3,600-second cap. | NOT RUN |
+| 11 | Telegram | Force one oversized synthetic event. Decode all delivery segments with audio, compare bytes to both limits and verify the HDD original remains intact. | NOT RUN |
+| 12 | Telegram | With synthetic media, exercise photo and five-second clip commands and buttons in each of armed, disarmed and recording states. Verify unchanged intent and recording continuity. | NOT RUN |
+| 13 | NAS with Telegram control and fixtures | Check disarmed photo leaves audio closed, clip custody releases and no manual archive copy persists. Induce one confirmed retryable failure and require the original pair to retry the same payload. Separately verify release on expiry and disarm. | NOT RUN |
+| 14 | NAS, Telegram and fixtures | Decode a playable HDD recording spanning the controlled outage using cues before, during and after it. Verify pending jobs survive restart and decode crash-recovered footage in a scoped crash trial. In a separate live synthetic trial, restart mid-original transfer before acknowledgement and trace interruption, same-job retry, receipt and duplicates. With a deterministic lost response, verify durable warning, stable job/part IDs, retry of the unconfirmed part and skipping of confirmed parts. | NOT RUN |
+| 15 | NAS with Telegram control | Remove the scoped camera for one interval. Verify failure reporting, bounded reopen and recovery with a compatible node. | NOT RUN |
+| 16 | NAS measurements with Telegram control | Sample armed idle under the approved workload and verify zero attributable HDD video writes. Report incidental I/O separately. | NOT RUN |
+| 17 | NAS with Telegram control and fixtures | Exercise archive pressure, timed expiry and reclamation. Require refusal under pressure and protection of unexpired originals, live leases and unrelated files. | NOT RUN |
+| 18 | Telegram | Exercise history, callbacks and notifications with authorized actors and routes. Deny unauthorized and revoked control, retrieval and receipt, including queued jobs. | NOT RUN |
+| 19 | NAS measurements | Run every timed measurement scenario, including Telegram control for active workloads. Record CPU, memory, I/O and applicable latency with units, peaks and elapsed time. [Scenarios](MEASUREMENTS.md#required-scenarios) | NOT RUN |
+| 20 | HOST and NAS | Verify archive handoff and receiving identity, disjoint bind roles, stock-engine scratch restart and rollback. Observe joined SIGTERM release. Match scoped cleanup and existing service health to the pretrial inventory. [Release operations](OPERATIONS.md) | NOT RUN |
+
+### Component evidence
+
+The physical Ubuntu 26.04 assembly component `dae38b5dd537f318ecb041fb0a724178cfb4d728`
+passed physical capture and independent H.264 decode, 11/11 recording
+fixtures in 52.27 s and 12/12 transfer fixtures in 31.44 s with FFmpeg
+8.0.1-3ubuntu2. Synthetic containers were non-root, read-only and network
+disabled. The supervisor removed their temporary images. A separate
+authorized 2026-12-11 probe verified hosted `BotClient::send_video` with
+a 544,839-byte synthetic five-second H.264/mono AAC MP4.
+[Capture qualifications](NAS_DISCOVERY.md#va-api-decode-qualification) ·
 [Component measurements](MEASUREMENTS.md#ubuntu-2604-media-assembly)
-
-In a separate, owner-authorized live probe on 2026-12-11, the supervising
-operator verified `BotClient::send_video`. Hosted Telegram accepted a
-544,839-byte synthetic MP4 with five seconds of H.264 video and mono AAC.
-The probe established standalone outbound transport acceptance.
-
-The supervising operator's wrong-mount and unwritable-mount acceptance
-remains pending until Runner releases the assembled checkout. Verify the actual host bind sources and their
-disjointness, including a descendant mounted directly at a separate role
-path. Verify effective access and mount identity under the non-root
-deployment identity, including a read-only mount of the same inode and
-replacement of a role mount between preflight and admission. The container
-preflight sees only its visible ancestor chains.
-
-Live acceptance remains pending. The operator owns
-target validation and Telegram relay reporting for calibration, A/V sync, full
-rollover, five-second automatic previews, delivery, deployment and resource use.
-[Initial host observations](NAS_DISCOVERY.md#initial-findings)

@@ -1,10 +1,8 @@
 # NAS Surveillance
 
-A lightweight Rust service under development for a USB camera on UGREEN
-DXP8800 Plus. The planned service detects significant visual changes, records
-events with synchronized audio on HDD, and sends a short preview and the
-complete event through Telegram. The bot will control arming and offer
-on-demand photos and clips.
+A Rust surveillance service for a USB camera on UGREEN DXP8800 Plus. It
+detects significant visual changes, records synchronized audio and video on
+HDD, and uses Telegram for previews, complete events and on-demand media.
 
 The Rust library provides a [typed service coordinator](docs/ARCHITECTURE.md#service-coordinator)
 for arming, disarming, status and media lifecycle. Its authorized control
@@ -18,30 +16,9 @@ with bounded A/V history and [incident staging](docs/ARCHITECTURE.md#incident-st
 for closed media units and [recoverable MP4 publication](docs/ARCHITECTURE.md#original-publication)
 for local originals.
 
-Build the executable with the locked dependencies and select an invocation.
-
-```bash
-cargo build --release --locked
-target/release/nas-surveillance --config config.local.toml
-target/release/nas-surveillance --config config.local.toml --validate-config
-target/release/nas-surveillance --diagnose-synthetic --output-dir "$diagnostic_parent"
-```
-
-Normal startup uses the checked store, joined runtime and shared Telegram
-client. Validation checks configuration, credentials and storage without
-opening SQLite. Set `diagnostic_parent` to an existing private absolute
-directory for the synthetic diagnostic. Normal startup and the diagnostic
-handle SIGINT and SIGTERM. Paired diagnostic acceptance and deployment
-acceptance are pending. [Normal startup and shutdown](docs/ARCHITECTURE.md#normal-startup-and-shutdown)
-
-Capture combines the V4L2 timing and FFmpeg 8 input fixes with VA-API H.264
-decode and encode. The supervising operator's physical Ubuntu 26.04
-qualification of the accepted assembly and full-service acceptance remain
-pending. [Capture component evidence](docs/NAS_DISCOVERY.md#va-api-decode-qualification)
-
-Startup settings and secret loading are available in the library. See the
-[configuration instructions](docs/ARCHITECTURE.md#startup-configuration).
-Application performance measurements are pending.
+Follow the [release operations guide](docs/OPERATIONS.md) for the locked
+build, CLI invocations, deployment and supervisor acceptance. Full-service
+acceptance remains pending. [Acceptance ledger](docs/TESTING.md#acceptance-evidence)
 
 - [Reviewed requirements](docs/product/REQUIREMENTS.md)
 - [Supplied specification](docs/product/TECHNICAL_SPECIFICATION.md)
