@@ -81,13 +81,23 @@ directories on one user SSD. Provision the paths for mapped UID/GID
 `65532:65532`. Derive the mounted TOML from [config.example.toml](../config.example.toml)
 and keep its storage paths aligned with the literal container mount targets.
 Set `SURVEILLANCE_SCRATCH_BYTES` to the TOML `scratch_bytes` value in bytes.
-The private scratch tmpfs requires support for `noswap` on the target kernel.
+Compose mounts a project-scoped `scratch` volume with copy-up disabled. Its
+built-in `local` driver mounts kernel tmpfs with `noswap`, which the target
+kernel must support. The volume retains its driver options until recreated.
 Supply `SURVEILLANCE_TOKEN_FILE` as an absolute regular non-symlink file
 outside the build context with administrator-controlled parent directories.
 The file must have mode `0400` or `0600` and be readable by the mapped UID.
 Compose grants it as a file-backed secret and sets only
 `TELEGRAM_BOT_TOKEN_FILE` for token loading. Keep actual paths, credentials,
 and populated authorization lists in private deployment inputs.
+
+When changing `scratch_bytes`, use the same Compose project and files to
+`stop surveillance` and `rm surveillance` to release the volume reference.
+Inspect `<project>_scratch` with `docker volume inspect` and verify its exact
+name and the labels `com.docker.compose.project=<project>` and
+`com.docker.compose.volume=scratch`. Remove only that verified volume with
+`docker volume rm "<project>_scratch"`. Set `SURVEILLANCE_SCRATCH_BYTES` to the
+updated TOML value and let Compose recreate scratch on the next service create.
 
 The base service maps the stable host camera node to `/dev/video0`. Set
 `SURVEILLANCE_CAMERA_GID` to the required numeric group when access needs a

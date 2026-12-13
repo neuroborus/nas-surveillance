@@ -34,8 +34,11 @@ services:
         target: /data/spool
         bind:
           create_host_path: false
-    tmpfs:
-      - "/run/surveillance/scratch:rw,noexec,nosuid,nodev,noswap,mode=0700,uid=65532,gid=65532,size=${SURVEILLANCE_SCRATCH_BYTES:?Set the TOML scratch_bytes value}"
+      - type: volume
+        source: scratch
+        target: /run/surveillance/scratch
+        volume:
+          nocopy: true
     devices:
       - "${SURVEILLANCE_CAMERA:?Set the stable host camera node}:/dev/video0:rw"
     group_add:
@@ -44,3 +47,11 @@ services:
 secrets:
   telegram_bot_token:
     file: "${SURVEILLANCE_TOKEN_FILE:?Set the absolute protected token file path}"
+
+volumes:
+  scratch:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "rw,noswap,noexec,nodev,nosuid,uid=65532,gid=65532,mode=0700,size=${SURVEILLANCE_SCRATCH_BYTES:?Set the TOML scratch_bytes value}"

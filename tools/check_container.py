@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
@@ -33,6 +33,7 @@ USER = "65532:65532"
 CONFIG = "/etc/surveillance/config.toml"
 TOKEN = "/run/secrets/telegram_bot_token"
 SCRATCH = "/run/surveillance/scratch"
+SCRATCH_KEY = "scratch"
 ROLES = {"archive": "/data/recordings", "state": "/data/state", "spool": "/data/spool"}
 ENV = {"TELEGRAM_BOT_TOKEN_FILE": TOKEN}
 SANDBOX = ["--network", "none", "--read-only", "--cap-drop", "ALL",
@@ -224,14 +225,15 @@ def mount(source, target, read_only=False):
             "read_only": read_only, "bind": {"create_host_path": False}}
 
 
-def scratch_options(size):
-    return set(f"rw,noexec,nosuid,nodev,noswap,mode=0700,uid=65532,gid=65532,size={size}".split(","))
+def scratch_driver_options(size):
+    return {"type": "tmpfs", "device": "tmpfs",
+            "o": f"rw,noswap,noexec,nodev,nosuid,uid=65532,gid=65532,mode=0700,size={size}"}
 
 
-def mount_options(value):
-    options = value.split(",")
-    require(len(set(options)) == len(options), "duplicate tmpfs option")
-    return set(options)
+def disjoint_targets(targets):
+    paths = [PurePosixPath(target) for target in targets]
+    return all(not first.is_relative_to(second) and not second.is_relative_to(first)
+               for index, first in enumerate(paths) for second in paths[index + 1:])
 
 
 def volume_set(volumes):
@@ -242,8 +244,11 @@ def volume_set(volumes):
         require(target not in normalized, "duplicate Compose mount target")
         item.setdefault("read_only", False)
         if item.get("type") == "bind":
-            # Compose can omit false-valued options in its normalized JSON.
-            item["bind"] = {"create_host_path": False, **(item.get("bind") or {})}
+            bind = item.get("bind")
+            require(isinstance(bind, dict) and bind.get("create_host_path", False) is False,
+                    "Compose bind must disable host path creation")
+            # Compose can omit the false-valued option within a bind mapping.
+            item["bind"] = {"create_host_path": False, **bind}
         normalized[target] = item
     return normalized
 
@@ -252,36 +257,52 @@ def device_set(items):
     values = []
     for item in items:
         if isinstance(item, dict):
+            require(set(item) == {"source", "target", "permissions"}, "unexpected Compose device fields")
             item = ":".join(item[key] for key in ("source", "target", "permissions"))
         values.append(item)
     return sorted(values)
 
 
 def compose_contract(model, project, tag, binds, secret, size, devices, groups):
+    require(set(model) == {"name", "services", "networks", "secrets", "volumes"}
+            and model["name"] == project, "unexpected Compose project or resource inventory")
     require(list(model["services"]) == ["surveillance"], "unexpected Compose service inventory")
-    require(not model.get("volumes") and not model.get("configs"),
-            "unexpected Compose named volume or config")
+    default_network = {"name": f"{project}_default"}
+    require(model["networks"] in ({"default": default_network},
+                                  {"default": {**default_network, "ipam": {}}}),
+            "unexpected Compose network")
+    require(model["volumes"] == {SCRATCH_KEY: {
+                "name": f"{project}_{SCRATCH_KEY}", "driver": "local",
+                "driver_opts": scratch_driver_options(size)}}, "Compose scratch volume differs")
     service = model["services"]["surveillance"]
-    for key, value in {
+    settings = {
         "image": tag, "pull_policy": "never", "platform": "linux/amd64",
         "user": USER, "command": ["--config", CONFIG], "environment": ENV,
         "read_only": True, "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"],
-    }.items():
+    }
+    require(set(service) - {"entrypoint"}
+            == settings.keys() | {"networks", "devices", "group_add", "volumes", "secrets"},
+            "unexpected Compose service fields")
+    for key, value in settings.items():
         require(service.get(key) == value, f"Compose {key} differs")
-    for key in ("entrypoint", "ports", "privileged", "cap_add", "build", "network_mode",
-                "pid", "ipc", "volumes_from", "device_cgroup_rules", "develop", "extra_hosts"):
-        require(not service.get(key), f"unexpected Compose {key}")
-    require(volume_set(service["volumes"]) == volume_set(binds), "Compose binds differ")
+    require(service.get("entrypoint") is None, "Compose entrypoint differs")
+    token_reference = {"source": "telegram_bot_token"}
+    require(service["secrets"] in ([token_reference], [{**token_reference, "target": TOKEN}]),
+            "Compose secrets differs")
+    require(service["networks"] in ({"default": None}, {"default": {}}),
+            "unexpected Compose service network attachment")
+    expected_mounts = [*binds, {"type": "volume", "source": SCRATCH_KEY, "target": SCRATCH,
+                               "volume": {"nocopy": True}}]
+    mounts = volume_set(service["volumes"])
+    require(mounts == volume_set(expected_mounts), "Compose bind or scratch mounts differ")
     require(model["secrets"] == {"telegram_bot_token": {
-                "name": f"{project}_telegram_bot_token", "file": str(secret)}}
-            and service["secrets"] == [{"source": "telegram_bot_token"}],
-            "Compose file-backed secret grant differs")
+                "name": f"{project}_telegram_bot_token", "file": str(secret)}},
+            "Compose file-backed secret differs")
     require(device_set(service["devices"]) == sorted(devices)
             and sorted(map(str, service["group_add"])) == sorted(groups),
             "Compose device or supplemental group grants differ")
-    target, flags = only(service["tmpfs"], "Compose scratch mount").split(":", 1)
-    require(target == SCRATCH and mount_options(flags) == scratch_options(size),
-            "Compose scratch flags or size differ")
+    require(disjoint_targets([*mounts, TOKEN, *(item.rsplit(":", 2)[1] for item in devices)]),
+            "Compose runtime mount targets overlap")
 
 
 def service_pid(path, pid, uid):
@@ -461,7 +482,7 @@ def bound_mount(source, target, read_only=False):
     return {"Source": str(source), "Destination": target, "Type": "bind", "RW": not read_only}
 
 
-def verify_container(info, image_id, image_env, entrypoint, args, binds, tmpfs, environment):
+def verify_container(info, image_id, image_env, entrypoint, args, binds, environment, *, scratch=None):
     config, host = info["Config"], info["HostConfig"]
     require(info["Image"] == image_id and info["State"]["Status"] == "created",
             "created container does not use the verified local image or already started")
@@ -489,16 +510,32 @@ def verify_container(info, image_id, image_env, entrypoint, args, binds, tmpfs, 
             and host.get("RestartPolicy", {}).get("Name") in ("", "no", None)
             and set(info["NetworkSettings"].get("Networks") or {}) <= {"none"},
             "unexpected container runtime, restart policy or network attachment")
-    require({target: mount_options(flags) for target, flags in (host.get("Tmpfs") or {}).items()}
-            == tmpfs, "created container scratch flags differ")
+    require(not host.get("Tmpfs"), "created container has a service-level tmpfs")
+    expected = binds if scratch is None else [*binds, bound_scratch(info, scratch)]
     keys = ("Source", "Destination", "Type", "RW")
-    mounts = [{key: value.get(key) for key in keys} for value in info["Mounts"]
-              if value["Type"] != "tmpfs"]
+    mounts = [{key: value.get(key) for key in keys} for value in info["Mounts"]]
     require(sorted(mounts, key=lambda value: value["Destination"])
-            == sorted(binds, key=lambda value: value["Destination"]),
-            "created container bind sources, targets or access differ")
-    require(all(value["Type"] != "tmpfs" or value["Destination"] in tmpfs for value in info["Mounts"]),
-            "created container contains an unexpected tmpfs")
+            == sorted(expected, key=lambda value: value["Destination"]),
+            "created container mount sources, targets or access differ")
+    require(disjoint_targets(value["Destination"] for value in mounts),
+            "created container mount targets overlap")
+
+
+def bound_scratch(info, volume):
+    mounted = only([item for item in info["Mounts"] if item["Destination"] == SCRATCH],
+                   "scratch attachment")
+    require(mounted.get("Name") == volume["Name"] and mounted.get("Driver") == "local",
+            "container scratch attachment identity differs")
+    spec = only([item for item in info["HostConfig"].get("Mounts") or []
+                 if item.get("Target") == SCRATCH], "scratch mount specification")
+    require(spec.get("Type") == "volume" and spec.get("Source") == volume["Name"]
+            and spec.get("ReadOnly", False) is False
+            and spec.get("VolumeOptions") == {"NoCopy": True},
+            "container scratch mount specification or copy-up differs")
+    expected = {"Type": "volume", "Source": volume["Mountpoint"], "Destination": SCRATCH, "RW": True}
+    require(all(mounted.get(key) == value for key, value in expected.items()),
+            "container scratch attachment source or access differs")
+    return expected
 
 
 class Gate:
@@ -506,10 +543,12 @@ class Gate:
         self.docker, self.work, self.context, self.commit = docker, work, context, commit
         self.name = "surveillance-gate-" + uuid.uuid4().hex[:16]
         self.tag = self.name + ":release"
-        self.containers = set()
+        self.containers = {}
         self.builder_owned = False
         self.image_owned = False
         self.compose_owned = False
+        self.scratch_name = f"{self.name}_{SCRATCH_KEY}"
+        self.scratch_size = None
         self.image_id = None
         self.fixture_count = 0
 
@@ -526,13 +565,64 @@ class Gate:
         return name in result.stdout.decode().splitlines()
 
     def remove_container(self, name):
-        if self.inventory("container", name):
-            observed = self.docker.inspect("container", name)
-            require(observed["Config"]["Labels"].get("org.nas-surveillance.gate") == self.name,
-                    "refusing to remove a container outside the gate inventory")
-            self.docker.call("container", "rm", "--force", name, label="owned container cleanup")
-        require(not self.inventory("container", name), "owned container still present")
-        self.containers.discard(name)
+        identity = self.containers[name]
+        if identity is None and self.inventory("container", name):
+            identity = self.bind_container(name, self.docker.inspect("container", name))
+        if identity is not None:
+            if self.container_present(identity):
+                self.docker.call("container", "rm", "--force", identity, check=False,
+                                 label="owned container cleanup")
+            require(not self.container_present(identity), "owned container still present")
+        del self.containers[name]
+
+    def container_present(self, identity):
+        result = self.docker.call("container", "ls", "-a", "--no-trunc",
+                                  "--filter", f"id={identity}", "--format", "{{.ID}}")
+        return identity in result.stdout.decode().splitlines()
+
+    def bind_container(self, name, observed):
+        labels = observed["Config"].get("Labels") or {}
+        require(labels.get("org.nas-surveillance.gate") == self.name,
+                "refusing to use a container outside the gate inventory")
+        identity = observed["Id"]
+        require(re.fullmatch(r"[0-9a-f]{64}", identity), "invalid container ID")
+        self.containers[name] = identity
+        return identity
+
+    def claim_scratch(self, size):
+        if self.scratch_size is None:
+            require(not self.inventory("volume", self.scratch_name),
+                    f"generated scratch volume {self.scratch_name} already exists")
+            self.scratch_size = size
+        else:
+            require(size == self.scratch_size, "trial scratch bytes changed within the owned project")
+
+    def inspect_scratch(self):
+        volume = self.docker.inspect("volume", self.scratch_name)
+        labels = volume.get("Labels") or {}
+        require(volume.get("Name") == self.scratch_name and volume.get("Driver") == "local"
+                and volume.get("Scope") == "local"
+                and labels.get("com.docker.compose.project") == self.name
+                and labels.get("com.docker.compose.volume") == SCRATCH_KEY,
+                f"scratch volume {self.scratch_name} ownership differs")
+        require(volume.get("Options") == scratch_driver_options(self.scratch_size)
+                and Path(volume.get("Mountpoint") or "").is_absolute(),
+                f"scratch volume {self.scratch_name} mountpoint or driver options differ")
+        return volume
+
+    def remove_scratch(self):
+        if self.inventory("volume", self.scratch_name):
+            self.inspect_scratch()
+            # The daemon may finish removing the volume after a CLI timeout.
+            with contextlib.suppress(GateError):
+                self.docker.call("volume", "rm", self.scratch_name, check=False,
+                                 label="owned scratch volume cleanup")
+        try:
+            present = self.inventory("volume", self.scratch_name)
+        except GateError as error:
+            raise GateError(f"cannot verify absence of scratch volume {self.scratch_name}: {error}") from None
+        require(not present,
+                f"owned scratch volume {self.scratch_name} still present")
 
     def cleanup(self):
         problems = []
@@ -541,15 +631,20 @@ class Gate:
                 self.remove_container(name)
             except GateError as error:
                 problems.append(str(error))
-        for kind in ("network", "volume") if self.compose_owned else ():
+        if self.scratch_size is not None:
+            try:
+                self.remove_scratch()
+            except GateError as error:
+                problems.append(str(error))
+        if self.compose_owned:
             try:
                 options = ("--filter", f"label=com.docker.compose.project={self.name}",
                            "--format", "{{.Name}}")
-                resources = self.docker.call(kind, "ls", *options).stdout.decode().splitlines()
+                resources = self.docker.call("network", "ls", *options).stdout.decode().splitlines()
                 for resource in resources:
-                    self.docker.call(kind, "rm", resource, label=f"owned Compose {kind} cleanup")
-                require(not self.docker.call(kind, "ls", *options).stdout,
-                        f"owned Compose {kind} still present")
+                    self.docker.call("network", "rm", resource, label="owned Compose network cleanup")
+                require(not self.docker.call("network", "ls", *options).stdout,
+                        "owned Compose network still present")
             except GateError as error:
                 problems.append(str(error))
         if self.image_owned:
@@ -665,7 +760,7 @@ class Gate:
 
     def claim(self, name):
         require(not self.inventory("container", name), "generated trial name already exists")
-        self.containers.add(name)
+        self.containers[name] = None
 
     def helper(self, script, *, fixture=None, readonly=False, args=(), timeout=30):
         name = self.name + "-helper"
@@ -682,9 +777,10 @@ class Gate:
                              "--name", name, "--label", f"org.nas-surveillance.gate={self.name}",
                              *SANDBOX, *flags, "--entrypoint", "/bin/sh", self.tag, *argv,
                              label="isolated fixture/tool helper creation")
-            verify_container(self.docker.inspect("container", name), self.image_id, self.image_env,
-                             ["/bin/sh"], argv, binds, {}, {})
-            return self.docker.call("container", "start", "-a", name, timeout=timeout,
+            container = self.docker.inspect("container", name)
+            identity = self.bind_container(name, container)
+            verify_container(container, self.image_id, self.image_env, ["/bin/sh"], argv, binds, {})
+            return self.docker.call("container", "start", "-a", identity, timeout=timeout,
                                     label="isolated fixture/tool helper").stdout
 
     def image_tools(self):
@@ -760,7 +856,7 @@ class Gate:
             compose_contract(model, self.name, self.tag, mounts, token, fixture.size, devices, groups)
 
     @contextlib.contextmanager
-    def trial(self, fixture, args, *, tracer=None, missing_bind=False):
+    def trial(self, fixture, args, *, tracer=None, missing_bind=False, entrypoint=None):
         name = self.name + "-trial"
         self.claim(name)
         options = {"container_name": name, "labels": {"org.nas-surveillance.gate": self.name},
@@ -768,16 +864,17 @@ class Gate:
         if args != ["--config", CONFIG]:
             options["command"] = args
         binds = fixture.binds()
-        entrypoint = [APP]
+        entrypoint = entrypoint or [APP]
         if tracer:
             tool_dir, executable = tracer
             entrypoint = [f"/gate-tracer/{executable}", "-D", "-f", "-yy", "-s", "128",
                           "-e", "trace=%process,%file,%network,%desc,%signal,futex,memfd_create,"
                                 "io_uring_setup,io_uring_enter,io_uring_register",
                           "-o", "/proc/self/fd/2", "--", APP]
-            options["entrypoint"] = [value.replace("$", "$$") for value in entrypoint]
             options["volumes"] = [mount(str(tool_dir).replace("$", "$$"), "/gate-tracer", True)]
             binds.append(bound_mount(tool_dir, "/gate-tracer", True))
+        if entrypoint != [APP]:
+            options["entrypoint"] = [value.replace("$", "$$") for value in entrypoint]
         override = self.work / "isolated.yml"
         # Flow mapping values are JSON, with Compose's sequence reset tags
         # on the only two inherited grants being removed.
@@ -785,6 +882,7 @@ class Gate:
         override.write_text("services:\n  surveillance:\n    devices: !reset []\n"
                             "    group_add: !reset []\n" + settings)
         with cleanup_after(lambda: self.remove_container(name)):
+            self.claim_scratch(fixture.size)
             self.compose_owned = True
             result = self.compose(fixture, "create", "--pull", "never", "--no-build",
                                   "surveillance", files=[override], check=False, timeout=60)
@@ -797,15 +895,17 @@ class Gate:
                 yield None
             else:
                 require(result.returncode == 0, f"isolated Compose creation exited {result.returncode}")
-                verify_container(self.docker.inspect("container", name), self.image_id, self.image_env,
-                                 entrypoint, args, binds, {SCRATCH: scratch_options(fixture.size)}, ENV)
-                yield name
+                container = self.docker.inspect("container", name)
+                identity = self.bind_container(name, container)
+                verify_container(container, self.image_id, self.image_env,
+                                 entrypoint, args, binds, ENV, scratch=self.inspect_scratch())
+                yield identity
 
 
 REJECTIONS = {
-    "token": "invalid bot token",
-    "secret-mode": "cannot read protected bot token file",
-    "allowlist": "invalid settings for authorization lists",
+    "token": "startup configuration: invalid bot token",
+    "secret-mode": "startup configuration: cannot read protected bot token file",
+    "allowlist": "startup configuration: invalid settings for authorization lists",
     "absent-role": "Archive directory preflight: entry is missing",
     "unwritable-role": "Archive directory preflight: required access was denied",
     "wrong-kind-role": "Archive directory preflight: entry has an invalid type or is a symbolic link",
@@ -1051,10 +1151,53 @@ def attach(gate, name, traced_args=None):
         process.close()
 
 
+def verify_live_scratch(output, size):
+    metadata, capacity, *mountinfo = output.decode().splitlines()
+    require(metadata == "700 65532 65532", "live scratch mode or owner differs")
+    block_size, blocks = map(int, capacity.split())
+    require(block_size * blocks == size, "live scratch byte capacity differs")
+    mount, filesystem = only([line.split(" - ", 1) for line in mountinfo
+                              if line.split()[4] == SCRATCH], "live scratch mount")
+    _, _, _, root, _, flags, *_ = mount.split()
+    kind, _, super_flags = filesystem.split()
+    require(root == "/" and kind == "tmpfs"
+            and {"rw", "noexec", "nodev", "nosuid"} <= set(flags.split(","))
+            and "noswap" in super_flags.split(","), "live scratch filesystem or mount flags differ")
+
+
+def scratch_trial(gate, inputs):
+    with gate.trial(inputs, ["120"], entrypoint=["/usr/bin/sleep"]) as identity:
+        for restart in (False, True):
+            if restart:
+                stopped = gate.docker.inspect("container", identity)
+                require(stopped["Id"] == identity and stopped["Image"] == gate.image_id
+                        and stopped["State"]["Status"] == "exited",
+                        "scratch probe container was replaced or did not stop")
+                bound_scratch(stopped, gate.inspect_scratch())
+            gate.docker.call("container", "start", identity, label="scratch probe start")
+            output = gate.docker.call("container", "exec", identity, "/bin/sh", "-euc", r"""
+                test "$(id -u):$(id -g)" = 65532:65532
+                entries=$(find "$1" -mindepth 1 -print -quit)
+                test -z "$entries"
+                stat -c '%a %u %g' "$1"
+                stat -f -c '%S %b' "$1"
+                cat /proc/self/mountinfo
+                """, "gate", SCRATCH, label="live empty scratch probe").stdout
+            verify_live_scratch(output, inputs.size)
+            if not restart:
+                gate.docker.call("container", "exec", identity, "/bin/sh", "-euc", r"""
+                    printf '%s\n' gate > "$1/.gate-scratch-marker"
+                    test "$(cat "$1/.gate-scratch-marker")" = gate
+                    """, "gate", SCRATCH, label="scratch marker write and read")
+            gate.docker.call("container", "stop", "--time", "1", identity, label="scratch probe stop")
+    print("PASS live scratch isolation and stop/start emptiness", flush=True)
+
+
 def startup_trials(gate, tracer):
     with fixture(gate) as ordinary:
         gate.resolve(ordinary)
         before = ordinary.snapshot()
+        scratch_trial(gate, ordinary)
         with gate.trial(ordinary, ["--config", CONFIG, "--validate-config"]) as name:
             with attach(gate, name) as process:
                 require(process.wait(process.started + 30) == 0, "valid config validation failed")
@@ -1081,9 +1224,7 @@ def startup_trials(gate, tracer):
                                         stderr = process.trace.diagnostics
                                     else:
                                         stderr = process.stderr.decode("utf-8", "replace").splitlines()
-                                    diagnostics = bytes(process.stdout).decode("utf-8", "replace").splitlines() + stderr
-                                    require(diagnostics in ([message], ["error: " + message],
-                                                            ["nas-surveillance: " + message]),
+                                    require(not process.stdout and stderr == [message],
                                             "expected exact redacted boundary or role diagnostic")
                             require(inputs.snapshot() == before,
                                     "rejected startup changed fixture entries or database bytes")

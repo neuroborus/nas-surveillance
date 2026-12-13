@@ -70,6 +70,24 @@ probe below. Service-path permissions remain to be verified.
   concurrent video. The service needs an explicit video-only degraded state
   when audio fails. A/V synchronization remains unverified.
 
+## Stock NAS scratch compatibility
+
+On 2026-12-12, a disposable component trial verified receiving image
+identity after save/load on stock UGOS Docker Engine 29.6.2. The daemon
+rejected service-level tmpfs with `noswap` at start. Stock Compose 5.1.3
+successfully mounted an 8,388,608-byte local-driver tmpfs volume with copy-up
+disabled, mode `0700`, UID/GID `65532:65532`, and `noswap,noexec,nodev,nosuid`
+under a read-only root. Scratch was empty after stop/start. The disposable
+resources were removed and the six-service baseline was unchanged.
+
+The accepted Compose files resolved in all four variants under stock
+Compose 5.1.3, using read-only configuration access and anonymous in-memory
+definitions. The private component receipts are `nas-scratch-compatibility.md`
+and `nas-compatible-scratch-stock-compose-four-variants.log`. Exact receiving
+image, mounts, scratch and restart acceptance remain with the supervisor
+under the separately authorized NAS pilot.
+[Scratch delta and HOST evidence](TESTING.md#release-package-gates)
+
 ## Container probe evidence
 
 The supervising operator ran a short isolated probe on 2026-12-11. The

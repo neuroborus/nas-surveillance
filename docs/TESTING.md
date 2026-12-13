@@ -870,38 +870,29 @@ configuration checks. `runtime-deps` failed in `ubuntu-bootstrap` with APT
 exit 100 after the HTTP snapshot redirected to HTTPS and the minimal Ubuntu
 base could not verify the TLS certificate.
 
-In a separate isolated patch experiment, the supervisor mounted the pinned
-Rust CA bundle read-only for bootstrap and verified the signed Ubuntu
-snapshot over HTTPS, including the exact metadata and locked CA package.
-The experiment downloaded and installed all 205 locked Ubuntu packages with
-networking disabled for installation. The installed stock Ubuntu CA package
-supplied runtime trust. The resulting dependency root excluded the bootstrap
-trust mount, downloaded archives and APT list files. Dependency target and
-Compose verification on the exact repaired candidate remain pending.
+In an isolated patch experiment, the read-only pinned Rust CA bundle let
+bootstrap verify the signed Ubuntu HTTPS snapshot, exact metadata and locked
+CA package. All 205 locked Ubuntu packages installed with networking disabled
+and the stock Ubuntu CA package supplied runtime trust. The dependency root
+excluded the bootstrap trust mount, archives and APT lists.
 
-After Runner releases the candidate, the supervisor builds the exact
-`builder-deps` and `runtime-deps` targets and verifies package identity and
-tool versions. Resolve the [production Compose files](DEVELOPMENT.md#release-package-assets)
-in four variants using disposable synthetic paths per run. Use the base
-alone, base with ALSA, base with VA-API, and base with both. Compare the
-resolved local tag and pull policy, UID/GID, config argument, mount source
-and target paths and options, file-backed secret and service grant, and
-sole token-file environment setting. Verify the read-only root, dropped
-capabilities, no-new-privileges, absence of published ports, and exact
-device and supplemental group sets. Resolve without starting services,
-opening host devices, or contacting the network.
+The accepted scratch delta starts at `9524685de70c19137c12bcef070973e436805241`
+and includes `4bfc0857cc2916d1d9ffa7f2414e8beb6e985e16` and
+`ff3e1652548cb4764a8a21a344543e0bdde7c6eb`. The archived patch SHA-256 is
+`b1852289f2f1e1f72858459daa8960d00d20d086d2460ae1a16b72ed6a229cb9`.
+The workstation component receipt `nas-compatible-scratch-host-final-exact.log`
+records four passing Compose 5.8.1 variants and a passing disposable pinned
+Minimal Ubuntu 26.04 scratch probe, including flags, owner, mode, capacity,
+stop/start emptiness and scoped cleanup. Exact release acceptance is pending.
+[Stock NAS component receipts](NAS_DISCOVERY.md#stock-nas-scratch-compatibility)
 
 ### Supervisor container gate
 
 Run on the authorized Linux amd64 workstation after Runner releases the clean
-combined revision with the reviewed executable and synthetic diagnostic. The
-gate uses Python 3.11 or later with SQLite 3.37 or later, the local Docker
-Engine, Buildx with both archive exporters, and Compose with `!reset`
-support. Have the standard `moby/buildkit:buildx-stable-1` worker image
-available locally with its repository digest. The gate verifies the effective
-Docker and Buildx selections before build or creation and uses that digest for
-its disposable builder. Supply the exact executable inside the separately
-provisioned tracer bundle.
+combined revision. Use Python 3.11 or later with SQLite 3.37 or later, local
+Docker Engine, Buildx with both archive exporters and Compose with `!reset`.
+The gate checks Docker and Buildx selections and pins its disposable builder
+to the repository digest of the local `moby/buildkit:buildx-stable-1` image.
 
 ```bash
 just check-container --tracer "$tracer_executable" --tracer-dir "$tracer_bundle" \
@@ -929,21 +920,28 @@ A disposable synthetic process stayed PID 1, received Docker SIGTERM, reaped
 its known child with `wait4` before exit 0 and removed its owned artifacts.
 The tracer bundle and raw fixture observations stay outside Runner.
 
-The gate builds the locked release once and verifies the OCI manifest, raw
-config, exporter archive and exact saved archive. It checks ordered DiffIDs
-and binds each created trial to the loaded engine-local image ID before
-start. It resolves all four production Compose variants and checks the
-isolated trial mounts and missing-source behavior. Ordinary trials exercise
-production config validation, redacted rejection with an absent or unchanged
-pre-migration database, both decoded synthetic MP4 timelines, and bounded
-SIGTERM during active capture with process and output inventory checks.
-Separate traced trials prove the exact application exec, coverage through
-exit, and zero attempted capture-device opens or outbound connections for
-each rejection. Traced shutdown requires observed FFmpeg activity and open
-source endpoints before Docker SIGTERM, followed by signal receipt, exact
-source reaps and custody release before application exit. The gate checks
-fixture cleanup while it can still distinguish application-owned cleanup
-from supervisor teardown. Output reports fixture labels and missing criteria.
+The supervisor verifies package and tool identity in `builder-deps` and
+`runtime-deps`. The gate builds the locked release and verifies the OCI manifest,
+raw config, exporter archive, exact saved archive and ordered DiffIDs. It
+resolves the [production Compose files](DEVELOPMENT.md#release-package-assets)
+for base, ALSA, VA-API and combined variants using synthetic paths without
+starting services. The contract checks isolation, devices and groups, disjoint
+mount targets, the token file grant and project-local scratch with copy-up disabled.
+The isolated trials verify the engine-local image ID and effective mounts before
+start. The scratch probe checks live mount flags, UID/GID, mode and byte capacity,
+writes a marker, and verifies empty scratch across stop/start using the verified
+container ID. Cleanup removes owned containers by ID before the verified scratch
+volume. Offline restart and cleanup name-reuse regressions run with
+`python3 -B -m unittest discover -s tools -p test_check_container.py`.
+
+Ordinary trials check missing bind sources, read-only config validation, exact
+redacted rejections with absent or unchanged pre-migration databases, both
+decoded synthetic MP4 timelines, and bounded SIGTERM during active capture.
+Traced trials verify exact exec through exit and zero attempted capture-device
+opens or outbound connections on rejection. Traced shutdown observes FFmpeg
+activity and open source endpoints before SIGTERM, then signal receipt, exact
+source reaps and custody release before application exit. Fixture and process
+inventories distinguish application cleanup from supervisor teardown.
 
 Pass `--export-dir` with a new directory to retain `release.tar`, the raw OCI
 manifest and config, and a sanitized receipt. The NAS receiving engine must
