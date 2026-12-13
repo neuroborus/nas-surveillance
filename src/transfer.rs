@@ -1662,7 +1662,7 @@ fn decode(
     ]);
     let malformed = TransferError::MalformedMedia;
     let mut frames = Vec::<VideoFrame>::new();
-    let mut video_end = 0;
+    let mut video_end = None;
     let mut audio_frames = 0;
     let success = run_tool(
         command,
@@ -1675,25 +1675,14 @@ fn decode(
             let pts = timestamp(field("best_effort_timestamp_time"))?;
             match field("media_type") {
                 Some("video") => {
-                    if frames.len() >= 360_000 {
-                        return Err(TransferError::UnsupportedMedia);
-                    }
-                    if frames.is_empty() && (pts - video.span.start).abs() > CLOCK_TOLERANCE_US
-                        || frames.last().is_some_and(|frame| frame.pts >= pts)
-                        || pts >= video.span.end
-                    {
-                        return Err(malformed);
-                    }
-                    let duration =
-                        timestamp(field("duration_time").or_else(|| field("pkt_duration_time")))?;
-                    if duration <= 0 {
-                        return Err(malformed);
-                    }
-                    video_end = pts + duration;
-                    frames.push(VideoFrame {
+                    video_end = record_video_frame(
+                        &mut frames,
+                        video.span,
+                        video_end,
                         pts,
-                        key: field("key_frame") == Some("1"),
-                    });
+                        field("duration_time").or_else(|| field("pkt_duration_time")),
+                        field("key_frame") == Some("1"),
+                    )?;
                 }
                 Some("audio") => {
                     let audio = audio.as_deref_mut().ok_or(malformed)?;
@@ -1735,17 +1724,127 @@ fn decode(
     {
         return Err(malformed);
     }
-    // FFprobe can subtract an empty leading edit from the last packet
-    // duration a second time. Check the underlying packet duration
-    // before accepting an otherwise verified edited stream.
-    if (video_end - video.span.end).abs() > CLOCK_TOLERANCE_US
-        && (video.span.start <= 0
-            || (video_end - video.span.length()).abs() > CLOCK_TOLERANCE_US
-            || !raw_video_tail_matches(file, directory, control, video.span, &frames)?)
+    verify_video_end(file, control, video.span, video_end, || {
+        raw_video_tail_matches(file, directory, control, video.span, &frames)
+    })?;
+    Ok(frames)
+}
+
+fn verify_video_end(
+    file: &File,
+    control: &Control,
+    span: Span,
+    decoded_end: Option<i64>,
+    raw_tail_matches: impl FnOnce() -> Result<bool, TransferError>,
+) -> Result<(), TransferError> {
+    if decoded_end.is_some_and(|end| (end - span.end).abs() <= CLOCK_TOLERANCE_US) {
+        return Ok(());
+    }
+    // FFprobe can shorten or omit the final duration after a leading edit.
+    if span.start > 0
+        && match decoded_end {
+            Some(end) => (end - span.length()).abs() <= CLOCK_TOLERANCE_US,
+            None => has_leading_video_edit(file, control)?,
+        }
+        && raw_tail_matches()?
+    {
+        return Ok(());
+    }
+    Err(TransferError::MalformedMedia)
+}
+
+fn has_leading_video_edit(file: &File, control: &Control) -> Result<bool, TransferError> {
+    let len = file.metadata().map_err(|_| TransferError::ToolIo)?.len();
+    let movie = find_box(file, 0..len, control, b"moov")?;
+    let mut video_edit = None;
+    visit_boxes(file, movie, control, |kind, track| {
+        if &kind != b"trak" {
+            return Ok(());
+        }
+        let media = find_box(file, track.clone(), control, b"mdia")?;
+        let handler = find_box(file, media, control, b"hdlr")?;
+        if handler.end - handler.start < 12 {
+            return Err(TransferError::MalformedMedia);
+        }
+        let mut kind = [0; 4];
+        file.read_exact_at(&mut kind, handler.start + 8)
+            .map_err(|_| TransferError::MalformedMedia)?;
+        if &kind == b"vide" {
+            if video_edit.is_some() {
+                return Err(TransferError::MalformedMedia);
+            }
+            let mut leading = None;
+            visit_boxes(file, track, control, |kind, range| {
+                if &kind == b"edts" {
+                    if leading.is_some() {
+                        return Err(TransferError::MalformedMedia);
+                    }
+                    let edit = find_box(file, range, control, b"elst")?;
+                    leading = Some(leading_empty_edit(file, edit)?);
+                }
+                Ok(())
+            })?;
+            video_edit = Some(leading.unwrap_or(false));
+        }
+        Ok(())
+    })?;
+    Ok(video_edit.unwrap_or(false))
+}
+
+fn leading_empty_edit(file: &File, range: Range<u64>) -> Result<bool, TransferError> {
+    let mut bytes = [0; 48];
+    let len = range.end - range.start;
+    if len != 32 && len != 48 {
+        return Ok(false);
+    }
+    file.read_exact_at(&mut bytes[..len as usize], range.start)
+        .map_err(|_| TransferError::MalformedMedia)?;
+    let width = match (&bytes[..8], len) {
+        ([0, 0, 0, 0, 0, 0, 0, 2], 32) => 4,
+        ([1, 0, 0, 0, 0, 0, 0, 2], 48) => 8,
+        _ => return Ok(false),
+    };
+    let (first, second) = bytes[8..len as usize].split_at(2 * width + 4);
+    let unit_rate = [0, 1, 0, 0];
+    Ok(first[..width].iter().any(|&byte| byte != 0)
+        && first[width..2 * width].iter().all(|&byte| byte == 255)
+        && first[2 * width..] == unit_rate
+        && second[..width].iter().any(|&byte| byte != 0)
+        && second[width] < 128
+        && second[2 * width..] == unit_rate)
+}
+
+fn record_video_frame(
+    frames: &mut Vec<VideoFrame>,
+    span: Span,
+    previous_end: Option<i64>,
+    pts: i64,
+    duration: Option<&str>,
+    key: bool,
+) -> Result<Option<i64>, TransferError> {
+    let malformed = TransferError::MalformedMedia;
+    if frames.len() >= 360_000 {
+        return Err(TransferError::UnsupportedMedia);
+    }
+    if previous_end.is_none() && !frames.is_empty()
+        || frames.is_empty() && (pts - span.start).abs() > CLOCK_TOLERANCE_US
+        || frames.last().is_some_and(|frame| frame.pts >= pts)
+        || pts >= span.end
     {
         return Err(malformed);
     }
-    Ok(frames)
+    let end = match duration {
+        None | Some("N/A") => None,
+        duration => {
+            let duration = timestamp(duration)?;
+            if duration <= 0 {
+                return Err(malformed);
+            }
+            Some(pts + duration)
+        }
+    };
+    frames.push(VideoFrame { pts, key });
+    Ok(end)
 }
 
 fn raw_video_tail_matches(
@@ -1774,13 +1873,9 @@ fn raw_video_tail_matches(
         control,
         Some(&mut |line| {
             if line.starts_with("packet|") {
-                let at = timestamp(probe_field(line, "pts_time"))?;
-                let duration = timestamp(probe_field(line, "duration_time"))?;
-                if duration <= 0 {
-                    return Err(TransferError::MalformedMedia);
-                }
+                let (at, end) = raw_packet_span(line)?;
                 if tail.is_none_or(|(last, _)| at > last) {
-                    tail = Some((at, at + duration));
+                    tail = Some((at, end));
                 }
             }
             Ok(())
@@ -1788,10 +1883,23 @@ fn raw_video_tail_matches(
         None,
     )?;
     Ok(success
-        && tail.zip(frames.last()).is_some_and(|((at, end), last)| {
-            (at + span.start - last.pts).abs() <= CLOCK_TOLERANCE_US
-                && (end - span.length()).abs() <= CLOCK_TOLERANCE_US
-        }))
+        && tail
+            .zip(frames.last())
+            .is_some_and(|(packet, last)| raw_packet_matches(packet, span, last.pts)))
+}
+
+fn raw_packet_span(line: &str) -> Result<(i64, i64), TransferError> {
+    let at = timestamp(probe_field(line, "pts_time"))?;
+    let duration = timestamp(probe_field(line, "duration_time"))?;
+    if duration <= 0 {
+        return Err(TransferError::MalformedMedia);
+    }
+    Ok((at, at + duration))
+}
+
+fn raw_packet_matches((at, end): (i64, i64), span: Span, last_pts: i64) -> bool {
+    (at + span.start - last_pts).abs() <= CLOCK_TOLERANCE_US
+        && (end - span.length()).abs() <= CLOCK_TOLERANCE_US
 }
 
 fn probe_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -1814,7 +1922,7 @@ fn timestamp(value: Option<&str>) -> Result<i64, TransferError> {
         .strip_prefix('-')
         .map_or((1, value), |value| (-1, value));
     let (whole, fraction) = value.split_once('.').ok_or(malformed)?;
-    if fraction.len() != 6 {
+    if fraction.len() != 6 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(malformed);
     }
     let whole = i64::from(number(Some(whole))?);
@@ -2029,6 +2137,100 @@ mod tests {
     use super::*;
     use crate::storage::{MediaError, MediaStorage, StorageError, TransferLane};
     use std::{fs, os::unix::fs::DirBuilderExt, path::Path, sync::mpsc};
+
+    #[test]
+    fn missing_video_tail_requires_both_edit_and_raw_packet_proof() {
+        fn atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            [
+                &((8 + payload.len()) as u32).to_be_bytes()[..],
+                kind,
+                payload,
+            ]
+            .concat()
+        }
+
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        let file = temporary_file(&File::open(target).unwrap()).unwrap();
+        let operation = Operation::new(Instant::now() + Duration::from_secs(5), None);
+        let control = Control::Delivery(&operation);
+        let span = Span {
+            start: 10_000,
+            end: 100_000,
+        };
+        let last_pts = 99_000;
+        let valid_packet = "packet|pts_time=0.089000|duration_time=0.001000";
+        let verify = |line| {
+            verify_video_end(&file, &control, span, None, || {
+                Ok(raw_packet_matches(raw_packet_span(line)?, span, last_pts))
+            })
+        };
+        let media = atom(b"mdia", &atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide"));
+        let mut edit = [0; 32];
+        edit[7] = 2;
+        edit[8..12].copy_from_slice(&10_000u32.to_be_bytes());
+        edit[12..16].copy_from_slice(&(-1i32).to_be_bytes());
+        edit[17] = 1;
+        edit[20..24].copy_from_slice(&90_000u32.to_be_bytes());
+        edit[29] = 1;
+        let write_movie = |edit_box: &[u8]| {
+            let movie = atom(b"moov", &atom(b"trak", &[&media[..], edit_box].concat()));
+            file.set_len(movie.len() as u64).unwrap();
+            file.write_all_at(&movie, 0).unwrap();
+        };
+        let malformed = Err(TransferError::MalformedMedia);
+        write_movie(&[]);
+        assert_eq!(verify(valid_packet), malformed);
+        write_movie(&atom(b"edts", &atom(b"elst", &edit)));
+        assert_eq!(verify(valid_packet), Ok(()));
+        for line in [
+            "packet|pts_time=0.089000",
+            "packet|pts_time=0.089000|duration_time=N/A",
+            "packet|pts_time=0.089000|duration_time=0.000000",
+            "packet|pts_time=0.089000|duration_time=-0.001000",
+            "packet|pts_time=0.089003|duration_time=0.000997",
+            "packet|pts_time=0.089000|duration_time=0.001003",
+        ] {
+            assert_eq!(verify(line), malformed, "{line}");
+        }
+        edit[12..16].fill(0);
+        write_movie(&atom(b"edts", &atom(b"elst", &edit)));
+        assert_eq!(verify(valid_packet), malformed);
+    }
+
+    #[test]
+    fn decoded_video_rejects_missing_invalid_and_nonmonotone_interior_timing() {
+        let span = Span {
+            start: 10_000,
+            end: 100_000,
+        };
+        let malformed = TransferError::MalformedMedia;
+        for duration in [None, Some("N/A")] {
+            let mut frames = Vec::new();
+            let missing =
+                record_video_frame(&mut frames, span, None, span.start, duration, true).unwrap();
+            assert_eq!(missing, None);
+            assert_eq!(
+                record_video_frame(&mut frames, span, missing, 40_000, Some("0.030000"), false),
+                Err(malformed)
+            );
+        }
+        let mut frames = Vec::new();
+        let end = record_video_frame(&mut frames, span, None, span.start, Some("0.030000"), true)
+            .unwrap();
+        for duration in ["0.000000", "-0.030000", "0.+00001", "invalid"] {
+            assert_eq!(
+                record_video_frame(&mut frames, span, end, 40_000, Some(duration), false),
+                Err(malformed)
+            );
+        }
+        for pts in [9_999, 10_000, 100_000] {
+            assert_eq!(
+                record_video_frame(&mut frames, span, end, pts, Some("0.030000"), false),
+                Err(malformed)
+            );
+        }
+    }
 
     fn fixture_settings(path: &Path) -> Settings {
         Settings::parse(

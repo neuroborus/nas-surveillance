@@ -630,6 +630,106 @@ fn unconfirmed_part_is_regenerated_before_the_caller_advances() {
 
 #[test]
 #[ignore = "requires local FFmpeg and FFprobe"]
+fn edited_video_tail_preserves_the_five_second_clip_and_audio_lead() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("edited-tail.mp4");
+    // Reproduce the preview writer's leading empty edit and 178 μs last sample.
+    run(ffmpeg()
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-vf",
+            "settb=1/1000000,setpts=floor(66489+N*1000000/15)",
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base:v",
+            "1/1000000",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-threads",
+            "2",
+            "-c:a",
+            "aac",
+            "-bsf:v",
+            "setts=duration=if(eq(N\\,74)\\,5000000-PTS\\,DURATION)",
+            "-t",
+            "5",
+            "-movie_timescale",
+            "1000000",
+            "-video_track_timescale",
+            "1000000",
+        ])
+        .arg(&path));
+    let version = run(Command::new("ffprobe").arg("-version"));
+    let version = String::from_utf8(version.stdout).unwrap();
+    let version = version.split_whitespace().nth(2).unwrap();
+    if version.starts_with("6.1.1") || version.starts_with("8.0.1") {
+        let frames = run(Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp_time,pkt_duration_time,duration_time",
+                "-of",
+                "compact",
+            ])
+            .arg(&path));
+        let frames = std::str::from_utf8(&frames.stdout).unwrap();
+        let tail = frames
+            .lines()
+            .rfind(|line| line.starts_with("frame|"))
+            .unwrap();
+        assert!(tail.contains("|best_effort_timestamp_time=4.999822"));
+        let duration = tail
+            .split('|')
+            .find_map(|field| field.strip_prefix("duration_time="))
+            .or_else(|| {
+                tail.split('|')
+                    .find_map(|field| field.strip_prefix("pkt_duration_time="))
+            });
+        if version.starts_with("6.1.1") {
+            assert!(matches!(duration, None | Some("N/A")), "{tail}");
+        } else {
+            assert_eq!(duration, Some("0.000178"));
+        }
+    }
+    let source = File::open(&path).unwrap();
+    let payload = build(
+        &settings(MIN_CEILING, 30),
+        &source,
+        fixture.reserve(),
+        Request::Clip { job: JOB },
+    );
+    let (info, output) = fixture.export(payload, "edited-tail-upload.mp4");
+    assert_eq!(info.kind, PayloadKind::Original);
+    assert_eq!(info.audio, Audio::Aac);
+    assert_eq!(info.part.interval.start, Duration::ZERO);
+    assert_eq!(info.part.interval.end, Duration::from_secs(5));
+    assert_eq!(hash(&path), hash(&output));
+    let video = video_timestamps(&output);
+    assert_eq!(video.len(), 75);
+    assert_eq!(video.first(), Some(&0.066489));
+    assert_eq!(video.last(), Some(&4.999822));
+    assert_eq!(presented_audio_samples(&output), 5 * RATE);
+}
+
+#[test]
+#[ignore = "requires local FFmpeg and FFprobe"]
 fn oversize_clip_keeps_the_entire_window_in_one_payload_or_fails() {
     let fixture = Fixture::new();
     let path = fixture.media("clip.mp4", "5", "640x360", "libx264", true);

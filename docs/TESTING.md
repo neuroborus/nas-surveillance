@@ -834,6 +834,18 @@ On Ubuntu 26.04 with FFmpeg 8.0.1, the supervisor reran component `fa95f6c`. All
 transfer cases passed in 47.32 seconds in a non-root, read-only, network-disabled
 container with private writable scratch. Native FINALIZE's `just check-media` covers
 the historical `just check-transfer` recipe.
+
+A synthetic five-second clip with an AAC lead and a 178 μs final video sample
+checks direct reuse, all 75 video frames and retained audio. It asserts the
+missing decoded tail on FFprobe 6.1.1 and the positive 178 μs tail on 8.0.1.
+Parser cases reject missing or invalid interior durations, nonmonotone
+timestamps and missing-duration tails with invalid edit or raw packet proof.
+In earlier fixture observations, Native FFprobe 6.1.1 reported `N/A` for the
+last decoded duration. The isolated terminal guard accepted the preview with
+75 frames and audio and rejected both fragmented samples. Ubuntu FFprobe
+8.0.1 reported a positive 178 μs decoded tail. Candidate Native checks remain
+with Runner FINALIZE, and the committed-candidate Ubuntu regression remains
+with the supervisor.
 [Preparation contract](ARCHITECTURE.md#hosted-video-preparation)
 
 ## Release package gates

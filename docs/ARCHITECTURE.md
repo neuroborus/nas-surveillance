@@ -897,16 +897,17 @@ The verifier revokes scopes after the scheduler settles shutdown receipts. [Host
 
 ## Hosted video preparation
 
-Hosted preparation verifies H.264 with AAC or video-only MP4 below both upload
-ceilings. Archive splits preserve originals and verify decoding and source A/V
-coverage. Preparation tries keyframe copy, then bounded encoding with fresh AAC
-priming at cuts and silence across gaps. Previews and manual clips fit one payload.
-Raw packet timing verifies the video tail when FFprobe shortens an edited last frame.
+Hosted preparation verifies H.264 MP4 with optional AAC below both upload ceilings. Archive splits
+preserve originals, decodability and A/V coverage. Previews and manual clips fit one payload.
+Preparation tries keyframe copy, then bounded encoding with fresh AAC priming at cuts and silence across gaps.
+Video timestamps must increase and interior durations must be positive. An absent or `N/A` final
+duration requires a leading empty video edit. As for a shortened tail, a positive raw packet
+with edits disabled must match the final presentation timestamp and stream endpoint within 2 μs.
 
-FFmpeg and FFprobe use descriptors and reject fragmented or external media
-references. A locked workspace holds one unnamed candidate via `O_TMPFILE`,
-with a child file-size limit through muxer close. Cancellation and expiry
-join active reads and media children before cleanup.
+FFmpeg and FFprobe use descriptors and reject fragments and external media references.
+A locked workspace holds one unnamed candidate via `O_TMPFILE`,
+with a child file-size limit through muxer close. Cancellation and expiry join active reads
+and media children before cleanup.
 
 Before replay the checked store protects the preview and configured archive
 transfer slots. Fresh live admission adds the rounded assembly pair to the
@@ -916,13 +917,12 @@ placement credits filesystem headroom. A successful live pair admission can
 reclaim competing handoff funding while preserving the saved allowance.
 
 Provisional work occupies its lane while reserving outside the storage mutex.
-Local refusal defers it without an attempt. Before opening for materialization
-or charging an attempt, the worker rechecks identity, route, deadline and
-cancellation. A checked lease can send a compliant original directly if its
-span, length, digest and last-part flag match any sealed manifest. Otherwise
-one reservation covers description and exact regeneration of unconfirmed
-parts, sending, payload cleanup and receipt settlement, including SQLite
-busy retries within the shutdown settlement window.
+Local refusal defers it without an attempt. Before materialization or charging an attempt,
+the worker rechecks identity, route, deadline and cancellation. A checked lease can send
+a compliant original directly if its span, length, digest and last-part flag match any sealed
+manifest. Otherwise one reservation covers description and exact regeneration of unconfirmed
+parts, sending, payload cleanup and receipt settlement, including SQLite busy retries
+within the shutdown settlement window.
 [Local transfer tests](TESTING.md#hosted-video-preparation)
 
 ## Replaceable interfaces
