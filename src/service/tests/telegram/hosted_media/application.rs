@@ -1,5 +1,10 @@
 use super::*;
 use crate::{
+    adapters::telegram::{
+        ManualDeliveryEvent,
+        runtime::bind,
+        tests::{set_verifier_clock, verifier_panic_trigger, with_hosted_send},
+    },
     config::{ConfigError, StartupConfig},
     orchestrator::AdapterAvailability,
     service::{
@@ -7,11 +12,6 @@ use crate::{
         tests::{match_automatic_video, real_time_archive_fixture, runtime::checked},
     },
     storage::StoragePreflight,
-    telegram::{
-        ManualDeliveryEvent,
-        runtime::bind,
-        tests::{set_verifier_clock, verifier_panic_trigger, with_hosted_send},
-    },
 };
 use tokio::sync::oneshot;
 

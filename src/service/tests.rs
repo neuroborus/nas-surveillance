@@ -3732,7 +3732,7 @@ mod telegram {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::telegram::{
+    use crate::adapters::telegram::{
         BotClient, Error, Failure, Update,
         control::{PollSource, Step},
         service::{ACKNOWLEDGEMENT_CAPACITY, Adapter, Outbound, REQUESTER_CAPACITY, Text},
@@ -4691,7 +4691,7 @@ mod telegram {
         let old_refresh = lookups.recv_timeout(WAIT).unwrap();
         assert!(matches!(
             adapter.send_text(notice),
-            Err(Error::Terminal(crate::telegram::Failure::BotBlocked))
+            Err(Error::Terminal(Failure::BotBlocked))
         ));
         old_refresh.accept();
         wait_for_lookup_completion(&client);
@@ -5447,7 +5447,7 @@ mod telegram {
 
     #[test]
     fn hosted_manual_stall_stops_on_verification_loss_expiry_disarm_or_shutdown() {
-        use crate::telegram::ManualDeliveryEvent;
+        use crate::adapters::telegram::ManualDeliveryEvent;
 
         enum Stop {
             Withdraw,
@@ -8494,12 +8494,15 @@ fn checked_startup_drains_unlinked_service_writer_around_foreign_final_name() {
 fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
     let _capture = real_time_archive_fixture();
     use crate::{
-        service::runtime::{ArchiveRuntime, RuntimeError, StartupCancellation},
-        storage::{MediaError, StartupProgress, StoragePreflight},
-        telegram::runtime::HostedClient,
-        telegram::tests::{
-            async_response, lookup_client, request_bytes, use_storage_policy, with_mock_send,
+        adapters::telegram::{
+            runtime::{ArchiveRuntime, HostedClient},
+            service::Adapter,
+            tests::{
+                async_response, lookup_client, request_bytes, use_storage_policy, with_mock_send,
+            },
         },
+        service::runtime::{RuntimeError, StartupCancellation},
+        storage::{MediaError, StartupProgress, StoragePreflight},
     };
     use std::{io::Write, os::unix::fs::DirBuilderExt};
 
@@ -8671,11 +8674,10 @@ fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
 
         let client = eventually(|| runtime.hosted_client());
         assert!(Arc::ptr_eq(&client, &runtime.hosted_client().unwrap()));
-        let _manual_adapter =
-            crate::telegram::service::Adapter::new(control.clone(), client, 0, None)
-                .unwrap()
-                .with_manual_delivery()
-                .unwrap();
+        let _manual_adapter = Adapter::new(control.clone(), client, 0, None)
+            .unwrap()
+            .with_manual_delivery()
+            .unwrap();
         let confirmed = eventually_within(ARCHIVE_WAIT, || {
             db.query_row(
                 "SELECT id, confirmed FROM media_jobs WHERE kind = 'preview' AND route = 2001",
@@ -8841,8 +8843,8 @@ struct CapturedAutomaticSend {
 async fn match_live_preview_send(
     request: reqwest::Request,
     database: &Path,
-) -> Result<Option<CapturedAutomaticSend>, crate::telegram::Failure> {
-    use crate::telegram::tests::request_bytes;
+) -> Result<Option<CapturedAutomaticSend>, crate::adapters::telegram::Failure> {
+    use crate::adapters::telegram::tests::request_bytes;
 
     let video = request.url().path().ends_with("/sendVideo");
     assert!(video || request.url().path().ends_with("/sendMessage"));
@@ -8864,8 +8866,8 @@ async fn match_automatic_video(
     request: reqwest::Request,
     database: &Path,
     expected_route: i64,
-) -> Result<(CapturedAutomaticSend, String, Option<i64>), crate::telegram::Failure> {
-    use crate::telegram::tests::request_bytes;
+) -> Result<(CapturedAutomaticSend, String, Option<i64>), crate::adapters::telegram::Failure> {
+    use crate::adapters::telegram::tests::request_bytes;
     use sha2::{Digest, Sha256};
 
     let boundary = request.headers()["content-type"]
@@ -9082,11 +9084,13 @@ const PREVIEW_END_NS: i64 = PREVIEW_TRIGGER_NS + 5_000_000_000;
 
 fn run_checked_live_preview(case: LivePreviewCase) {
     use crate::{
+        adapters::telegram::{
+            runtime::HostedClient,
+            tests::{async_response, lookup_client, use_storage_policy, with_mock_send},
+        },
         recording::preview_engine::Checkpoint,
         service::runtime::{CheckedArchiveRuntime as ArchiveRuntime, StartupCancellation},
         storage::{MediaError, MediaId},
-        telegram::runtime::HostedClient,
-        telegram::tests::{async_response, lookup_client, use_storage_policy, with_mock_send},
     };
 
     let _capture = real_time_archive_fixture();
@@ -9228,7 +9232,8 @@ fn run_checked_live_preview(case: LivePreviewCase) {
                 if let Some(send) = match_live_preview_send(request, &database).await? {
                     let (release_send, gate) = tokio::sync::oneshot::channel();
                     send_entered.send((send, release_send)).unwrap();
-                    gate.await.map_err(|_| crate::telegram::Failure::Exchange)?;
+                    gate.await
+                        .map_err(|_| crate::adapters::telegram::Failure::Exchange)?;
                 }
                 Ok(async_response(
                     200,

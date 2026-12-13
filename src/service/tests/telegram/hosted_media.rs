@@ -611,9 +611,11 @@ fn seed_ready_preview(
 
 fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
     use crate::{
+        adapters::telegram::{
+            DeliveryVerifier, HostedDelivery, ManualDeliveryEvent, tests::polling_client,
+        },
         delivery::{DeliveryHandle, DeliveryLoop},
         storage::MediaStorage,
-        telegram::{DeliveryVerifier, HostedDelivery, ManualDeliveryEvent, tests::polling_client},
     };
 
     struct StopDelivery(DeliveryHandle);

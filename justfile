@@ -26,7 +26,7 @@ check-media:
     cargo test --locked --lib diagnostic_media::tests:: -- --ignored
     cargo test --locked --lib diagnostics::tests:: -- --ignored --test-threads=1
     cargo test --locked --test cli_entrypoint shutdown::binary_diagnostic_ -- --ignored --test-threads=1
-    cargo test --locked --lib telegram::tests::automatic_delivery:: -- --ignored --test-threads=1
+    cargo test --locked --lib adapters::telegram::tests::automatic_delivery:: -- --ignored --test-threads=1
 
 [positional-arguments]
 check-container *args:

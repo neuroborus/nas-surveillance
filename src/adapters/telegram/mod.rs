@@ -1390,7 +1390,7 @@ pub(crate) mod tests {
             + Sync
             + 'static,
     {
-        let input = include_str!("../config.example.toml")
+        let input = include_str!("../../../config.example.toml")
             .replace("control = []", "control = [{ actor = 1001, route = 2002 }]")
             .replace("delivery_routes = []", "delivery_routes = [2001]");
         let settings = Settings::parse(&input).unwrap();

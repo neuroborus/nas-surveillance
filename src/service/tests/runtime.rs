@@ -634,7 +634,7 @@ fn checked_runtime_reports_scratch_replacement_for_all_physical_modes() {
 
 #[test]
 fn checked_runtime_shutdown_fences_poll_results() {
-    use crate::telegram::{
+    use crate::adapters::telegram::{
         Error, Failure, Update,
         control::{PollSource, Step},
         service::Adapter,
@@ -686,7 +686,7 @@ fn checked_runtime_shutdown_fences_poll_results() {
 
 #[test]
 fn checked_runtime_terminal_poll_failure_leaves_armed_capture_running() {
-    use crate::telegram::{
+    use crate::adapters::telegram::{
         Error, Failure, Update,
         control::{PollSource, Step},
         service::Adapter,

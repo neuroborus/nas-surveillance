@@ -19,6 +19,8 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+use super::super::ManualDeliveryEvent;
 use super::super::{
     BotClient, ChatId, Error, Failure, PHOTO_MAX_BYTES, Receipt, StreamMedia, VideoOptions,
     check_before_send,
@@ -85,7 +87,7 @@ impl Worker {
                         }
                         #[cfg(test)]
                         if let Some(probe) = &client.manual_delivery_probe {
-                            probe(crate::telegram::ManualDeliveryEvent::JobFinished);
+                            probe(ManualDeliveryEvent::JobFinished);
                         }
                     }
                     if hosted && !stopping.is_requested() && !control.is_shutting_down() {
@@ -181,9 +183,7 @@ impl Route {
             };
             #[cfg(test)]
             if let Some(probe) = &client.manual_delivery_probe {
-                probe(crate::telegram::ManualDeliveryEvent::Attempt(
-                    Arc::downgrade(&reader),
-                ));
+                probe(ManualDeliveryEvent::Attempt(Arc::downgrade(&reader)));
             }
             let route = self.clone();
             let lease = reader.clone();
@@ -681,7 +681,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::telegram::tests::mock_send;
+    use crate::adapters::telegram::tests::mock_send;
 
     #[test]
     fn stalled_validation_latches_cancellation_before_the_read_returns() {

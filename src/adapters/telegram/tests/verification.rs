@@ -13,7 +13,7 @@ const NOT_FOUND: &str =
 
 fn settings(routes: &str) -> Settings {
     Settings::parse(
-        &include_str!("../../../config.example.toml")
+        &include_str!("../../../../config.example.toml")
             .replace("control = []", "control = [{actor = 1, route = 2001}]")
             .replace(
                 "delivery_routes = []",

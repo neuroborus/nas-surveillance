@@ -8,16 +8,13 @@ mod recording;
 mod workers;
 
 pub mod runtime {
-    //! Checked archive lifecycle and the original hosted convenience type.
+    //! Transport-neutral checked archive lifecycle.
     pub use super::archive_runtime::{
         ArchiveRuntime as CheckedArchiveRuntime, BoundInterface, InterfaceError, RuntimeError,
         StartupCancellation,
     };
 
     pub(crate) use super::archive_runtime::{ADMITTED, STOP};
-
-    /// Archive runtime with the original hosted interface by default.
-    pub type ArchiveRuntime<H = crate::telegram::runtime::HostedClient> = CheckedArchiveRuntime<H>;
 }
 
 pub use events::{

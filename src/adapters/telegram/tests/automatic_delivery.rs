@@ -43,7 +43,7 @@ impl Fixture {
     }
 
     fn delivery_settings_text(&self, max_attempts: u32, routes: &str, ceiling: u64) -> String {
-        include_str!("../../../config.example.toml")
+        include_str!("../../../../config.example.toml")
             .replace("/data/", &format!("{}/", self.0.display()))
             .replace(
                 "/run/surveillance/scratch",

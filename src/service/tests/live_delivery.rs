@@ -1,13 +1,13 @@
 use super::*;
 use crate::{
-    service::runtime::{CheckedArchiveRuntime, StartupCancellation},
-    telegram::{
+    adapters::telegram::{
         Failure,
         runtime::bind,
         tests::{
             async_response, lookup_client, request_bytes, use_storage_policy, with_hosted_send,
         },
     },
+    service::runtime::{CheckedArchiveRuntime, StartupCancellation},
 };
 use std::{io::Write, process::Command as Process};
 

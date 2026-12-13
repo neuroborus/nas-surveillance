@@ -75,7 +75,7 @@ requires stable operator-controlled parents and mounts.
 ### Normal startup and shutdown
 
 The binary dispatches OS arguments through `cli::Invocation::parse`. Validation stops at `CheckedStartup::check`.
-`cli::run_normal` checks inputs, calls `telegram::runtime::start` and joins the checked archive runtime.
+`cli::run_normal` checks inputs, calls `adapters::telegram::runtime::start` and joins the checked archive runtime.
 One checked store supplies saved intent, policy, replay and the transfer pool. At `DeliveryReady` the adapter
 shares one client for verification, polling, replies, manual uploads and durable delivery.
 
@@ -362,7 +362,7 @@ output keeps its charge and holds. Definitively lost output without recoverable
 custody records `unrecoverable`. Delivery requires verified claims, current routes,
 an unexpired source and bound attempt proof, including after notice dispatch.
 Idle checked spool handles are weak. Admitted workspaces retain custody through
-cleanup. The optional Telegram adapter exposes its shared client after spool replay.
+cleanup. The Telegram adapter's hosted runtime exposes its shared client after spool replay.
 Shutdown stops new lookups and retains live proofs through receipt settlement.
 
 Before `Complete`, startup replays writers through the prepare-time cutoff, then
@@ -848,7 +848,7 @@ and blocks the route until a fresh service instance.
 
 ### Telegram control input
 
-`telegram::control` maps eight slash commands and fixed buttons to typed actions.
+`adapters::telegram::control` maps eight slash commands and fixed buttons to typed actions.
 Slash commands require a full leading entity and any suffix must match the
 trusted username. The callback chat comes from the accessible message. The
 adapter binds the sender and actual private chat to exact-pair policy. Arm,
@@ -927,8 +927,8 @@ description, exact regeneration, sending, cleanup and settlement, including busy
 
 ## Replaceable interfaces
 
-Keep Telegram types and Bot API calls inside the adapter. The adapter verifies
-both identifiers before supplying an actor and route to the core. Control,
+The checked runtime is transport-neutral. The Telegram adapter owns hosted composition and Bot API calls.
+It verifies both identifiers before supplying an actor and route to the core. Control,
 event history, manual capture, media opens and requester deliveries use the
 same fail-closed exact-pair policy. Replies go to the ticket for the originating requester.
 Recent events return up to 100 SQLite incidents with UTC trigger timestamps.

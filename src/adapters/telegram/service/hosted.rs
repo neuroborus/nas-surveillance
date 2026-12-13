@@ -13,7 +13,7 @@ use super::{
     Adapter, Binding, BotClient, Error, Outbound, Pending, PollSession, PollSource,
     REQUESTER_CAPACITY, Step, dispatch, manual_busy, requester_operation,
 };
-use crate::telegram::{
+use crate::adapters::telegram::{
     DeliveryVerifier, Update,
     control::Dispatch,
     runtime::{run_worker, worker_failure},
@@ -22,7 +22,7 @@ use crate::telegram::{
 const POLLING: &str = "telegram-poll";
 
 impl Adapter {
-    pub(in crate::telegram) fn run_hosted(self, delivery: DeliveryHandle) {
+    pub(in crate::adapters::telegram) fn run_hosted(self, delivery: DeliveryHandle) {
         let Self { session, binding } = self;
         let control = binding.control.clone();
         let client = binding.client.clone();

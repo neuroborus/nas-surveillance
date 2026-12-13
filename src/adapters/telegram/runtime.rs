@@ -68,6 +68,9 @@ pub(super) fn run_worker(control: Option<&Control>, name: &'static str, run: imp
 #[derive(Clone, Default)]
 pub struct HostedClient(Arc<Mutex<Option<Arc<BotClient>>>>);
 
+/// Checked archive runtime with a shared hosted Telegram client.
+pub type ArchiveRuntime<H = HostedClient> = CheckedArchiveRuntime<H>;
+
 impl CheckedArchiveRuntime<HostedClient> {
     /// Start hosted delivery and verification. The caller schedules polling.
     pub fn start(

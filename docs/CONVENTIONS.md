@@ -22,7 +22,8 @@ point thin and put lifecycle decisions in the library.
 | `src/detection.rs`, `src/buffer.rs`, `src/recording.rs`, `src/recording/` | Deterministic visual rules, bounded history, local recording and incident staging |
 | `src/storage.rs`, `src/storage/` | App-owned paths, durable state, metadata, retention and storage safeguards |
 | `src/storage/migrations/` | SQLite migration SQL for v2 onward |
-| `src/telegram.rs`, `src/delivery.rs` | Telegram adapter and independent durable outbound jobs. Keep typed interface contracts at their core owner. |
+| `src/adapters/telegram/` | Telegram Bot API, hosted runtime composition and transport-specific delivery |
+| `src/delivery.rs`, `src/delivery/` | Transport-neutral delivery contracts and independent durable outbound jobs |
 | `tests/`, `tests/fixtures/` | Cross-module tests and synthetic or generated fixtures |
 | `Dockerfile`, `docker-compose.yml` | Reproducible image and isolated NAS deployment |
 | `config.example.toml`, `.env.example` | Documented safe example settings and secret variable names |

@@ -204,7 +204,7 @@ pub fn run_normal(path: &Path) -> Result<NormalExit, NormalError> {
     run_with_bridge(
         path,
         Termination::install().map_err(NormalError::Signal)?,
-        crate::telegram::runtime::start,
+        crate::adapters::telegram::runtime::start,
     )
 }
 

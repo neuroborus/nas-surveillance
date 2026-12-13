@@ -1,17 +1,17 @@
 use super::*;
 use crate::{
-    cli::{
-        NormalError, NormalExit, SignalError, StartupError, Termination, run_with_bridge,
-        signals::disposition,
-    },
-    config::{ConfigError, StartupConfig},
-    telegram::{
+    adapters::telegram::{
         BotClient,
         runtime::bind,
         tests::{
             lookup_client, scripted_lookup, use_storage_policy, with_hosted_send, with_mock_send,
         },
     },
+    cli::{
+        NormalError, NormalExit, SignalError, StartupError, Termination, run_with_bridge,
+        signals::disposition,
+    },
+    config::{ConfigError, StartupConfig},
 };
 use std::{
     env,
