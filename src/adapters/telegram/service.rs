@@ -34,7 +34,9 @@ use crate::{
 
 use super::{
     BotClient, Error, Failure, InlineButton, Receipt,
-    control::{Acknowledgement, Action, Dispatch, PollSession, PollSource, Step, buttons},
+    control::{
+        Acknowledgement, Action, COMMANDS, Dispatch, PollSession, PollSource, Step, buttons,
+    },
     delivery_chat,
     verification::NoticeScope,
 };
@@ -500,6 +502,22 @@ fn routed<T>(
     }
 }
 
+fn help_text() -> String {
+    let mut text = String::from("Available commands");
+    for command in COMMANDS {
+        text.push_str("\n/");
+        text.push_str(command.name);
+        text.push_str(" - ");
+        text.push_str(command.description);
+    }
+    text.push_str(
+        "\n\nCommands require an exact configured Telegram user ID and private chat ID pair. \
+         Automatic delivery uses a separate list of verified private chats.\n\nDisarming \
+         cancels active manual work. Status and new manual captures remain available while disarmed.",
+    );
+    text
+}
+
 fn submit(control: &Control, origin: ControlOrigin, action: Action) -> Result<Pending, Admission> {
     let command = match action {
         Action::Start => {
@@ -508,10 +526,7 @@ fn submit(control: &Control, origin: ControlOrigin, action: Action) -> Result<Pe
                 menu: true,
             });
         }
-        Action::Help => {
-            let commands = buttons().map(|button| button.callback_data).join(", /");
-            return Ok(Pending::text(format!("Available commands\n/{commands}")));
-        }
+        Action::Help => return Ok(Pending::text(help_text())),
         Action::Arm => Command::Arm,
         Action::Disarm => Command::Disarm,
         Action::Status => Command::Status,

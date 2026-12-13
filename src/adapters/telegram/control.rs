@@ -29,29 +29,77 @@ pub enum Action {
     Help,
 }
 
-// Each key is both the bare slash command name and the exact callback payload.
-const ACTIONS: [(Action, &str, &str); 8] = [
-    (Action::Start, "start", "Start"),
-    (Action::Arm, "arm", "Arm"),
-    (Action::Disarm, "disarm", "Disarm"),
-    (Action::Status, "status", "Status"),
-    (Action::Snapshot, "snapshot", "Snapshot"),
-    (Action::Clip, "clip", "Clip"),
-    (Action::Events, "events", "Events"),
-    (Action::Help, "help", "Help"),
+pub(super) struct CommandSpec {
+    action: Action,
+    pub(super) name: &'static str,
+    label: &'static str,
+    pub(super) description: &'static str,
+}
+
+// Each name is both the bare slash command and the exact callback payload.
+pub(super) const COMMANDS: [CommandSpec; 8] = [
+    CommandSpec {
+        action: Action::Start,
+        name: "start",
+        label: "Start",
+        description: "Open the surveillance control keyboard",
+    },
+    CommandSpec {
+        action: Action::Arm,
+        name: "arm",
+        label: "Arm",
+        description: "Enable automatic surveillance",
+    },
+    CommandSpec {
+        action: Action::Disarm,
+        name: "disarm",
+        label: "Disarm",
+        description: "Disable automatic surveillance and cancel active manual work",
+    },
+    CommandSpec {
+        action: Action::Status,
+        name: "status",
+        label: "Status",
+        description: "Show current surveillance status",
+    },
+    CommandSpec {
+        action: Action::Snapshot,
+        name: "snapshot",
+        label: "Snapshot",
+        description: "Take an on-demand photo",
+    },
+    CommandSpec {
+        action: Action::Clip,
+        name: "clip",
+        label: "Clip",
+        description: "Record an on-demand five-second video",
+    },
+    CommandSpec {
+        action: Action::Events,
+        name: "events",
+        label: "Events",
+        description: "List recent recorded events",
+    },
+    CommandSpec {
+        action: Action::Help,
+        name: "help",
+        label: "Help",
+        description: "Show commands and access rules",
+    },
 ];
 
-pub fn buttons() -> [InlineButton<'static>; ACTIONS.len()] {
-    ACTIONS.map(|(_, callback_data, text)| InlineButton {
-        text,
-        callback_data,
+pub fn buttons() -> [InlineButton<'static>; COMMANDS.len()] {
+    COMMANDS.map(|command| InlineButton {
+        text: command.label,
+        callback_data: command.name,
     })
 }
 
 fn action(key: &str) -> Option<Action> {
-    ACTIONS
+    COMMANDS
         .iter()
-        .find_map(|&(action, name, _)| (name == key).then_some(action))
+        .find(|command| command.name == key)
+        .map(|command| command.action)
 }
 
 /// An eligible request. The core must still authorize this actor and route.
@@ -395,16 +443,27 @@ mod tests {
     #[test]
     fn slash_commands_and_keyboard_payloads_share_actions() {
         let expected = [
-            Action::Start,
-            Action::Arm,
-            Action::Disarm,
-            Action::Status,
-            Action::Snapshot,
-            Action::Clip,
-            Action::Events,
-            Action::Help,
+            (Action::Start, "start", "Start"),
+            (Action::Arm, "arm", "Arm"),
+            (Action::Disarm, "disarm", "Disarm"),
+            (Action::Status, "status", "Status"),
+            (Action::Snapshot, "snapshot", "Snapshot"),
+            (Action::Clip, "clip", "Clip"),
+            (Action::Events, "events", "Events"),
+            (Action::Help, "help", "Help"),
         ];
-        for (button, expected) in buttons().into_iter().zip(expected) {
+        for ((button, command), (expected, name, label)) in
+            buttons().into_iter().zip(COMMANDS).zip(expected)
+        {
+            assert_eq!(command.name, name);
+            assert_eq!(button.callback_data, name);
+            assert_eq!(button.text, label);
+            assert!((1..=32).contains(&name.len()));
+            assert!(
+                name.bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+            );
+            assert!((1..=256).contains(&command.description.chars().count()));
             let text = format!("/{}\u{2003}\n", button.callback_data);
             let update = decoded(message(
                 1,

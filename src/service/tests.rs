@@ -3858,10 +3858,30 @@ mod telegram {
         let help = next_text(&mut adapter);
         assert_eq!(help.destination, BOB.route.unwrap());
         assert!(help.keyboard().is_none());
-        for command in [
-            "start", "arm", "disarm", "status", "snapshot", "clip", "events", "help",
+        assert!(!help.text.is_empty() && help.text.encode_utf16().count() <= 4096);
+        let commands: Vec<_> = help
+            .text
+            .lines()
+            .filter_map(|line| line.strip_prefix('/'))
+            .map(|line| line.split_once(" - ").unwrap())
+            .map(|(command, description)| {
+                assert!(!description.is_empty());
+                command
+            })
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "start", "arm", "disarm", "status", "snapshot", "clip", "events", "help"
+            ]
+        );
+        for policy in [
+            "Telegram user ID and private chat ID pair",
+            "separate list of verified private chats",
+            "Disarming cancels active manual work",
+            "Status and new manual captures remain available while disarmed",
         ] {
-            assert!(help.text.contains(&format!("/{command}")));
+            assert!(help.text.contains(policy));
         }
         let ack = adapter.take_acknowledgement().unwrap();
         assert_eq!(ack.id, "query-4");

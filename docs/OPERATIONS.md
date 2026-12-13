@@ -84,11 +84,12 @@ was +48 dB out of +50 dB. Keep production digital gain at zero.
 Telegram sends previews, recordings and requested media outside the NAS to
 the configured recipients.
 
-Use verified numeric private-chat actor/route pairs and a separate list of
-delivery routes. The approved controls are `/start`, `/help`, `/arm`,
-`/disarm`, `/status`, `/events`, `/snapshot`, `/clip` and their
-corresponding buttons. Use controlled synthetic scenes and sound for testing.
-Keep real deployment settings and identifiers private. [Telegram setup](../README.md#telegram-setup)
+Grant control to exact numeric user ID and private chat ID pairs. Configure
+verified private chats for automatic delivery separately. Use `/start` for
+the control keyboard and `/help` for command descriptions. Disarming cancels
+active manual work. Status and new manual captures remain available while
+disarmed. Use controlled synthetic scenes and sound for testing, and keep real
+deployment settings and identifiers private. [Telegram setup](../README.md#telegram-setup)
 
 ### Compose and scratch
 

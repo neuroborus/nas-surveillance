@@ -41,13 +41,20 @@ SURVEILLANCE_TOKEN_FILE=/etc/nas-surveillance/secrets/telegram_bot_token
 ```
 
 Copy [config.example.toml](config.example.toml) to a private configuration file.
-Under `[authorization]`, set `actor` to the Telegram `user_id` and `route` to
-the private control `chat_id`. Add each private destination `chat_id` to
-`delivery_routes`. Both lists start empty and must be populated before startup.
-Replace these synthetic values with verified IDs in your private copy.
+Under `[authorization]`, grant control to each exact pair of Telegram
+`user_id` (`actor`) and private `chat_id` (`route`). List the private chats
+for automatic delivery separately in `delivery_routes`. The app verifies
+these delivery chats, and a delivery entry alone grants no control.
+Both lists start empty and must be populated before startup. Replace these
+synthetic values with verified IDs in your private copy.
 
 ```toml
 [authorization]
 control = [{ actor = 1001, route = 2001 }]
 delivery_routes = [3001]
 ```
+
+Use `/start` for the control keyboard and `/help` for command descriptions.
+`/disarm` disables automatic surveillance and cancels active manual work.
+Authorized users can still request `/status` and start a new `/snapshot` or
+`/clip` while disarmed.
