@@ -8,6 +8,7 @@ pub use manual::ManualShutdown;
 use std::{
     collections::VecDeque,
     io,
+    mem::MaybeUninit,
     sync::{
         Arc,
         mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
@@ -338,14 +339,21 @@ impl Binding {
                 notice_text(notice.notice),
                 notice.occurrences
             ),
-            AutomaticNotice::Event(notice) => format!(
-                "{}\n{}",
-                match notice.ready {
+            AutomaticNotice::Event(notice) => {
+                let ready = match notice.ready {
                     EventMediaKind::Preview => "Event preview ready",
                     EventMediaKind::Recording => "Event recording finalized",
-                },
-                event_row(&notice.event),
-            ),
+                };
+                let event = notice.event.incident;
+                let identity = utc_timestamp(event.triggered_at_ms).map_or_else(
+                    || incident_text(event),
+                    |timestamp| format!("Event {} at {timestamp}", event.id.get()),
+                );
+                format!(
+                    "{ready}\n{identity} | duration {}",
+                    event_duration(&notice.event)
+                )
+            }
         };
         Some(Text {
             destination,
@@ -658,15 +666,25 @@ fn incident_text(event: Incident) -> String {
     )
 }
 
-fn event_row(event: &EventSummary) -> String {
-    let availability = |available| {
-        if available {
-            "available"
-        } else {
-            "unavailable"
-        }
-    };
-    let duration = event.recording.map_or_else(
+fn utc_timestamp(millis: i64) -> Option<String> {
+    let seconds = libc::time_t::try_from(i128::from(millis.div_euclid(1_000))).ok()?;
+    let mut time = MaybeUninit::<libc::tm>::uninit();
+    // gmtime_r initializes the caller-owned output on success.
+    let time = unsafe { libc::gmtime_r(&seconds, time.as_mut_ptr()).as_ref()? };
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} UTC",
+        i64::from(time.tm_year) + 1900,
+        time.tm_mon + 1,
+        time.tm_mday,
+        time.tm_hour,
+        time.tm_min,
+        time.tm_sec,
+        millis.rem_euclid(1_000),
+    ))
+}
+
+fn event_duration(event: &EventSummary) -> String {
+    event.recording.map_or_else(
         || "unknown".into(),
         |recording| {
             format!(
@@ -675,7 +693,17 @@ fn event_row(event: &EventSummary) -> String {
                 recording.total_duration.subsec_millis()
             )
         },
-    );
+    )
+}
+
+fn event_row(event: &EventSummary) -> String {
+    let availability = |available| {
+        if available {
+            "available"
+        } else {
+            "unavailable"
+        }
+    };
     format!(
         "{} | preview {} | original {} | duration {}",
         incident_text(event.incident),
@@ -685,7 +713,7 @@ fn event_row(event: &EventSummary) -> String {
                 .recording
                 .is_some_and(|recording| recording.media.is_some())
         ),
-        duration,
+        event_duration(event),
     )
 }
 

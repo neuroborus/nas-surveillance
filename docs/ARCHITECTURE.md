@@ -196,10 +196,10 @@ occurrence determines the pending notice's position.
 The publication worker also checks event media availability and opens the
 published revision requested by the service. It reports preview readiness
 while recording is active and reports finalized recording metadata separately.
-Each configured destination has a best-effort queue of 32 event notices.
-The queue drops the oldest notice when full. Durable automatic delivery stays
-at the downstream owner. Recording operation identifiers are local to the
-orchestrator.
+Each destination queues 32 best-effort event notices and drops the oldest on
+overflow. Telegram shows event identity, UTC time and known duration from readiness
+metadata. Durable delivery stays downstream, independent of notice handles.
+Recording operation identifiers are local to the orchestrator.
 
 ### Manual capture
 

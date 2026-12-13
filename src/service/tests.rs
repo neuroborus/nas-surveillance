@@ -2052,6 +2052,7 @@ struct EventPublication {
     file: PathBuf,
     unblock_open: Option<Arc<AtomicBool>>,
     first_snapshot: Option<Receiver<()>>,
+    withhold_automatic_recording: bool,
 }
 
 impl Publication for EventPublication {
@@ -2073,6 +2074,15 @@ impl Publication for EventPublication {
 
     fn take_ready_event(&mut self, _: &AtomicBool) -> Option<ReadyEvent> {
         self.state.lock().unwrap().readiness.pop_front()
+    }
+
+    fn automatic_availability(&self, mut availability: EventAvailability) -> EventAvailability {
+        if self.withhold_automatic_recording
+            && let Some(recording) = &mut availability.recording
+        {
+            recording.revision = None;
+        }
+        availability
     }
 
     fn event_availability(
@@ -2123,6 +2133,7 @@ impl EventPublication {
             file,
             unblock_open: None,
             first_snapshot: None,
+            withhold_automatic_recording: false,
         }
     }
 }
@@ -4052,7 +4063,9 @@ mod telegram {
             .map(|index| seed_incident(&mut storage, 1_700_000_000_000 + index))
             .collect();
         let latest = *events.last().unwrap();
-        let publication = EventPublication::new(&fixture);
+        let unavailable = events[events.len() - 2];
+        let mut publication = EventPublication::new(&fixture);
+        publication.withhold_automatic_recording = true;
         let effects = publication.effects.clone();
         let published = Arc::clone(&publication.state);
         {
@@ -4072,6 +4085,16 @@ mod telegram {
                 incident: latest,
                 kind: EventMediaKind::Recording,
             });
+            state.availability.insert(
+                unavailable.id,
+                EventAvailability {
+                    preview_revision: None,
+                    recording: Some(FinalizedRecording {
+                        total_duration: Duration::from_secs(3),
+                        revision: None,
+                    }),
+                },
+            );
         }
         let service = Service::start_with(
             settings,
@@ -4128,11 +4151,10 @@ mod telegram {
                 .iter()
                 .any(|entry| entry == "Microphone became unavailable (1 occurrences)")
         );
-        assert!(found.iter().any(|entry| entry.starts_with(
-            "Event recording finalized
-"
-        )
-            && entry.contains("preview available | original available | duration 8.500 s")));
+        assert!(found.contains(&format!(
+            "Event recording finalized\nEvent {} at 2023-11-14 22:13:20.104 UTC | duration 8.500 s",
+            latest.id.get()
+        )));
         clock.advance_to(&client, Duration::from_secs(1));
         lookups.recv_timeout(WAIT).unwrap().accept();
         wait_for_proof(&verifier, unverified);
@@ -4194,6 +4216,8 @@ mod telegram {
             )));
             assert!(row.contains(if event.id == latest.id {
                 "preview available | original available | duration 8.500 s"
+            } else if event.id == unavailable.id {
+                "preview unavailable | original unavailable | duration 3.000 s"
             } else {
                 "preview unavailable | original unavailable | duration unknown"
             }));

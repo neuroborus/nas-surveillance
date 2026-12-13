@@ -693,10 +693,10 @@ during an intent write, and suppression of replies and acknowledgements.
 
 Fixtures cover Busy retry at the same offset, stopped ingress, bounded requester
 and acknowledgement queues and cursor advancement on acknowledgement overflow.
-A stalled clip leaves status responsive. History covers 100-row pagination.
-Notice cases cover queued startup and health notices and verified delivery-only
-routes. Media cases cover forged selectors, requester binding, expiry at send
-and retry of the same captured payload.
+A stalled clip leaves status responsive. History covers 100 rows and unavailable media.
+Notice cases cover startup, health and finalized recordings with withheld handles
+on verified delivery-only routes. Media cases cover forged selectors, requester
+binding, expiry at send and retry of the same captured payload.
 [Adapter contract](ARCHITECTURE.md#telegram-control-input)
 
 ### Hosted automatic delivery and lookup
