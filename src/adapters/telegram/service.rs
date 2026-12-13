@@ -33,7 +33,7 @@ use crate::{
 };
 
 use super::{
-    BotClient, Error, Failure, InlineButton, MAX_HTML_TEXT_BYTES, Receipt,
+    BotClient, Error, Failure, InlineButton, MAX_HTML_TEXT_BYTES, Receipt, ReplyTarget,
     control::{
         Acknowledgement, Action, COMMANDS, Dispatch, PollSession, PollSource, Step, buttons,
     },
@@ -57,8 +57,14 @@ enum TextStyle {
     Menu,
 }
 
+#[derive(Clone, Copy)]
+struct Request {
+    origin: ControlOrigin,
+    target: ReplyTarget,
+}
+
 enum TextOrigin {
-    Requester(Control, ControlOrigin),
+    Requester(Control, Request),
     Automatic(NoticeScope, NoticeHandoff),
 }
 
@@ -74,25 +80,26 @@ impl Text {
             return Err(Error::NotStarted);
         };
         let chat = requester
+            .origin
             .route
             .filter(|&route| route == self.destination)
             .and_then(private_chat_id)
             .ok_or(Error::NotStarted)?;
-        let operation = requester_operation(control.clone(), *requester, client);
+        let operation = requester_operation(control.clone(), requester.origin, client);
         let keyboard = self.keyboard();
         let row = keyboard.as_ref().map(|buttons| buttons.as_slice());
         let rows = row.as_slice();
-        client.send_html_message(chat, &self.text, rows, &operation)
+        client.send_html_message(chat, &self.text, rows, Some(requester.target), &operation)
     }
 
     fn for_requester(
         control: &Control,
-        requester: ControlOrigin,
+        requester: Request,
         text: String,
         style: TextStyle,
     ) -> Option<Self> {
         Some(Self {
-            destination: requester.route?,
+            destination: requester.origin.route?,
             text,
             style,
             origin: TextOrigin::Requester(control.clone(), requester),
@@ -121,7 +128,7 @@ struct Binding {
     control: Control,
     client: Arc<BotClient>,
     _notice_policy: Arc<PolicyObserver>,
-    requests: VecDeque<(ControlOrigin, Pending)>,
+    requests: VecDeque<(Request, Pending)>,
     ack_tx: SyncSender<Acknowledgement>,
     ack_rx: Receiver<Acknowledgement>,
     manual: Option<manual::Worker>,
@@ -200,8 +207,8 @@ impl Adapter {
             manual,
             ..
         } = &mut self.binding;
-        requests.retain(|(origin, _)| control.authorize_requester(*origin).is_ok());
-        let step = self.session.step(
+        requests.retain(|(request, _)| control.authorize_requester(request.origin).is_ok());
+        let step = self.session.step_with_reply(
             source,
             now,
             || {
@@ -211,7 +218,9 @@ impl Adapter {
                         .as_ref()
                         .is_some_and(|worker| worker.shutdown().is_requested())
             },
-            |origin, action| dispatch(control, requests, origin, action),
+            |origin, action, target| {
+                dispatch(control, requests, Request { origin, target }, action)
+            },
             ack_tx,
         );
         match step {
@@ -236,9 +245,9 @@ impl Adapter {
         self.binding
             .requests
             .iter_mut()
-            .find_map(|(origin, pending)| {
-                if *origin == requester
-                    && pending.refresh(*origin)
+            .find_map(|(request, pending)| {
+                if request.origin == requester
+                    && pending.refresh(request.origin)
                     && let Pending::Captured(media) = pending
                 {
                     return Some(*media);
@@ -282,25 +291,26 @@ impl Binding {
 
     fn take_requester_outbound(&mut self, handoff_manual: bool) -> Option<Outbound> {
         for _ in 0..self.requests.len() {
-            let (origin, mut pending) = self.requests.pop_front()?;
+            let (request, mut pending) = self.requests.pop_front()?;
+            let origin = request.origin;
             if self.control.authorize_requester(origin).is_err() {
                 continue;
             }
             if !pending.refresh(origin)
                 || (!handoff_manual && matches!(pending, Pending::Captured(_)))
             {
-                self.requests.push_back((origin, pending));
+                self.requests.push_back((request, pending));
                 continue;
             }
-            let outbound = pending.take(&self.control, origin);
+            let outbound = pending.take(&self.control, request);
             if self.control.authorize_requester(origin).is_ok() {
                 if matches!(&pending, Pending::Text { pages, .. } if !pages.is_empty()) {
-                    self.requests.push_back((origin, pending));
+                    self.requests.push_back((request, pending));
                 }
                 match (outbound, &self.manual) {
-                    (Some(Outbound::Manual { requester, media }), Some(worker)) => {
-                        if let Err(Admission::Busy) = worker.enqueue(requester, media) {
-                            return manual_busy().take(&self.control, requester);
+                    (Some(Outbound::Manual { media, .. }), Some(worker)) => {
+                        if let Err(Admission::Busy) = worker.enqueue(request, media) {
+                            return manual_busy().take(&self.control, request);
                         }
                     }
                     (Some(outbound), _) => return Some(outbound),
@@ -311,7 +321,7 @@ impl Binding {
         if handoff_manual && let Some(worker) = &self.manual {
             while let Some((requester, notice)) = worker.take_notice() {
                 if !self.control.is_shutting_down()
-                    && self.control.authorize_requester(requester).is_ok()
+                    && self.control.authorize_requester(requester.origin).is_ok()
                 {
                     return Pending::warning(notice).take(&self.control, requester);
                 }
@@ -423,10 +433,11 @@ fn manual_busy() -> Pending {
 
 fn dispatch(
     control: &Control,
-    requests: &mut VecDeque<(ControlOrigin, Pending)>,
-    origin: ControlOrigin,
+    requests: &mut VecDeque<(Request, Pending)>,
+    request: Request,
     action: Action,
 ) -> Dispatch {
+    let origin = request.origin;
     if control.is_shutting_down() || control.authorize_requester(origin).is_err() {
         return Dispatch::Refused;
     }
@@ -436,7 +447,7 @@ fn dispatch(
     }
     match submit(control, origin, action) {
         Ok(pending) => {
-            requests.push_back((origin, pending));
+            requests.push_back((request, pending));
             Dispatch::Accepted
         }
         Err(Admission::Busy) => Dispatch::Backpressure,
@@ -488,14 +499,14 @@ impl Pending {
         }
     }
 
-    fn take(&mut self, control: &Control, requester: ControlOrigin) -> Option<Outbound> {
+    fn take(&mut self, control: &Control, requester: Request) -> Option<Outbound> {
         match self {
             Self::Text { pages, style } => {
                 Text::for_requester(control, requester, pages.pop_front()?, *style)
                     .map(Outbound::Text)
             }
             Self::Captured(media) => Some(Outbound::Manual {
-                requester,
+                requester: requester.origin,
                 media: *media,
             }),
             _ => None,
@@ -835,6 +846,33 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn mismatched_reply_target_never_reaches_telegram() {
+        let (client, calls) = mock_send(|_| async { panic!("unexpected send") });
+        let chat = ChatId(2001);
+        let target = ReplyTarget {
+            chat: ChatId(2002),
+            message_id: 41,
+        };
+        let operation = Operation::watching(Instant::now() + Duration::from_secs(5), || false);
+        assert!(matches!(
+            client.send_html_message(chat, "<b>Status</b>", &[], Some(target), &operation),
+            Err(Error::Terminal(Failure::RequestSetup))
+        ));
+        assert!(matches!(
+            client.send_media_stream::<io::Empty>(
+                chat,
+                Some(target),
+                1,
+                super::super::StreamMedia::Photo(Some("<b>Snapshot</b>")),
+                &operation,
+                |_| panic!("unexpected reader"),
+            ),
+            Err(Error::Terminal(Failure::RequestSetup))
+        ));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn escaped_command_warning_reaches_telegram_as_html() {
         let Pending::Text { mut pages, .. } = Pending::warning("<b> & \"quoted\" ' 📷") else {
             panic!("expected command warning");
@@ -857,7 +895,13 @@ mod tests {
         });
         let operation = Operation::watching(Instant::now() + Duration::from_secs(5), || false);
         let receipt = client
-            .send_html_message(ChatId(2001), &pages.pop_front().unwrap(), &[], &operation)
+            .send_html_message(
+                ChatId(2001),
+                &pages.pop_front().unwrap(),
+                &[],
+                None,
+                &operation,
+            )
             .unwrap();
         assert_eq!(receipt.message_id, 46);
     }

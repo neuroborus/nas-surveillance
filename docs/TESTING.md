@@ -686,15 +686,15 @@ retry, the interruption backoff cap and success reset.
 
 ### Telegram service binding
 
-A focused development run passed 30 Telegram tests on Rust 1.100.1, including
-seven service-backed cases. Workspace fixtures cover the catalog, bounded help,
-exact-pair authorization, revocation during intent writes, reply suppression,
-same-offset Busy retry, stopped ingress and bounded queues with overflow handling.
+A focused development run passed 30 Telegram tests on Rust 1.100.1, including seven service-backed cases.
+Workspace fixtures cover the catalog, bounded help, exact-pair authorization, revocation during intent
+writes, reply suppression, same-offset Busy retry, stopped ingress and bounded queues with overflow handling.
 Fake HTTP exercises exact private menu scope and payload, deduplication, separate
 delivery proofs, invalid chats, both rate-limit stages and shutdown during setup.
-An authorized `/start` gets its keyboard during menu lookup, and a stalled clip
-leaves status responsive. Fake HTTP covers escaped HTML and bounded history pages
-with 100 rows and unavailable media. Notices cover startup, health and private routes.
+An authorized `/start` gets its keyboard during menu lookup. A stalled clip leaves status responsive.
+Fake HTTP covers escaped HTML and bounded history pages with 100 rows and unavailable media.
+Overlapping requests keep distinct reply targets with same-chat fallback. Denied or mismatched
+targets are rejected before sending. Notices cover startup, health and private routes.
 Media cases cover forged selectors, requester binding, expiry and same-payload retry.
 [Adapter contract](ARCHITECTURE.md#telegram-control-input)
 
@@ -715,12 +715,12 @@ durable retry when shutdown interrupts an unstarted notice under SQLite contenti
 
 ### Hosted manual delivery
 
-The serial media group covers generated JPEGs and five-second MP4s, A/V timing and
-degradation, capture release before send, exact requester authorization, retries,
-expiry and cancellation. The mixed fixture uses typed controls, the shared client
-and fake HTTP to observe automatic previews and recorder status during a stalled send.
-Fake HTTP checks one captioned attachment and zero success texts per successful capture,
-HTML mode and caption bounds, and an explicit text response for delivery failure.
+The serial media group covers generated JPEGs and five-second MP4s, A/V timing and degradation,
+capture release before send, exact requester authorization, retries, expiry and cancellation.
+The mixed fixture uses typed controls, the shared client and fake HTTP to observe automatic previews
+and recorder status during a stalled send. Fake HTTP checks one bounded HTML-captioned attachment
+and zero success texts per successful capture, plus an explicit delivery error. Photo retries keep the original
+message ID and same-chat fallback. Video uploads and delivery errors use the originating callback message ID.
 [Hosted binder contract](ARCHITECTURE.md#telegram-control-input)
 
 ### Normal startup fixtures

@@ -10,7 +10,7 @@ use crate::orchestrator::{ActorId, ControlOrigin, RouteId};
 
 use super::{
     BotClient, CallbackContext, ChatKind, Error, Failure, InlineButton, MAX_UPDATES, Message,
-    Update, UpdateKind, User,
+    ReplyTarget, Update, UpdateKind, User,
 };
 
 const POLL_WAIT_SECONDS: u32 = 5;
@@ -111,12 +111,20 @@ pub struct Control<'a> {
 
 /// The trusted username, when supplied, is the bot username without an '@'.
 pub fn classify<'a>(update: &'a Update, trusted_username: Option<&str>) -> Option<Control<'a>> {
-    match &update.kind {
-        UpdateKind::Message(message) if message.sender_chat.is_none() => Some(Control {
-            origin: private_origin(message.from.as_ref()?, message)?,
-            action: command(message, trusted_username)?,
-            callback_id: None,
-        }),
+    classify_request(update, trusted_username).map(|(control, _)| control)
+}
+
+fn classify_request<'a>(
+    update: &'a Update,
+    trusted_username: Option<&str>,
+) -> Option<(Control<'a>, ReplyTarget)> {
+    let (message, sender, action, callback_id) = match &update.kind {
+        UpdateKind::Message(message) if message.sender_chat.is_none() => (
+            message,
+            message.from.as_ref()?,
+            command(message, trusted_username)?,
+            None,
+        ),
         UpdateKind::CallbackQuery(callback) => {
             let CallbackContext::Message(message) = &callback.context else {
                 return None;
@@ -124,17 +132,27 @@ pub fn classify<'a>(update: &'a Update, trusted_username: Option<&str>) -> Optio
             if callback.id.trim().is_empty() {
                 return None;
             }
-            Some(Control {
-                origin: private_origin(callback.from.as_ref()?, message)?,
-                action: action(callback.data.as_deref()?)?,
-                callback_id: Some(&callback.id),
-            })
+            (
+                message,
+                callback.from.as_ref()?,
+                action(callback.data.as_deref()?)?,
+                Some(callback.id.as_str()),
+            )
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let (origin, target) = private_request(sender, message)?;
+    Some((
+        Control {
+            origin,
+            action,
+            callback_id,
+        },
+        target,
+    ))
 }
 
-fn private_origin(sender: &User, message: &Message) -> Option<ControlOrigin> {
+fn private_request(sender: &User, message: &Message) -> Option<(ControlOrigin, ReplyTarget)> {
     let chat = message.chat.as_ref()?;
     if chat.kind != ChatKind::Private
         || chat.id.0 <= 0
@@ -144,10 +162,15 @@ fn private_origin(sender: &User, message: &Message) -> Option<ControlOrigin> {
     {
         return None;
     }
-    Some(ControlOrigin {
+    let origin = ControlOrigin {
         actor: Some(ActorId(u64::try_from(sender.id.0).ok()?)),
         route: Some(RouteId(u64::try_from(chat.id.0).ok()?)),
-    })
+    };
+    let target = ReplyTarget {
+        chat: chat.id,
+        message_id: message.message_id,
+    };
+    Some((origin, target))
 }
 
 fn command(message: &Message, trusted_username: Option<&str>) -> Option<Action> {
@@ -292,6 +315,23 @@ impl PollSession {
         mut dispatch: impl FnMut(ControlOrigin, Action) -> Dispatch,
         acknowledgements: &SyncSender<Acknowledgement>,
     ) -> Step {
+        self.step_with_reply(
+            source,
+            now,
+            stopping,
+            |origin, action, _| dispatch(origin, action),
+            acknowledgements,
+        )
+    }
+
+    pub(super) fn step_with_reply(
+        &mut self,
+        source: &mut impl PollSource,
+        now: impl Fn() -> Instant,
+        stopping: impl Fn() -> bool,
+        mut dispatch: impl FnMut(ControlOrigin, Action, ReplyTarget) -> Dispatch,
+        acknowledgements: &SyncSender<Acknowledgement>,
+    ) -> Step {
         if let Some(result) = self.finished {
             return result;
         }
@@ -338,11 +378,11 @@ impl PollSession {
                 Err(error) => return self.finish(Step::Fault(error)),
             };
             let mut acknowledgement = None;
-            if let Some(control) = classify(update, self.username.as_deref()) {
+            if let Some((control, target)) = classify_request(update, self.username.as_deref()) {
                 if stopping() {
                     return self.finish(Step::Stopped);
                 }
-                match dispatch(control.origin, control.action) {
+                match dispatch(control.origin, control.action, target) {
                     Dispatch::Accepted => {
                         acknowledgement = control.callback_id.map(|id| Acknowledgement {
                             requester: control.origin,

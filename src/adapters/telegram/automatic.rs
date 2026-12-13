@@ -182,7 +182,7 @@ impl BotClient {
         if !self.verification.is_bound(route, operation) {
             return Err(Error::NotStarted);
         }
-        match self.send_html_message(chat, text, &[], operation) {
+        match self.send_html_message(chat, text, &[], None, operation) {
             Err(Error::Terminal(Failure::BotBlocked)) => {
                 self.verification.block(route, operation);
                 Err(Error::Terminal(Failure::BotBlocked))

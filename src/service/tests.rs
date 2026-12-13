@@ -3934,14 +3934,14 @@ mod telegram {
                 "update_id": id,
                 "callback_query": {
                     "id": format!("query-{id}"), "from": sender, "data": action,
-                    "message": {"message_id": 41, "date": 100, "chat": chat, "from": {"id": 99}}
+                    "message": {"message_id": 40 + id, "date": 100, "chat": chat, "from": {"id": 99}}
                 }
             })
         } else {
             json!({
                 "update_id": id,
                 "message": {
-                    "message_id": 41, "date": 100, "chat": chat, "from": sender,
+                    "message_id": 40 + id, "date": 100, "chat": chat, "from": sender,
                     "text": format!("/{action}"),
                     "entities": [{"type": "bot_command", "offset": 0, "length": action.len() + 1}]
                 }
@@ -4967,7 +4967,17 @@ mod telegram {
         let (unblock, gate) = mpsc::channel();
         let (service, transport, sessions, windows) =
             launch_manual(fixture.settings(), None, Some(gate));
-        let mut adapter = Adapter::new(service.control(), test_client(&fixture), 1, None).unwrap();
+        let (client, calls) = mock_send(|request| async move {
+            let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+            assert_eq!(body["chat_id"], 2001);
+            // The original status message is absent in this fake chat.
+            assert_eq!(
+                body["reply_parameters"],
+                json!({"message_id": 42, "allow_sending_without_reply": true})
+            );
+            Ok(async_response(200, RECEIPT))
+        });
+        let mut adapter = Adapter::new(service.control(), Arc::new(client), 1, None).unwrap();
         let mut source = Poller::batch([update(1, ALICE, "clip", true)]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
         let camera = sessions.recv_timeout(WAIT).unwrap();
@@ -4983,10 +4993,17 @@ mod telegram {
                     pending_deliveries: Some(4),
                 }
         });
-        let mut source = Poller::batch([update(2, BOB, "status", false)]);
+        let wrong_pair = ControlOrigin {
+            actor: BOB.actor,
+            route: ALICE.route,
+        };
+        let mut source = Poller::batch([
+            update(2, ALICE, "status", false),
+            update(3, wrong_pair, "help", true),
+        ]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
         let status = next_text(&mut adapter);
-        assert_eq!(status.destination, BOB.route.unwrap());
+        assert_eq!(status.destination, ALICE.route.unwrap());
         assert!(status.text.contains("Desired state: disarmed"));
         assert!(
             status.text.contains("Free space: 5000000000 bytes"),
@@ -4994,10 +5011,12 @@ mod telegram {
             status.text
         );
         assert!(status.text.contains("Pending deliveries: 4"));
+        assert_eq!(adapter.send_text(status).unwrap().message_id, 46);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(adapter.take_outbound().is_none());
 
-        let end = 2 + i64::try_from(REQUESTER_CAPACITY).unwrap();
-        let mut source = Poller::batch((3..=end).map(|id| update(id, BOB, "help", false)));
+        let end = 3 + i64::try_from(REQUESTER_CAPACITY).unwrap();
+        let mut source = Poller::batch((4..=end).map(|id| update(id, BOB, "help", false)));
         assert_eq!(source.step(&mut adapter), Step::Backpressure);
         assert_eq!(adapter.offset(), end);
         unblock.send(()).unwrap();
@@ -5015,7 +5034,7 @@ mod telegram {
         assert_eq!(requester, ALICE);
         assert_eq!(media.kind, ManualKind::Clip);
         assert_eq!(source.step(&mut adapter), Step::Ready);
-        assert_eq!(source.offsets, [3]);
+        assert_eq!(source.offsets, [4]);
         assert_eq!(adapter.offset(), end + 1);
         helps += std::iter::from_fn(|| adapter.take_outbound()).count();
         assert_eq!(helps, REQUESTER_CAPACITY);
@@ -5196,6 +5215,17 @@ mod telegram {
         body
     }
 
+    fn assert_media_reply(wire: &str, message_id: i64) {
+        let (_, field) = wire
+            .split_once("name=\"reply_parameters\"\r\n\r\n")
+            .unwrap();
+        let (parameters, _) = field.split_once("\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(parameters).unwrap(),
+            json!({"message_id": message_id, "allow_sending_without_reply": true})
+        );
+    }
+
     fn observe_manual_jobs(client: &mut BotClient) -> Receiver<()> {
         use crate::adapters::telegram::ManualDeliveryEvent;
 
@@ -5242,6 +5272,7 @@ mod telegram {
                 let wire = String::from_utf8_lossy(&body);
                 assert!(wire.contains("name=\"caption\"\r\n\r\n📸 <b>Snapshot</b>\r\n"));
                 assert!(wire.contains("name=\"parse_mode\"\r\n\r\nHTML\r\n"));
+                assert_media_reply(&wire, 41);
                 match index {
                     0 => {
                         first_sent.send(()).unwrap();
@@ -5252,6 +5283,8 @@ mod telegram {
                         ))
                     }
                     2 => {
+                        // The original message is gone by this attempt. The
+                        // wire fallback above permits delivery in the same chat.
                         retried.send(()).unwrap();
                         Ok(async_response(200, receipt.unwrap().await.unwrap()))
                     }
@@ -5367,6 +5400,10 @@ mod telegram {
                     assert_eq!(body["chat_id"], 2001);
                     assert_eq!(body["parse_mode"], "HTML");
                     assert_eq!(body["text"], "⚠️ <i>Manual delivery failed.</i>");
+                    assert_eq!(
+                        body["reply_parameters"],
+                        json!({"message_id": 41, "allow_sending_without_reply": true})
+                    );
                     return Ok(async_response(200, RECEIPT));
                 }
                 let body =
@@ -5376,6 +5413,7 @@ mod telegram {
                     "name=\"caption\"\r\n\r\n🎥 <b>Video clip</b>\n⚠️ <i>Audio is degraded.</i>\r\n"
                 ));
                 assert!(wire.contains("name=\"parse_mode\"\r\n\r\nHTML\r\n"));
+                assert_media_reply(&wire, 41);
                 assert!(!wire.contains("name=\"supports_streaming\""));
                 // The complete upload was consumed. Losing the response
                 // leaves remote acceptance possible.

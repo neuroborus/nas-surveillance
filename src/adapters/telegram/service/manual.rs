@@ -12,7 +12,6 @@ use std::{
 
 use crate::{
     delivery::Operation,
-    orchestrator::ControlOrigin,
     service::{
         Admission, Control, DeliveryOutcome, ManualAttempt, ManualAudio, ManualCommand,
         ManualError, ManualKind, ManualMedia, ManualRead, ManualReply,
@@ -22,10 +21,11 @@ use crate::{
 #[cfg(test)]
 use super::super::ManualDeliveryEvent;
 use super::super::{
-    BotClient, ChatId, Error, Failure, PHOTO_MAX_BYTES, Receipt, StreamMedia, VideoOptions,
-    check_before_send,
+    BotClient, ChatId, Error, Failure, PHOTO_MAX_BYTES, Receipt, ReplyTarget, StreamMedia,
+    VideoOptions, check_before_send,
     runtime::{run_worker, worker_failure},
 };
+use super::Request;
 
 const CAPACITY: usize = 1;
 const POLL: Duration = Duration::from_millis(20);
@@ -47,7 +47,7 @@ impl ManualShutdown {
 
 pub(super) struct Worker {
     jobs: SyncSender<Job>,
-    notices: Receiver<(ControlOrigin, &'static str)>,
+    notices: Receiver<(Request, &'static str)>,
     stop: ManualShutdown,
     thread: Option<JoinHandle<()>>,
 }
@@ -103,11 +103,7 @@ impl Worker {
         })
     }
 
-    pub(super) fn enqueue(
-        &self,
-        requester: ControlOrigin,
-        media: ManualMedia,
-    ) -> Result<(), Admission> {
+    pub(super) fn enqueue(&self, requester: Request, media: ManualMedia) -> Result<(), Admission> {
         if self.stop.is_requested() {
             return Err(Admission::Stopped);
         }
@@ -119,7 +115,7 @@ impl Worker {
             })
     }
 
-    pub(super) fn take_notice(&self) -> Option<(ControlOrigin, &'static str)> {
+    pub(super) fn take_notice(&self) -> Option<(Request, &'static str)> {
         if self.stop.is_requested() {
             return None;
         }
@@ -143,14 +139,14 @@ impl Drop for Worker {
 }
 
 struct Job {
-    requester: ControlOrigin,
+    requester: Request,
     media: ManualMedia,
 }
 
 #[derive(Clone)]
 struct Route {
     control: Control,
-    requester: ControlOrigin,
+    requester: Request,
     stop: ManualShutdown,
 }
 
@@ -158,11 +154,14 @@ impl Route {
     fn authorized(&self) -> bool {
         !self.stop.is_requested()
             && !self.control.is_shutting_down()
-            && self.control.authorize_requester(self.requester).is_ok()
+            && self
+                .control
+                .authorize_requester(self.requester.origin)
+                .is_ok()
     }
 
     fn deliver(&self, client: &BotClient, media: ManualMedia) -> Option<&'static str> {
-        let chat = ChatId(i64::try_from(self.requester.route?.0).ok()?);
+        let chat = ChatId(i64::try_from(self.requester.origin.route?.0).ok()?);
         let mut expires_at = media.expires_at;
         while self.authorized() && Instant::now() < expires_at {
             let command = ManualCommand::BeginDelivery(media.handle);
@@ -206,6 +205,7 @@ impl Route {
             let result = send(
                 client,
                 chat,
+                Some(self.requester.target),
                 stream,
                 media.bytes,
                 &|offset, buf| reader.read_at(offset, buf),
@@ -268,10 +268,14 @@ impl Route {
                 return None;
             }
             let admission = match command {
-                ManualCommand::BeginDelivery(handle) => self
-                    .control
-                    .begin_cancellable_manual_delivery(self.requester, handle, self.stop.0.clone()),
-                _ => self.control.submit_manual(self.requester, command),
+                ManualCommand::BeginDelivery(handle) => {
+                    self.control.begin_cancellable_manual_delivery(
+                        self.requester.origin,
+                        handle,
+                        self.stop.0.clone(),
+                    )
+                }
+                _ => self.control.submit_manual(self.requester.origin, command),
             };
             match admission {
                 Ok(ticket) => break ticket,
@@ -283,7 +287,7 @@ impl Route {
         // admitted, wait for that ticket and never submit it again.
         while live() {
             match ticket.try_recv() {
-                Ok(reply) if reply.requester == self.requester => return Some(reply.result),
+                Ok(reply) if reply.requester == self.requester.origin => return Some(reply.result),
                 Ok(_) | Err(TryRecvError::Disconnected) => return None,
                 Err(TryRecvError::Empty) => thread::sleep(POLL),
             }
@@ -322,6 +326,7 @@ impl<F: Fn(u64, &mut [u8]) -> io::Result<usize>, O: Borrow<Operation>> Read for 
 fn send(
     client: &BotClient,
     chat: ChatId,
+    reply: Option<ReplyTarget>,
     stream: StreamMedia<'_>,
     bytes: u64,
     read_at: &(impl Fn(u64, &mut [u8]) -> io::Result<usize> + Sync),
@@ -381,7 +386,7 @@ fn send(
         });
     }
 
-    client.send_media_stream(chat, bytes, stream, operation, |operation| Reader {
+    client.send_media_stream(chat, reply, bytes, stream, operation, |operation| Reader {
         read_at,
         offset: 0,
         operation,
@@ -735,6 +740,7 @@ mod tests {
                 send(
                     &client,
                     ChatId(2001),
+                    None,
                     StreamMedia::Photo(None),
                     1,
                     &read_at,

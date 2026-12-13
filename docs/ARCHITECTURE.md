@@ -873,14 +873,14 @@ Outbound handoff scans ready tickets independently so a pending clip cannot dela
 ready status reply. History holds its slot through the last page, splitting up to 100
 rows into complete HTML pages within 4,096 bytes, including markup.
 
-The coordinator checks authorization before executing queued commands. An
-authorized intent write already underway settles normally and a successful
-commit dispatches its lifecycle effect. The adapter verifies the routed
-result and rechecks authorization at each handoff. Command replies use escaped Telegram HTML.
-Accepted callbacks use a separate 32-entry acknowledgement queue with the
-callback ID and requester pair. A full or disconnected queue drops the
-acknowledgement and increments the session's drop counter. Handoff discards
-acknowledgements for revoked requesters.
+The coordinator authorizes queued commands before execution. An intent write already underway
+settles normally and dispatches its lifecycle effect on success. The adapter verifies routed results
+and rechecks authorization at each handoff. Escaped HTML replies, capture attachments, retries and
+errors retain the originating chat and message IDs. The [Bot API reply target](https://core.telegram.org/bots/api#replyparameters)
+must match the authorized destination. Same-chat fallback allows delivery if the original is gone.
+Automatic notices and media omit reply targets. Accepted callbacks queue their ID and requester pair
+separately. A full (32 entries) or disconnected queue drops the acknowledgement and increments the
+session's drop counter. Handoff discards acknowledgements for revoked requesters.
 
 Notices and delivery outcomes use Telegram HTML. Committed policy governs notice
 destinations and automatic media `Begin` and `Report`. Verified routes filter handoff.

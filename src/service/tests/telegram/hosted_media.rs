@@ -185,6 +185,7 @@ fn rising_edges(active: impl Iterator<Item = bool>, rate: usize) -> Vec<f64> {
 struct MediaPart {
     route: RouteId,
     kind: ManualKind,
+    reply_to: i64,
     degraded: bool,
     bytes: Vec<u8>,
 }
@@ -214,6 +215,9 @@ async fn captured_part(request: reqwest::Request) -> MediaPart {
         format!("--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n");
     let parse_mode = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n"
+    );
+    let reply_prefix = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"reply_parameters\"\r\n\r\n"
     );
     let part = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
@@ -246,7 +250,12 @@ async fn captured_part(request: reqwest::Request) -> MediaPart {
     let body = body[caption_end + 2..]
         .strip_prefix(parse_mode.as_bytes())
         .unwrap();
-    let payload = body
+    let body = body.strip_prefix(reply_prefix.as_bytes()).unwrap();
+    let reply_end = body.windows(2).position(|bytes| bytes == b"\r\n").unwrap();
+    let reply: Value = serde_json::from_slice(&body[..reply_end]).unwrap();
+    assert_eq!(reply["allow_sending_without_reply"], true);
+    assert!(reply.get("chat_id").is_none());
+    let payload = body[reply_end + 2..]
         .strip_prefix(part.as_bytes())
         .unwrap()
         .strip_suffix(trailer.as_bytes())
@@ -254,6 +263,7 @@ async fn captured_part(request: reqwest::Request) -> MediaPart {
     MediaPart {
         route,
         kind,
+        reply_to: reply["message_id"].as_i64().unwrap(),
         degraded,
         bytes: payload.to_vec(),
     }
@@ -387,6 +397,7 @@ fn hosted_manual_media_decodes_commands_and_buttons() {
                     assert!(adapter.take_outbound().is_none());
                     let (state, part, confirm) = received.recv_timeout(WAIT).unwrap();
                     assert_eq!(part.route, requester.route.unwrap());
+                    assert_eq!(part.reply_to, 40 + id);
                     assert_eq!(part.kind, kind);
                     assert_eq!(part.degraded, expected_audio == ManualAudio::Degraded);
                     assert_eq!(part.bytes.len() as u64, media.bytes);

@@ -12,7 +12,7 @@ use crate::{
 
 use super::{
     Adapter, Binding, BotClient, Error, Outbound, Pending, PollSession, PollSource,
-    REQUESTER_CAPACITY, Step, dispatch, manual_busy, requester_operation,
+    REQUESTER_CAPACITY, Request, Step, dispatch, manual_busy, requester_operation,
 };
 use crate::adapters::telegram::{
     DeliveryVerifier, Update,
@@ -171,11 +171,11 @@ fn polling(binding: Arc<Mutex<Binding>>, mut session: PollSession) -> Option<()>
         control: control.clone(),
     };
     loop {
-        match session.step(
+        match session.step_with_reply(
             &mut source,
             Instant::now,
             || control.is_shutting_down() || binding.is_poisoned(),
-            |origin, action| {
+            |origin, action, target| {
                 let Ok(mut binding) = binding.lock() else {
                     return Dispatch::Refused;
                 };
@@ -183,7 +183,12 @@ fn polling(binding: Arc<Mutex<Binding>>, mut session: PollSession) -> Option<()>
                 if let Some(probe) = &binding.client.poll_dispatch_probe {
                     probe();
                 }
-                dispatch(&control, &mut binding.requests, origin, action)
+                dispatch(
+                    &control,
+                    &mut binding.requests,
+                    Request { origin, target },
+                    action,
+                )
             },
             &ack_tx,
         ) {
@@ -238,15 +243,15 @@ fn manual(binding: Arc<Mutex<Binding>>) -> Option<()> {
                 requests, manual, ..
             } = &mut *binding;
             let worker = manual.as_ref().unwrap();
-            requests.retain_mut(|(origin, pending)| {
-                if control.authorize_requester(*origin).is_err() {
+            requests.retain_mut(|(request, pending)| {
+                if control.authorize_requester(request.origin).is_err() {
                     return false;
                 }
-                pending.refresh(*origin);
+                pending.refresh(request.origin);
                 let Pending::Captured(media) = pending else {
                     return !matches!(pending, Pending::Discard);
                 };
-                if let Err(Admission::Busy) = worker.enqueue(*origin, *media) {
+                if let Err(Admission::Busy) = worker.enqueue(*request, *media) {
                     *pending = manual_busy();
                     return true;
                 }
@@ -257,7 +262,7 @@ fn manual(binding: Arc<Mutex<Binding>>) -> Option<()> {
             // At capacity, drop the best-effort outcome and release the worker.
             if let Some((requester, notice)) = worker.take_notice()
                 && requests.len() < REQUESTER_CAPACITY
-                && control.authorize_requester(requester).is_ok()
+                && control.authorize_requester(requester.origin).is_ok()
             {
                 requests.push_back((requester, Pending::warning(notice)));
             }

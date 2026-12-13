@@ -120,11 +120,21 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
                     {
                         assert_eq!(body["chat_id"], 2001);
                         assert_eq!(body["parse_mode"], "HTML");
+                        let id = if text.starts_with("<b>Surveillance status</b>") {
+                            41
+                        } else {
+                            47
+                        };
+                        assert_eq!(
+                            body["reply_parameters"],
+                            json!({"message_id": id, "allow_sending_without_reply": true})
+                        );
                         replies.send(text.to_owned()).unwrap();
                         return Ok(held(&reply_releases).await);
                     }
                     assert_eq!(body["chat_id"], 2002);
                     assert_eq!(body["parse_mode"], "HTML");
+                    assert!(body.get("reply_parameters").is_none());
                     Ok(async_response(200, PREVIEW_RECEIPT))
                 }
                 "/botsynthetic/sendPhoto" => {
@@ -234,6 +244,7 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
     let photo = photographed.recv_timeout(ARCHIVE_WAIT).unwrap();
     let first_photo = pending(&held_photos);
     assert_eq!(photo.kind, ManualKind::Snapshot);
+    assert_eq!(photo.reply_to, 42);
     let path = fixture.0.join("hosted.jpg");
     fs::write(&path, photo.bytes).unwrap();
     assert_eq!(decode_gray(path.to_str().unwrap()).len(), 320 * 180);
@@ -246,10 +257,9 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
         next.send(batch(vec![update_body(id, ALICE, "snapshot", false)]))
             .unwrap();
         next = next_poll(id + 1);
-        assert_eq!(
-            photographed.recv_timeout(ARCHIVE_WAIT).unwrap().route,
-            ALICE.route.unwrap()
-        );
+        let photo = photographed.recv_timeout(ARCHIVE_WAIT).unwrap();
+        assert_eq!(photo.route, ALICE.route.unwrap());
+        assert_eq!(photo.reply_to, 40 + id);
         receipt = pending(&held_photos);
         assert!(!first_reply.is_closed());
     }

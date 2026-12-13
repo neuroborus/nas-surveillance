@@ -67,6 +67,24 @@ const VIDEO_MIME: &str = "video/mp4";
 #[serde(transparent)]
 pub struct ChatId(pub i64);
 
+#[derive(Clone, Copy)]
+struct ReplyTarget {
+    chat: ChatId,
+    message_id: i64,
+}
+
+impl ReplyTarget {
+    fn parameters(self, destination: ChatId) -> Result<Value, Error> {
+        if self.chat != destination || destination.0 <= 0 || self.message_id <= 0 {
+            return Err(Error::Terminal(Failure::RequestSetup));
+        }
+        Ok(json!({
+            "message_id": self.message_id,
+            "allow_sending_without_reply": true,
+        }))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct UserId(pub i64);
@@ -627,6 +645,7 @@ impl BotClient {
         chat_id: ChatId,
         text: &str,
         buttons: &[&[InlineButton<'_>]],
+        reply: Option<ReplyTarget>,
         operation: &Operation,
     ) -> Result<Receipt, Error> {
         if text.is_empty() || text.len() > MAX_HTML_TEXT_BYTES {
@@ -634,6 +653,9 @@ impl BotClient {
         }
         let mut body = message_body(chat_id, text, buttons);
         body["parse_mode"] = json!("HTML");
+        if let Some(target) = reply {
+            body["reply_parameters"] = target.parameters(chat_id)?;
+        }
         self.send_message_body(chat_id, body, operation)
     }
 
@@ -693,6 +715,7 @@ impl BotClient {
         );
         self.send_media_stream(
             chat_id,
+            None,
             dispatch.byte_len(),
             media,
             operation,
@@ -706,6 +729,7 @@ impl BotClient {
     fn send_media_stream<R: Read + Send>(
         &self,
         chat_id: ChatId,
+        reply: Option<ReplyTarget>,
         bytes: u64,
         media: StreamMedia<'_>,
         operation: &Operation,
@@ -742,6 +766,9 @@ impl BotClient {
                 return Err(Error::Terminal(Failure::RequestSetup));
             }
             fields.push(("parse_mode", "HTML".to_owned()));
+        }
+        if let Some(target) = reply {
+            fields.push(("reply_parameters", target.parameters(chat_id)?.to_string()));
         }
         if bytes == 0 || bytes > max_bytes {
             return Err(Error::Terminal(Failure::MediaSize));
@@ -2829,6 +2856,7 @@ pub(crate) mod tests {
         let receipt = client
             .send_media_stream(
                 CHAT,
+                None,
                 size as u64,
                 StreamMedia::Video(VideoOptions {
                     caption: Some("synthetic"),
@@ -2855,6 +2883,7 @@ pub(crate) mod tests {
             client
                 .send_media_stream(
                     CHAT,
+                    None,
                     10,
                     StreamMedia::Video(VideoOptions::default()),
                     &send_operation(),
@@ -2870,6 +2899,7 @@ pub(crate) mod tests {
             client
                 .send_media_stream(
                     CHAT,
+                    None,
                     10,
                     StreamMedia::Video(VideoOptions::default()),
                     &send_operation(),
@@ -2891,6 +2921,7 @@ pub(crate) mod tests {
                 client
                     .send_media_stream::<Cursor<&[u8]>>(
                         CHAT,
+                        None,
                         10,
                         StreamMedia::Video(VideoOptions::default()),
                         &operation,
@@ -2946,6 +2977,7 @@ pub(crate) mod tests {
                 });
                 let result = client.send_media_stream(
                     CHAT,
+                    None,
                     (UPLOAD_CHUNK_BYTES * 8) as u64,
                     StreamMedia::Video(VideoOptions::default()),
                     &stop,
@@ -3046,6 +3078,7 @@ pub(crate) mod tests {
             client
                 .send_media_stream(
                     CHAT,
+                    None,
                     (UPLOAD_CHUNK_BYTES * 3) as u64,
                     StreamMedia::Video(VideoOptions::default()),
                     &operation,
@@ -3070,6 +3103,7 @@ pub(crate) mod tests {
             client
                 .send_media_stream(
                     CHAT,
+                    None,
                     10,
                     StreamMedia::Video(VideoOptions::default()),
                     &send_operation(),
@@ -3137,6 +3171,7 @@ pub(crate) mod tests {
             });
             let result = client.send_media_stream(
                 CHAT,
+                None,
                 10,
                 StreamMedia::Video(VideoOptions::default()),
                 &operation,
