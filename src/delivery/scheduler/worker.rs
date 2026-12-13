@@ -74,7 +74,7 @@ impl<A: DeliveryAdapter> DeliveryWorker<'_, A> {
     fn lock_storage(&self) -> Result<DeliveryStorage<'_>, MediaError> {
         DeliveryStorage::lock(
             &self.storage,
-            self.failure.owner.get(),
+            self.failure.reporter(),
             self.panic_reported,
             AUTOMATIC_WORKER,
         )

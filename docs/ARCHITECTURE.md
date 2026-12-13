@@ -409,10 +409,8 @@ The transport result is classified when the operation stops and retained
 with the lease through any database write retry. The matching active attempt
 commits each receipt with progress to the next part. Confirmed parts are
 skipped, and the final receipt closes the job.
-During shutdown, workers keep classified on-time receipts eligible for SQLite
-busy retries for one second from the first stop signal. If contention outlasts
-that window, shutdown reports the storage error and restart reconciles the
-unresolved dispatch.
+During shutdown, classified on-time receipts remain eligible for SQLite busy retries for one second from the first stop signal.
+Persistent contention surfaces as a storage error, and restart reconciles the unresolved dispatch.
 Preparation failures, deadline overruns and interrupted preparation spend the
 current part's retry budget. Retry times combine capped exponential backoff
 with any longer transport delay. Interrupted dispatches and missing or late
@@ -426,6 +424,8 @@ the revised budget. Legacy spool sends remain outside automatic recovery.
 scheduler’s `operation` owns deadlines, cancellation, wakeups and shutdown grace.
 Its `worker` owns context, notices and media processing through settlement,
 retaining source versions and leases. Adapters own segmentation and network I/O.
+The service supplies the failure reporter, publishes panic origins under the storage guard,
+and requests peer shutdown before joins while recording cleanup errors in order.
 [Reviewed delivery policy](product/REQUIREMENTS.md#automatic-delivery-after-uncertain-acceptance)
 
 ### Bounded automatic delivery

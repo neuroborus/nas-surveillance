@@ -4,7 +4,9 @@ use super::{Control, POLL, Service, StartError, open_source, workers::SourceSess
 use crate::{
     camera::{Capture, CaptureError},
     config::Settings,
-    delivery::{CheckedDeliveryAdapter, DeliveryHandle, DeliveryLoop},
+    delivery::{
+        CheckedDeliveryAdapter, DeliveryFault, DeliveryHandle, DeliveryLoop, ReportDeliveryFault,
+    },
     storage::{
         MediaError, MediaProducer, MediaStorage, StartupAdmission, StartupProgress, StartupReplay,
         StorageError, StoragePreflight, TransferSpool,
@@ -218,7 +220,7 @@ impl Failures {
 }
 
 type Lane = JoinHandle<()>;
-type RunDelivery = Box<dyn FnOnce(Control) + Send>;
+type RunDelivery = Box<dyn FnOnce(Box<ReportDeliveryFault>) + Send>;
 type AttachDelivery = Box<
     dyn FnOnce(Arc<Mutex<MediaStorage>>) -> Result<(DeliveryHandle, RunDelivery), MediaError>
         + Send,
@@ -239,7 +241,7 @@ impl BoundInterface {
             let delivery = DeliveryLoop::checked(storage, adapter)?;
             Ok((
                 delivery.handle(),
-                Box::new(move |stop| delivery.run_owned(stop)),
+                Box::new(move |report| delivery.run_owned(report)),
             ))
         }));
         self
@@ -256,7 +258,7 @@ impl BoundInterface {
             delivery.set_checkpoint_hook(probe);
             Ok((
                 delivery.handle(),
-                Box::new(move |stop| delivery.run_owned(stop)),
+                Box::new(move |report| delivery.run_owned(report)),
             ))
         }));
         self
@@ -541,15 +543,24 @@ impl Supervisor {
                 .map_err(RuntimeError::Delivery)?;
             (
                 scheduler.handle(),
-                Box::new(move |stop| scheduler.run_maintenance(stop)),
+                Box::new(move |report| scheduler.run_maintenance(report)),
             )
         };
         if !self.control.register_delivery_stop(handle.clone()) {
             return Err(RuntimeError::Cancelled);
         }
-        let stop = self.control.clone();
+        let control = self.control.clone();
         self.delivery = Some(self.spawn("archive-maintenance", true, move || {
-            run(stop);
+            run(Box::new(move |fault| match fault {
+                DeliveryFault::Panic(lane) => {
+                    control.record_runtime_failure(RuntimeError::WorkerStopped(lane));
+                }
+                DeliveryFault::Fatal(error) => control.fail_runtime(RuntimeError::Delivery(error)),
+                DeliveryFault::Shutdown => control.request_shutdown(),
+                DeliveryFault::Cleanup(error) => {
+                    control.record_cleanup(RuntimeError::Delivery(error));
+                }
+            }));
             Ok(())
         })?);
         if let Some(run) = interface.session {

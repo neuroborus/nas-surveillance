@@ -34,5 +34,5 @@ pub use adapter::{
 };
 #[cfg(test)]
 pub(crate) use scheduler::Checkpoint;
-pub(crate) use scheduler::DeliverySignal;
+pub(crate) use scheduler::{DeliveryFault, DeliverySignal, ReportDeliveryFault};
 pub use scheduler::{DeliveryHandle, DeliveryLoop, Operation};

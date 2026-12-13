@@ -1,7 +1,6 @@
 use super::{CheckedDeliveryAdapter, DeliveryAdapter, DeliveryNotice, adapter::Checked};
 use crate::{
     orchestrator::RouteId,
-    service::{Control, runtime::RuntimeError},
     storage::{
         AdmissionPass, FileCandidate, Maintenance, MediaError, MediaJobId, MediaProducer,
         MediaStorage, StorageError, TransferLane,
@@ -71,27 +70,41 @@ struct FileWorker {
     thread: JoinHandle<Result<(), MediaError>>,
 }
 
+pub(crate) enum DeliveryFault {
+    // Publish the origin before releasing a panicking storage guard.
+    Panic(&'static str),
+    Fatal(MediaError),
+    Shutdown,
+    Cleanup(MediaError),
+}
+
+pub(crate) type ReportDeliveryFault = dyn Fn(DeliveryFault) + Send + Sync;
+
 #[derive(Default)]
 struct SchedulerFailure {
-    owner: OnceLock<Control>,
+    reporter: OnceLock<Box<ReportDeliveryFault>>,
     panic_reported: AtomicBool,
 }
 
 impl SchedulerFailure {
     fn lock<'a>(&'a self, storage: &'a SharedStorage) -> Result<DeliveryStorage<'a>, MediaError> {
-        DeliveryStorage::lock(storage, self.owner.get(), &self.panic_reported, "delivery")
+        DeliveryStorage::lock(storage, self.reporter(), &self.panic_reported, "delivery")
     }
 
-    fn report_panic(&self, owner: &Control) {
+    fn reporter(&self) -> Option<&ReportDeliveryFault> {
+        self.reporter.get().map(Box::as_ref)
+    }
+
+    fn report_panic(&self, report: &ReportDeliveryFault) {
         if !self.panic_reported.swap(true, Ordering::Relaxed) {
-            owner.record_runtime_failure(RuntimeError::WorkerStopped("delivery"));
+            report(DeliveryFault::Panic("delivery"));
         }
     }
 }
 
 struct DeliveryStorage<'a> {
     guard: MutexGuard<'a, MediaStorage>,
-    owner: Option<&'a Control>,
+    report: Option<&'a ReportDeliveryFault>,
     panic_reported: &'a AtomicBool,
     lane: &'static str,
 }
@@ -99,13 +112,13 @@ struct DeliveryStorage<'a> {
 impl<'a> DeliveryStorage<'a> {
     fn lock(
         storage: &'a SharedStorage,
-        owner: Option<&'a Control>,
+        report: Option<&'a ReportDeliveryFault>,
         panic_reported: &'a AtomicBool,
         lane: &'static str,
     ) -> Result<Self, MediaError> {
         Ok(Self {
             guard: lock(storage)?,
-            owner,
+            report,
             panic_reported,
             lane,
         })
@@ -130,10 +143,10 @@ impl Drop for DeliveryStorage<'_> {
     fn drop(&mut self) {
         // Publish the origin before another lane can observe the poisoned store.
         if thread::panicking()
-            && let Some(owner) = self.owner
+            && let Some(report) = self.report
             && !self.panic_reported.swap(true, Ordering::Relaxed)
         {
-            owner.record_runtime_failure(RuntimeError::WorkerStopped(self.lane));
+            report(DeliveryFault::Panic(self.lane));
         }
     }
 }
@@ -191,8 +204,8 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         self.run_until(Self::tick, None)
     }
 
-    pub(crate) fn run_owned(self, control: Control) {
-        let _ = self.run_until(Self::tick, Some(control));
+    pub(crate) fn run_owned(self, report: Box<ReportDeliveryFault>) {
+        let _ = self.run_until(Self::tick, Some(report));
     }
 
     pub(crate) fn tick(&mut self) -> Result<Duration, MediaError> {
@@ -482,13 +495,13 @@ impl DeliveryLoop<()> {
         Self::attach(storage, (), MediaStorage::delivery_now, false)
     }
 
-    pub(crate) fn run_maintenance(self, control: Control) {
+    pub(crate) fn run_maintenance(self, report: Box<ReportDeliveryFault>) {
         let _ = self.run_until(
             |scheduler| {
                 let (_, more) = scheduler.maintenance_turn()?;
                 Ok(if more { Duration::ZERO } else { STORAGE_POLL })
             },
-            Some(control),
+            Some(report),
         );
     }
 }
@@ -545,10 +558,10 @@ impl<A> DeliveryLoop<A> {
     fn run_until(
         mut self,
         tick: impl Fn(&mut Self) -> Result<Duration, MediaError>,
-        owner: Option<Control>,
+        report: Option<Box<ReportDeliveryFault>>,
     ) -> Result<(), MediaError> {
-        if let Some(owner) = &owner {
-            let _ = self.context.failure.owner.set(owner.clone());
+        if let Some(report) = report {
+            let _ = self.context.failure.reporter.set(report);
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             while !self.context.signal.stopped() {
@@ -567,16 +580,17 @@ impl<A> DeliveryLoop<A> {
         {
             hook(Checkpoint::SchedulerUnwound);
         }
-        if let Some(owner) = owner {
+        let context = Arc::clone(&self.context);
+        if let Some(report) = context.failure.reporter() {
             match result {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => owner.fail_runtime(RuntimeError::Delivery(error)),
+                Ok(Err(error)) => report(DeliveryFault::Fatal(error)),
                 Err(_) => {
-                    self.context.failure.report_panic(&owner);
-                    owner.request_shutdown();
+                    context.failure.report_panic(report);
+                    report(DeliveryFault::Shutdown);
                 }
             }
-            return self.stop_workers(|error| owner.record_cleanup(RuntimeError::Delivery(error)));
+            return self.stop_workers(|error| report(DeliveryFault::Cleanup(error)));
         }
         match result {
             Ok(Ok(())) => self.stop_workers(|_| {}),
