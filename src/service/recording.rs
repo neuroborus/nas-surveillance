@@ -106,10 +106,10 @@ fn recording_limits(settings: &Settings) -> RecordingLimits {
     }
 }
 
-pub(super) fn write_error(error: MediaError) -> RecordingWriteError {
+pub(super) fn archive_write_error(error: MediaError) -> RecordingWriteError {
     match error {
-        MediaError::Pressure => RecordingWriteError::StorageFull,
-        _ => RecordingWriteError::WriteFailed,
+        MediaError::Pressure => RecordingWriteError::ArchiveFull,
+        _ => RecordingWriteError::ArchiveWrite,
     }
 }
 
@@ -306,7 +306,7 @@ fn persist_stop(
 ) -> Result<(), RecordingWriteError> {
     MediaProducer::new(store)
         .persist_handoff_stop(media, capture_ns(stop))
-        .map_err(write_error)
+        .map_err(archive_write_error)
 }
 
 impl ArchiveRecorder {
@@ -782,7 +782,9 @@ impl ArchiveRecorder {
         requested_stop: Option<Duration>,
         preview_mark_failed: bool,
     ) -> Result<PendingArchiveSeal, RecordingWriteError> {
-        let closed_ms = epoch.unix_ms(cut).ok_or(RecordingWriteError::WriteFailed)?;
+        let closed_ms = epoch
+            .unix_ms(cut)
+            .ok_or(RecordingWriteError::ArchiveWrite)?;
         stage
             .close_archive(
                 capture_ns(cut),
@@ -795,8 +797,8 @@ impl ArchiveRecorder {
                 }),
             )
             .map_err(|error| match error {
-                ArchiveStageError::Storage(error) => write_error(error),
-                ArchiveStageError::Stage(_) => RecordingWriteError::WriteFailed,
+                ArchiveStageError::Storage(error) => archive_write_error(error),
+                ArchiveStageError::Stage(_) => RecordingWriteError::StagingWrite,
             })
     }
 
@@ -824,7 +826,7 @@ impl ArchiveRecorder {
             allocation,
             cut: capture_ns(cut),
         };
-        let now_ms = unix_ms(SystemTime::now()).ok_or(RecordingWriteError::WriteFailed)?;
+        let now_ms = unix_ms(SystemTime::now()).ok_or(RecordingWriteError::ArchiveWrite)?;
         let retry = LiveContinuation {
             parent,
             capture: Arc::downgrade(&session.selection),
@@ -852,7 +854,7 @@ impl ArchiveRecorder {
                     self.limits,
                     move || !cancelled.load(Ordering::Acquire) && retry.active(allocation.media),
                 )
-                .map_err(|_| RecordingWriteError::WriteFailed)?;
+                .map_err(|_| RecordingWriteError::ArchiveWrite)?;
         }
         let Some(linked) = &pending.linked else {
             return Ok(RecorderInput::Buffered);
@@ -865,9 +867,9 @@ impl ArchiveRecorder {
                 pending.linked = None;
                 return Ok(RecorderInput::Buffered);
             }
-            Ok(Err(error)) => return Err(write_error(error)),
+            Ok(Err(error)) => return Err(archive_write_error(error)),
             Err(TryRecvError::Empty) => return Ok(RecorderInput::Buffered),
-            Err(TryRecvError::Disconnected) => return Err(RecordingWriteError::WriteFailed),
+            Err(TryRecvError::Disconnected) => return Err(RecordingWriteError::ArchiveWrite),
         };
         if !retry.active(allocation.media) {
             return if session.selection.active.load(Ordering::Acquire) {
@@ -1070,7 +1072,7 @@ impl Recorder for ArchiveRecorder {
                 boundary,
                 active.seal.is_none(),
             )
-            .map_err(|_| RecordingWriteError::WriteFailed)?;
+            .map_err(|_| RecordingWriteError::StagingWrite)?;
         if loss.is_some_and(|loss| loss.reason == StageLossReason::QueueFull)
             && active.seal.is_none()
         {
@@ -1129,8 +1131,13 @@ impl Recorder for ArchiveRecorder {
                 return Ok(RecorderInput::Buffered);
             }
             return Err(match loss.reason {
-                StageLossReason::ReservationFull => RecordingWriteError::StorageFull,
-                _ => RecordingWriteError::WriteFailed,
+                StageLossReason::ReservationFull => RecordingWriteError::StagingFull,
+                StageLossReason::Read | StageLossReason::Revoked => {
+                    RecordingWriteError::CaptureRead
+                }
+                StageLossReason::QueueFull | StageLossReason::Write => {
+                    RecordingWriteError::StagingWrite
+                }
             });
         }
         if active.written {

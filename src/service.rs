@@ -409,7 +409,7 @@ pub enum Admission {
 pub enum Pressure {
     Control,
     Capture,
-    RecorderInput,
+    RecorderHandoff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,6 +428,7 @@ pub enum Notice {
     TrackRecovered(Source),
     IntentFailed(StorageError),
     Pressure(Pressure),
+    RecorderMediaDropped(Source),
     PublicationFailed,
     PublicationRecovered,
 }
@@ -438,6 +439,7 @@ impl Notice {
             (Self::TrackFailed(a, _), Self::TrackFailed(b, _))
             | (Self::TrackRecovered(a), Self::TrackRecovered(b)) => a == b,
             (Self::Pressure(a), Self::Pressure(b)) => a == b,
+            (Self::RecorderMediaDropped(a), Self::RecorderMediaDropped(b)) => a == b,
             (Self::MediaFailed(a), Self::MediaFailed(b)) => a == b,
             _ => std::mem::discriminant(&self) == std::mem::discriminant(&other),
         }
@@ -1510,7 +1512,7 @@ impl Coordinator<'_> {
                 {
                     flush_rollover_stops(archive).map_err(|error| {
                         self.signals.notify(
-                            Notice::RecordingWriteFailed(recording::write_error(error)),
+                            Notice::RecordingWriteFailed(recording::archive_write_error(error)),
                             1,
                         );
                         io::Error::other(format!("could not save the recording stop: {error}"))
@@ -1569,7 +1571,7 @@ impl Coordinator<'_> {
             Err(error) => {
                 self.retry_rollover_stop = Some(Instant::now() + WORKER_RETRY);
                 self.signals.notify(
-                    Notice::RecordingWriteFailed(recording::write_error(error)),
+                    Notice::RecordingWriteFailed(recording::archive_write_error(error)),
                     1,
                 );
                 Err(error)
@@ -2028,7 +2030,7 @@ impl Coordinator<'_> {
                                 }));
                             media.capacity.notified = true;
                             self.signals.notify(
-                                Notice::RecordingWriteFailed(RecordingWriteError::StorageFull),
+                                Notice::RecordingWriteFailed(RecordingWriteError::ArchiveFull),
                                 1,
                             );
                         } else {
@@ -2485,7 +2487,7 @@ impl Coordinator<'_> {
                         media.pending_unit = Some(unit);
                         if !retrying {
                             self.signals
-                                .notify(Notice::Pressure(Pressure::RecorderInput), 1);
+                                .notify(Notice::Pressure(Pressure::RecorderHandoff), 1);
                         }
                         saturated = true;
                         break;
@@ -2518,12 +2520,15 @@ impl Coordinator<'_> {
                 break;
             };
             manual.share_unit(&unit);
-            let track = unit.info().codec.source().index();
-            if media.sealing_counts[track] < limits[track] {
-                media.sealing_counts[track] += 1;
+            let track = unit.info().codec.source();
+            let index = track.index();
+            if media.sealing_counts[index] < limits[index] {
+                media.sealing_counts[index] += 1;
                 media.sealing_units.push_back(unit);
             } else {
-                signals.notify(Notice::Pressure(Pressure::RecorderInput), 1);
+                // The durable gap is measured against committed coverage in
+                // the selected window, where this lease will be absent.
+                signals.notify(Notice::RecorderMediaDropped(track), 1);
             }
             if !manual.collecting() {
                 break;

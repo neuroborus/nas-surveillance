@@ -3040,9 +3040,6 @@ impl MediaStorage {
     ) -> Result<(), MediaError> {
         let media = &file.media;
         let retained = file.retained.get().copied();
-        let published_ms = (media.journal_bytes() != 0)
-            .then(wall_time_ms)
-            .transpose()?;
         let tx = self
             .storage
             .db
@@ -3061,22 +3058,21 @@ impl MediaStorage {
         }
         let updated = tx.execute(
             "UPDATE media SET phase = 'ready', source_bytes = ?1,
-               output_bytes = CASE WHEN ?6 THEN source_bytes ELSE 0 END,
-               journal_fragment_bytes = coalesce(?7, CASE WHEN ?6 THEN journal_fragment_bytes ELSE 0 END),
-               journal_terminal_bytes = CASE WHEN ?6 AND ?7 IS NULL THEN journal_terminal_bytes ELSE 0 END,
-               journal_identity = CASE WHEN ?6 OR ?7 IS NOT NULL THEN journal_identity END,
+               output_bytes = CASE WHEN ?5 THEN source_bytes ELSE 0 END,
+               journal_fragment_bytes = coalesce(?6, CASE WHEN ?5 THEN journal_fragment_bytes ELSE 0 END),
+               journal_terminal_bytes = CASE WHEN ?5 AND ?6 IS NULL THEN journal_terminal_bytes ELSE 0 END,
+               journal_identity = CASE WHEN ?5 OR ?6 IS NOT NULL THEN journal_identity END,
                source_identity = CASE WHEN owned_preview = 0 THEN source_identity END,
                output_identity = CASE WHEN owned_preview = 0 THEN output_identity END,
-               archive_preview_pinned = ?6, preview_overhead = 0,
-               published_ms = max(publication_started_ms, ?3)
+               archive_preview_pinned = ?5, preview_overhead = 0
              WHERE id = ?2 AND phase = 'publishing'
-               AND (handoff = 0 OR (output_identity = ?4 AND output_generation = ?5 AND EXISTS (
+               AND (handoff = 0 OR (output_identity = ?3 AND output_generation = ?4 AND EXISTS (
                    SELECT 1 FROM recording_outcomes r WHERE r.media = media.id
                      AND r.claim = media.output_identity AND r.generation = media.output_generation
                      AND r.bytes = ?1 AND r.closed_ms = media.closed_ms)))
                AND (owned_preview = 0 OR (
-                   preview_final_identity = ?4 AND output_identity = ?4
-                   AND preview_final_generation = ?5 AND output_generation = ?5
+                   preview_final_identity = ?3 AND output_identity = ?3
+                   AND preview_final_generation = ?4 AND output_generation = ?4
                    AND preview_final_bytes = ?1 AND output_dirty = 0
                    AND EXISTS (SELECT 1 FROM pending_preview_intents i
                                JOIN delivery_route_policy p ON p.route = i.route AND p.allowed = 1
@@ -3085,7 +3081,6 @@ impl MediaStorage {
             (
                 size,
                 media.id.0,
-                published_ms,
                 &media.output,
                 media.output_generation,
                 media.pin_archive,
@@ -3118,6 +3113,13 @@ impl MediaStorage {
             }
         }
         MediaProducer::settle_rollover_audio(&tx, media.id, true)?;
+        if media.journal_bytes() != 0 {
+            // Dispatch becomes eligible at commit, after publication checks.
+            tx.execute(
+                "UPDATE media SET published_ms = max(publication_started_ms, ?1) WHERE id = ?2",
+                (wall_time_ms()?, media.id.0),
+            )?;
+        }
         tx.commit()?;
         self.wake_delivery();
         self.recovery_failures

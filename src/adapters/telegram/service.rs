@@ -879,7 +879,15 @@ fn notice_text(notice: Notice) -> &'static str {
         Notice::IntentFailed(_) => "Could not save surveillance state",
         Notice::Pressure(Pressure::Control) => "Control queue is full",
         Notice::Pressure(Pressure::Capture) => "Capture queue is full",
-        Notice::Pressure(Pressure::RecorderInput) => "Recorder input queue is full",
+        Notice::Pressure(Pressure::RecorderHandoff) => {
+            "Recorder handoff is full. Retrying retained media"
+        }
+        Notice::RecorderMediaDropped(Source::Camera) => {
+            "Recorder dropped video during manual collection"
+        }
+        Notice::RecorderMediaDropped(Source::Microphone) => {
+            "Recorder dropped audio during manual collection"
+        }
         Notice::PublicationFailed => "Publication or delivery failed",
         Notice::PublicationRecovered => "Publication or delivery recovered",
     }
@@ -899,6 +907,11 @@ fn recording_failure(failure: RecordingWriteError) -> &'static str {
     match failure {
         RecordingWriteError::StorageFull => "Recording storage is full",
         RecordingWriteError::WriteFailed => "Recording write failed",
+        RecordingWriteError::CaptureRead => "Recording write failed (capture read)",
+        RecordingWriteError::StagingWrite => "Recording write failed (staging)",
+        RecordingWriteError::StagingFull => "Recording storage is full (staging)",
+        RecordingWriteError::ArchiveWrite => "Recording write failed (archive)",
+        RecordingWriteError::ArchiveFull => "Recording storage is full (archive)",
     }
 }
 
@@ -911,6 +924,34 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::time::Duration;
+
+    #[test]
+    fn recorder_notices_render_track_and_write_phase() {
+        for (notice, expected) in [
+            (
+                Notice::RecorderMediaDropped(Source::Camera),
+                "Recorder dropped video during manual collection",
+            ),
+            (
+                Notice::RecorderMediaDropped(Source::Microphone),
+                "Recorder dropped audio during manual collection",
+            ),
+            (
+                Notice::RecordingWriteFailed(RecordingWriteError::CaptureRead),
+                "Recording write failed (capture read)",
+            ),
+            (
+                Notice::RecordingWriteFailed(RecordingWriteError::StagingWrite),
+                "Recording write failed (staging)",
+            ),
+            (
+                Notice::RecordingWriteFailed(RecordingWriteError::ArchiveWrite),
+                "Recording write failed (archive)",
+            ),
+        ] {
+            assert_eq!(notice_text(notice), expected);
+        }
+    }
 
     #[test]
     fn mismatched_reply_target_never_reaches_telegram() {

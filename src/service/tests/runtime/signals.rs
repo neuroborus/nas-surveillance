@@ -737,7 +737,7 @@ fn busy_rollover_stop() {
             .notices()
             .iter()
             .any(|entry| {
-                entry.notice == Notice::RecordingWriteFailed(RecordingWriteError::WriteFailed)
+                entry.notice == Notice::RecordingWriteFailed(RecordingWriteError::ArchiveWrite)
             })
             .then_some(())
     });

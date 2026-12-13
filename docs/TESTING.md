@@ -210,17 +210,17 @@ and paired timestamp losses split across polls or coalesced with separate
 rejections. Prior NAS exports showed video timestamp gaps of 1.867, 1.867 and 2.067 s. The physical cause remains unknown.
 Recording cases cover ingress, sealing, disarm/rearm, release and publication retries.
 
-The tests filled ingress, reply and recorder input capacity and observed
-busy admission, coalesced pressure notices, and progress on cancellation
-and terminal reports. A stalled arm write left status and shutdown
-responsive. Its successful commit during shutdown restored armed intent on
-restart with zero acquisitions in the shutting-down instance. A queued open
+Full ingress, reply and recorder handoff tests observed busy admission,
+coalesced pressure notices and timely cancellation and terminal reports.
+A stalled arm write left status and shutdown responsive. Its successful
+commit during shutdown restored armed intent on restart with zero
+acquisitions in the shutting-down instance. A queued open
 received after the shutdown signal skipped source startup. A rejected
 SQLite transaction left the desired state disarmed and allowed a later
 authorized arm to succeed. Additional cases exercised status and shutdown
 signaling during a stalled scratch read, lossless startup audio handoff,
 failure-recovery-failure notice order and immediate sealing after an active
-recorder write failure. Write health stayed failed through camera reacquisition,
+staging-capacity fault. Write health stayed failed through camera reacquisition,
 recorder restart, a repeated write failure and buffered input. The repeated
 failure produced a fresh notice after the first was drained. Recovery arrived
 after a confirmed write. A second recording started and sealed during a stalled
@@ -270,14 +270,14 @@ Focused offline manual service tests exercised requester-bound handles and
 attempts, current-frame selection from the shared stream, and arm waiting for
 confirmed release of the temporary source. They covered missing and mismatched
 identities, camera reopen within one surveillance session, and cancellation on
-disarm and shutdown. A snapshot completed while recorder sealing was blocked.
-Its video reached the recorder after sealing despite AAC backlog pressure.
-A snapshot also completed when the coordinator read an on-time collection
-report after the collection deadline. A separate pressure test
-held a manual read while all recorder input still arrived. The backing-store
-fixture also held a loan while the recorder repeatedly filled its one-page
-scratch allowance. It verified that the loan was on independent backing and
-that mounted recorder files could not be lent.
+disarm and shutdown. Snapshots completed during a blocked seal and with an
+on-time collection report read after its deadline. A blocked recorder start
+produced one retryable pressure notice and one video drop notice. The snapshot
+completed before release, and retained leases reached the recorder once in order.
+The integrated media fixture checks the dropped GOP against durable video
+coverage and playable output in Worker FINALIZE. Separate pressure tests held
+a manual read while recorder input kept arriving and verified independent loan
+backing under scratch pressure. Mounted recorder files could not be lent.
 
 The same payload was retried after a confirmed transient failure. The first
 receipt could not settle the retry. Delivered, terminal and ambiguous outcomes

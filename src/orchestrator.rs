@@ -182,6 +182,11 @@ pub enum MediaCompletion {
 pub enum RecordingWriteError {
     StorageFull,
     WriteFailed,
+    CaptureRead,
+    StagingWrite,
+    StagingFull,
+    ArchiveWrite,
+    ArchiveFull,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

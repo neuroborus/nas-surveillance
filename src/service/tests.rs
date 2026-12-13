@@ -429,6 +429,7 @@ struct TestRecorder {
     starts: Arc<Mutex<Vec<(RecordingId, Duration)>>>,
     read: bool,
     held_video: Option<Arc<Mutex<Option<MediaLease>>>>,
+    observed_times: Option<mpsc::Sender<i64>>,
     writes: VecDeque<Result<RecorderInput, RecordingWriteError>>,
     active: bool,
 }
@@ -443,6 +444,9 @@ impl Recorder for TestRecorder {
             assert_eq!(unit.read_at(0, &mut [0]).unwrap(), 1);
         }
         self.effects.add("unit");
+        if let Some(times) = &self.observed_times {
+            times.send(unit.info().timing.presentation_ns).unwrap();
+        }
         if matches!(unit.info().codec, crate::camera::Codec::H264 { .. }) {
             if let Some(held) = &self.held_video {
                 held.lock().unwrap().get_or_insert(unit);
@@ -1114,7 +1118,7 @@ fn recorder_pressure_does_not_consume_cancel_or_release_capacity() {
             transport
                 .notices()
                 .into_iter()
-                .filter(|entry| entry.notice == Notice::Pressure(Pressure::RecorderInput)),
+                .filter(|entry| entry.notice == Notice::Pressure(Pressure::RecorderHandoff)),
         );
         (pressure.len() >= 2).then_some(())
     });
@@ -2089,7 +2093,7 @@ fn startup_audio_backlog_reaches_recorder_without_pressure() {
         transport
             .notices()
             .iter()
-            .all(|entry| entry.notice != Notice::Pressure(Pressure::RecorderInput))
+            .all(|entry| entry.notice != Notice::Pressure(Pressure::RecorderHandoff))
     );
     service.shutdown().unwrap();
 }
@@ -2124,8 +2128,8 @@ fn active_write_failure_seals_without_stabilization() {
         TestRecorder {
             effects: effects.clone(),
             writes: VecDeque::from([
-                Err(RecordingWriteError::StorageFull),
-                Err(RecordingWriteError::StorageFull),
+                Err(RecordingWriteError::StagingFull),
+                Err(RecordingWriteError::StagingFull),
                 Ok(RecorderInput::Buffered),
                 Ok(RecorderInput::Written),
             ]),
@@ -2141,7 +2145,7 @@ fn active_write_failure_seals_without_stabilization() {
     source.trigger(200, 1, 100);
     transport.actual(ActualState::Recording);
     source.state.lock().unwrap().units = 1;
-    let failure = RecordingWriteError::StorageFull;
+    let failure = RecordingWriteError::StagingFull;
     let state = transport.wait_state(|state| {
         state.lifecycle.recording_write_failure == Some(failure)
             && state.lifecycle.actual == ActualState::Armed
@@ -3687,6 +3691,99 @@ fn ready_preview_stays_in_history_during_empty_archive_retirement() {
     assert_eq!(&bytes, b"ok");
 }
 
+fn recorder_saturation_settings(fixture: &Fixture) -> Settings {
+    Settings::parse(
+        &fixture
+            .archive_settings_text(false, "2001", 12, 1)
+            .replace("capture_queue_segments = 8", "capture_queue_segments = 1"),
+    )
+    .unwrap()
+}
+
+#[test]
+fn recorder_handoff_retries_in_order_and_reports_manual_copy_drop() {
+    let fixture = Fixture::new();
+    let scratch = manual_scratch(&fixture);
+    let release = Arc::new(AtomicBool::new(false));
+    let effects = Effects::default();
+    let (observed, times) = mpsc::channel();
+    let (service, transport, sessions, staged) = launch_manual_with_recorder(
+        recorder_saturation_settings(&fixture),
+        None,
+        None,
+        TestRecorder {
+            effects: effects.clone(),
+            finish_start: Some(Arc::clone(&release)),
+            observed_times: Some(observed),
+            ..TestRecorder::default()
+        },
+        b"snapshot",
+    );
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let source = sessions.recv_timeout(WAIT).unwrap();
+    source.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    source.trigger(200, 1, 100);
+    effects.wait("record");
+
+    source.state.lock().unwrap().time = Duration::from_secs(3);
+    let ticket = manual_ticket(
+        &transport,
+        ALICE,
+        ManualCommand::Capture(ManualKind::Snapshot),
+    );
+    transport.state();
+    source
+        .state
+        .lock()
+        .unwrap()
+        .manual_units
+        .extend((0..4).map(|second| manual_video(&scratch, 1, second)));
+    assert_eq!(staged.recv_timeout(WAIT).unwrap(), (0, 1));
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Ok(ManualReply::Captured(_))
+    ));
+    assert_eq!(transport.state().recording, RecordingStatus::Starting);
+    let notices = transport.notices();
+    assert!(
+        notices
+            .iter()
+            .all(|entry| !matches!(entry.notice, Notice::RecordingWriteFailed(_)))
+    );
+    let pressure: Vec<_> = notices
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.notice,
+                Notice::Pressure(_) | Notice::RecorderMediaDropped(_)
+            )
+        })
+        .map(|entry| (entry.notice, entry.occurrences))
+        .collect();
+    assert_eq!(
+        pressure,
+        [
+            (Notice::Pressure(Pressure::RecorderHandoff), 1),
+            (Notice::RecorderMediaDropped(Source::Camera), 1),
+        ]
+    );
+
+    release.store(true, Ordering::Release);
+    transport.actual(ActualState::Recording);
+    source
+        .state
+        .lock()
+        .unwrap()
+        .manual_units
+        .push_back(manual_video(&scratch, 1, 4));
+    for second in [0, 1, 2, 4] {
+        assert_eq!(times.recv_timeout(WAIT).unwrap(), second * 1_000_000_000);
+    }
+    service.shutdown().unwrap();
+    assert!(times.try_recv().is_err());
+}
+
 #[test]
 fn archive_snapshot_completes_with_full_recorder_ingress_during_seal() {
     let fixture = Fixture::new();
@@ -3743,7 +3840,7 @@ fn archive_snapshot_completes_with_full_recorder_ingress_during_seal() {
         transport
             .notices()
             .iter()
-            .any(|entry| entry.notice == Notice::Pressure(Pressure::RecorderInput))
+            .any(|entry| entry.notice == Notice::Pressure(Pressure::RecorderHandoff))
             .then_some(())
     });
     let ticket = manual_ticket(
@@ -4616,7 +4713,7 @@ mod telegram {
         }
         control
             .signals
-            .notify(Notice::Pressure(Pressure::RecorderInput), 2);
+            .notify(Notice::Pressure(Pressure::RecorderHandoff), 2);
         control.signals.notify(
             Notice::TrackFailed(Source::Microphone, SourceFailure::ProcessExit),
             1,
@@ -4636,11 +4733,8 @@ mod telegram {
             found[0],
             "ℹ️ <b>Surveillance service started</b> (1 occurrences)"
         );
-        assert!(
-            found
-                .iter()
-                .any(|entry| entry == "⚠️ <b>Recorder input queue is full</b> (2 occurrences)")
-        );
+        assert!(found.iter().any(|entry| entry
+            == "⚠️ <b>Recorder handoff is full. Retrying retained media</b> (2 occurrences)"));
         assert!(
             found
                 .iter()
@@ -5141,7 +5235,7 @@ mod telegram {
         assert_eq!(added.route, route);
         control
             .signals
-            .notify(Notice::Pressure(Pressure::RecorderInput), 2);
+            .notify(Notice::Pressure(Pressure::RecorderHandoff), 2);
         let incident = store.start_incident(1_700_000_000_000).unwrap().incident;
         control.signals.notify_event(events::EventUpdate {
             ready: ReadyEvent {
@@ -5166,7 +5260,7 @@ mod telegram {
         }
         assert_eq!(
             texts.recv_timeout(WAIT).unwrap(),
-            "⚠️ <b>Recorder input queue is full</b> (2 occurrences)"
+            "⚠️ <b>Recorder handoff is full. Retrying retained media</b> (2 occurrences)"
         );
         assert!(
             texts
@@ -7419,7 +7513,7 @@ fn automatic_rollover_stabilization_cancels_the_old_incident_retry() {
             .notices()
             .iter()
             .any(|notice| {
-                notice.notice == Notice::RecordingWriteFailed(RecordingWriteError::WriteFailed)
+                notice.notice == Notice::RecordingWriteFailed(RecordingWriteError::ArchiveWrite)
             })
             .then_some(())
     });
@@ -8042,7 +8136,7 @@ fn shutdown_reports_unwritable_rollover_stop_and_preserves_checkpoint() {
             .notices()
             .iter()
             .any(|notice| {
-                notice.notice == Notice::RecordingWriteFailed(RecordingWriteError::WriteFailed)
+                notice.notice == Notice::RecordingWriteFailed(RecordingWriteError::ArchiveWrite)
             })
             .then_some(())
     });
@@ -9007,6 +9101,119 @@ fn stage_interrupted_archive(
         1,
     );
     (db, incident, media, part)
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn manual_recorder_copy_drop_appears_in_durable_coverage() {
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = Arc::new(recorder_saturation_settings(&fixture));
+    let capture = crate::camera::Capture::new(&settings)
+        .start_synthetic_manual(SyntheticInput::default(), false)
+        .unwrap();
+    let mut units: VecDeque<_> = (0..5)
+        .map(|_| eventually_within(ARCHIVE_WAIT, || capture.take_unit()))
+        .collect();
+    let dropped = units[3].info().timing;
+    let midpoint = dropped.presentation_ns + recording::capture_ns(dropped.playable_duration) / 2;
+    let last = units.pop_back().unwrap();
+    let last_start = last.info().timing.presentation_ns;
+
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let (entered, admission) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    store.stall_next_recording_admission(move || {
+        entered.send(()).unwrap();
+        gate.recv_timeout(WAIT).unwrap();
+    });
+    let store = Arc::new(Mutex::new(store));
+    let (recorder, publication) =
+        recording::ports(Arc::clone(&settings), Arc::clone(&store), false);
+    let source = TestSource::new(Effects::default(), None);
+    let (windows, staged) = mpsc::channel();
+    let service = Service::start_coordinator(
+        settings,
+        recorder,
+        publication,
+        {
+            let source = source.clone();
+            move |_, _, _| Ok(Box::new(source.clone()))
+        },
+        (
+            ServiceStorage::Archive(store),
+            |storage: &mut Storage, write: IntentWrite| storage.commit_intent(write.desired()),
+            false,
+        ),
+        ManualBuilder {
+            windows,
+            gate: None,
+            payload: b"snapshot".to_vec(),
+        },
+    )
+    .unwrap();
+    let transport = Transport(service.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    transport.wait_state(|state| state.camera == TrackState::Running);
+    source.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    source.trigger(200, 1, 100);
+    admission.recv_timeout(WAIT).unwrap();
+
+    source.state.lock().unwrap().time = Duration::from_nanos(midpoint as u64);
+    let ticket = manual_ticket(
+        &transport,
+        ALICE,
+        ManualCommand::Capture(ManualKind::Snapshot),
+    );
+    transport.state();
+    source.state.lock().unwrap().manual_units = units;
+    staged.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Ok(ManualReply::Captured(_))
+    ));
+    assert!(transport.notices().iter().any(|entry| {
+        entry.notice == Notice::RecorderMediaDropped(Source::Camera) && entry.occurrences == 1
+    }));
+
+    resume.send(()).unwrap();
+    transport.actual(ActualState::Recording);
+    source.state.lock().unwrap().manual_units.push_back(last);
+    let through_ms = (last_start / 1_000_000) as u64 + 500;
+    source.gray(through_ms, 1, 255, true);
+    let db = fixture.connect();
+    eventually_within(ARCHIVE_WAIT, || {
+        (archive_checkpoint_journal(&fixture, &db, 1)?
+            .matches(" h264-idr ")
+            .count()
+            == 4)
+            .then_some(())
+    });
+    source.gray(through_ms + 1000, 1, 255, true);
+    let (part, origin, report): (i64, i64, Vec<u8>) = eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+            "SELECT m.part, o.start_ns, o.capture_coverage FROM recording_outcomes o
+             JOIN media m ON m.id = o.media WHERE m.phase = 'ready'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .ok()
+    });
+    let coverage: crate::recording::ArchiveCoverage = serde_json::from_slice(&report).unwrap();
+    let mut packets = archive_packets(&fixture, part, "v:0");
+    packets.sort_unstable_by_key(|packet| packet.start);
+    let gap = packets
+        .windows(2)
+        .map(|pair| origin + pair[0].end..origin + pair[1].start)
+        .find(|gap| gap.contains(&midpoint))
+        .expect("recorded video on both sides of the dropped copy");
+    assert!(coverage.missing_video_ns.iter().any(|missing| {
+        missing.start.abs_diff(gap.start) <= 25_000 && missing.end.abs_diff(gap.end) <= 25_000
+    }));
+    archived_file(&fixture, part, false);
+    service.shutdown().unwrap();
+    drop(capture);
 }
 
 #[test]

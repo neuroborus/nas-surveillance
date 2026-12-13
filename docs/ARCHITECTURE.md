@@ -155,13 +155,14 @@ orchestrator waits for release before retrying. Capture supervises later
 reopens and reports terminal camera loss. Microphone exhaustion leaves video
 operational.
 
-The recorder handoff holds one capture backlog of video and AAC. When it
-fills, manual collection can still use new leases. A bounded per-track
-backlog retains recorder copies in publication order and reports overflow.
-The archive stager selects through the latest accepted detector sample or the
-fixed stabilization cut. A paired wall epoch maps the trigger and cut to
-Unix milliseconds. Only a confirmed write in a subsequent recording clears
-the write fault. A failed write stops that recording's input and requests a seal.
+A full recorder handoff reports retryable pressure and retains the head lease.
+Manual collection can still use new leases. Its bounded recorder backlog
+preserves publication order and reports dropped video or audio on overflow.
+The archive compares committed track coverage with the selected window, which
+ends at the latest accepted detector sample or fixed stabilization cut. A paired
+wall epoch maps the trigger and cut to Unix milliseconds. Classified faults show
+the capture read, staging or archive phase. An active write fault requests a seal
+and clears only after a confirmed write in a subsequent recording.
 
 Committed disarm, shutdown and terminal camera loss fence ingress and cancel
 surveillance opens through a flag shared by startup and acquisition workers.
@@ -727,9 +728,9 @@ capture. Sealing drains accepted work, releases the writer's leases and
 durably records the endpoint and any staging failure. If a journal commit
 write or sync has an uncertain outcome, the part stays unsealed for recovery.
 Per-track committed coverage against the selected window exposes missing media,
-including footage evicted or revoked in capture. Whole fragments can
-straddle selection boundaries. The durable seal and the destination in the
-journal header make a stopped part pending for publication.
+including capture eviction, revocation and recorder-copy drops. Whole fragments
+can straddle selection boundaries. The durable seal and the journal destination
+make a stopped part pending for publication.
 
 ## Original publication
 
