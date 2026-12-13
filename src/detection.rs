@@ -70,7 +70,7 @@ pub struct Detection {
 enum State {
     Idle,
     Confirming { since: Duration },
-    Active { stable_since: Duration },
+    Active,
 }
 
 /// A stateful detector that reuses its image buffers for every sample.
@@ -78,9 +78,11 @@ pub struct Detector {
     config: DetectorConfig,
     background: Vec<f32>,
     stability_reference: Vec<u8>,
-    previous_active_frame: Vec<u8>,
+    previous_frame: Vec<u8>,
     last_sample: Option<Duration>,
     state: State,
+    stable_since: Duration,
+    qualification_started: Option<Duration>,
 }
 
 impl DetectorConfig {
@@ -131,9 +133,11 @@ impl Detector {
             config,
             background: vec![0.0; pixels],
             stability_reference: vec![0; pixels],
-            previous_active_frame: vec![0; pixels],
+            previous_frame: vec![0; pixels],
             last_sample: None,
             state: State::Idle,
+            stable_since: Duration::ZERO,
+            qualification_started: None,
         })
     }
 
@@ -153,6 +157,35 @@ impl Detector {
         frame: &[u8],
         source_changed: bool,
     ) -> Result<Detection, FrameError> {
+        self.observe_sample(timestamp, frame, source_changed, true, None)
+    }
+
+    pub(crate) fn observe_surveillance(
+        &mut self,
+        timestamp: Duration,
+        frame: &[u8],
+        source_changed: bool,
+        accepted_at: Duration,
+        startup_timeout: Duration,
+        carry_activity: bool,
+    ) -> Result<Detection, FrameError> {
+        self.observe_sample(
+            timestamp,
+            frame,
+            source_changed,
+            carry_activity,
+            Some((accepted_at, startup_timeout.min(Duration::from_secs(2)))),
+        )
+    }
+
+    fn observe_sample(
+        &mut self,
+        timestamp: Duration,
+        frame: &[u8],
+        source_changed: bool,
+        carry_activity: bool,
+        qualification_clock: Option<(Duration, Duration)>,
+    ) -> Result<Detection, FrameError> {
         let expected = self.background.len();
         if frame.len() != expected {
             return Err(FrameError::InvalidLength {
@@ -161,41 +194,74 @@ impl Detector {
             });
         }
 
-        let Some(last_sample) = self.last_sample else {
-            self.seed_background(frame);
-            self.last_sample = Some(timestamp);
-            return Ok(Detection {
-                changed_pixels: 0,
-                active: false,
-                transition: None,
-            });
+        let first = self.last_sample.is_none();
+        let elapsed = if let Some(last_sample) = self.last_sample {
+            let elapsed = timestamp
+                .checked_sub(last_sample)
+                .filter(|elapsed| !elapsed.is_zero())
+                .ok_or(FrameError::NonIncreasingTimestamp)?;
+            if elapsed < self.config.min_sample_period {
+                return Err(FrameError::SampleTooSoon);
+            }
+            elapsed
+        } else {
+            Duration::ZERO
         };
-        let elapsed = timestamp
-            .checked_sub(last_sample)
-            .filter(|elapsed| !elapsed.is_zero())
-            .ok_or(FrameError::NonIncreasingTimestamp)?;
-        if elapsed < self.config.min_sample_period {
-            return Err(FrameError::SampleTooSoon);
-        }
         self.last_sample = Some(timestamp);
 
-        let gap = source_changed || elapsed > self.config.max_sample_interval;
+        if first {
+            self.seed_background(frame);
+        }
+        let gap = first || source_changed || elapsed > self.config.max_sample_interval;
+        if let Some((accepted_at, _)) = qualification_clock
+            && (first || source_changed)
+        {
+            self.qualification_started = Some(accepted_at);
+            if !carry_activity || matches!(self.state, State::Confirming { .. }) {
+                self.state = State::Idle;
+            }
+        }
+
+        let active = matches!(self.state, State::Active);
+        if active || self.qualification_started.is_some() {
+            if gap
+                || self.has_significant_change(frame, &self.stability_reference)
+                || self.has_significant_change(frame, &self.previous_frame)
+            {
+                self.stability_reference.copy_from_slice(frame);
+                self.stable_since = timestamp;
+            }
+            self.previous_frame.copy_from_slice(frame);
+        }
+
+        if let Some((accepted_at, window)) = qualification_clock
+            && let Some(started) = self.qualification_started
+        {
+            let waited = accepted_at.saturating_sub(started);
+            if !gap
+                && (waited >= window
+                    || (waited >= window.min(Duration::from_millis(1400))
+                        && timestamp - self.stable_since >= Duration::from_millis(400)))
+            {
+                self.qualification_started = None;
+                self.seed_background(frame);
+            }
+            if !active {
+                return Ok(Detection {
+                    changed_pixels: 0,
+                    active: false,
+                    transition: None,
+                });
+            }
+        }
+
         let threshold = f32::from(self.config.pixel_threshold);
         let changed_pixels = self.count_changed(|index| {
             (f32::from(frame[index]) - self.background[index]).abs() >= threshold
         });
         let transition = match self.state {
-            State::Active { stable_since } => {
-                if gap
-                    || self.has_significant_change(frame, &self.stability_reference)
-                    || self.has_significant_change(frame, &self.previous_active_frame)
-                {
-                    self.stability_reference.copy_from_slice(frame);
-                    self.state = State::Active {
-                        stable_since: timestamp,
-                    };
-                    None
-                } else if timestamp - stable_since >= self.config.stabilization_time {
+            State::Active => {
+                if timestamp - self.stable_since >= self.config.stabilization_time {
                     self.seed_background(frame);
                     self.state = State::Idle;
                     Some(Transition::Stabilized)
@@ -210,9 +276,9 @@ impl Detector {
                 };
                 if timestamp - since >= self.config.confirmation_time {
                     self.stability_reference.copy_from_slice(frame);
-                    self.state = State::Active {
-                        stable_since: timestamp,
-                    };
+                    self.previous_frame.copy_from_slice(frame);
+                    self.stable_since = timestamp;
+                    self.state = State::Active;
                     Some(Transition::Activated)
                 } else {
                     self.state = State::Confirming { since };
@@ -228,13 +294,9 @@ impl Detector {
             }
         };
 
-        let active = matches!(self.state, State::Active { .. });
-        if active {
-            self.previous_active_frame.copy_from_slice(frame);
-        }
         Ok(Detection {
             changed_pixels,
-            active,
+            active: matches!(self.state, State::Active),
             transition,
         })
     }
@@ -244,6 +306,10 @@ impl Detector {
             State::Confirming { since } => Some(since),
             _ => None,
         }
+    }
+
+    pub(crate) fn clear_activity(&mut self) {
+        self.state = State::Idle;
     }
 
     fn has_significant_change(&self, frame: &[u8], reference: &[u8]) -> bool {
@@ -281,5 +347,150 @@ impl Detector {
         for (background, &pixel) in self.background.iter_mut().zip(frame) {
             *background += weight * (f32::from(pixel) - *background);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detector() -> Detector {
+        Detector::new(DetectorConfig {
+            width: 2,
+            height: 1,
+            pixel_threshold: 20,
+            min_changed_pixels: 2,
+            min_sample_period: Duration::from_millis(200),
+            max_sample_interval: Duration::from_millis(400),
+            confirmation_time: Duration::from_millis(200),
+            stabilization_time: Duration::from_secs(1),
+            background_time_constant: Duration::from_secs(30),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn video_qualification_requires_the_full_minimum_wait() {
+        for last_stable in [1399, 1400] {
+            let mut detector = detector();
+            let mut observe = |sample, pixels| {
+                let time = Duration::from_millis(sample);
+                detector
+                    .observe_surveillance(
+                        time,
+                        &[pixels; 2],
+                        false,
+                        time,
+                        Duration::from_secs(2),
+                        true,
+                    )
+                    .unwrap()
+            };
+            for sample in (0..=1000).step_by(200).chain([last_stable]) {
+                assert!(!observe(sample, 100).active);
+            }
+            assert!(!observe(last_stable + 200, 200).active);
+            assert_eq!(
+                observe(last_stable + 400, 200).transition,
+                (last_stable == 1400).then_some(Transition::Activated),
+                "last stable sample at {last_stable} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn video_qualification_restarts_stability_against_either_comparison() {
+        // With a reference of 100 and a threshold of 20, each change at
+        // 1200 ms exceeds exactly one of the two comparison thresholds.
+        for (preceding, changed) in [(112, 124), (112, 88)] {
+            for stable_after_change in [399, 400] {
+                let mut detector = detector();
+                let mut observe = |sample, pixels| {
+                    let time = Duration::from_millis(sample);
+                    detector
+                        .observe_surveillance(
+                            time,
+                            &[pixels; 2],
+                            false,
+                            time,
+                            Duration::from_secs(2),
+                            true,
+                        )
+                        .unwrap()
+                };
+                for sample in (0..1000).step_by(200) {
+                    assert!(!observe(sample, 100).active);
+                }
+                assert!(!observe(1000, preceding).active);
+                for sample in [1200, 1200 + stable_after_change] {
+                    assert!(!observe(sample, changed).active);
+                }
+
+                let motion = 1400 + stable_after_change;
+                assert!(!observe(motion, 200).active);
+                assert_eq!(
+                    observe(motion + 200, 200).transition,
+                    (stable_after_change == 400).then_some(Transition::Activated),
+                    "change {preceding} to {changed}, stable for {stable_after_change} ms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn video_qualification_short_window_waives_stability_at_its_deadline() {
+        let mut detector = detector();
+        let mut observe = |sample, pixels| {
+            let time = Duration::from_millis(sample);
+            detector
+                .observe_surveillance(
+                    time,
+                    &[pixels; 2],
+                    false,
+                    time,
+                    Duration::from_secs(1),
+                    true,
+                )
+                .unwrap()
+        };
+        for time in (0..=1000).step_by(200) {
+            assert!(!observe(time, if time % 400 == 0 { 0 } else { 80 }).active);
+        }
+        assert!(!observe(1200, 160).active);
+        assert_eq!(observe(1400, 160).transition, Some(Transition::Activated));
+    }
+
+    #[test]
+    fn video_qualification_deadline_needs_a_recent_pair_and_fresh_confirmation() {
+        let ms = Duration::from_millis;
+        let mut detector = detector();
+        let mut observe = |sample, accepted, pixels| {
+            detector.observe_surveillance(
+                ms(sample),
+                &[pixels; 2],
+                false,
+                ms(accepted),
+                ms(1000),
+                true,
+            )
+        };
+        // Sample timestamps and acceptance times use the same clock, but the
+        // initial queue delay cannot count toward the qualification window.
+        assert!(!observe(0, 600, 0).unwrap().active);
+        assert!(!observe(800, 800, 80).unwrap().active);
+        assert!(!observe(1000, 1000, 120).unwrap().active);
+        assert!(!observe(1200, 1200, 120).unwrap().active);
+        assert_eq!(
+            observe(1200, 1600, 0),
+            Err(FrameError::NonIncreasingTimestamp)
+        );
+        // The deadline has passed, but the previous valid frame is too old.
+        assert!(!observe(1800, 1800, 40).unwrap().active);
+        assert!(!observe(2000, 2000, 120).unwrap().active);
+        assert!(!observe(2200, 2200, 220).unwrap().active);
+        assert_eq!(
+            observe(2400, 2400, 220).unwrap().transition,
+            Some(Transition::Activated)
+        );
     }
 }

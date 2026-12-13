@@ -22,9 +22,16 @@ gain_db = 0 # optional whole dB, -24 through +24, applied before AAC
 width = 320
 height = 180
 fps = 5
-pixel_threshold = 20
+# Fresh motion waits for video qualification at startup and after camera reopen.
+# Allow up to 2 s from the first valid sample, capped by startup_timeout_seconds.
+# Require both a 1.4 s wait (clamped to the window) and 400 ms of stability.
+# At expiry, two valid samples within max_sample_gap_ms suffice to seed and
+# start looking for motion on later samples. Short motion during warmup can be missed.
+pixel_threshold = 20 # inclusive absolute difference in grayscale levels
+# Count changed pixels across the whole frame. Each needs a changed orthogonal
+# neighbor. Separate groups add to the total. Isolated pixels do not count.
 min_changed_pixels = 1152 # 2% at 320 x 180
-confirmation_ms = 200
+confirmation_ms = 200 # at 5 Hz, 200 ms needs two significant samples and 400 ms needs three
 max_sample_gap_ms = 1000
 background_seconds = 30
 

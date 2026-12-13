@@ -537,35 +537,31 @@ storage verification remains part of target acceptance.
 
 `Detector` accepts tightly packed 8-bit grayscale frames of a fixed shape and
 elapsed timestamps from a caller-owned monotonic clock. The frame limit is
-307,200 pixels. The background, stability reference and previous active frame
+307,200 pixels. The background, stability reference and preceding sample buffer
 are allocated once and use six bytes per pixel together. Configuration and
 sample errors are typed. Rejected samples leave detector state intact.
 
-The first frame seeds the background. The detector counts pixels whose
-absolute difference meets the magnitude threshold and that have at least one
-orthogonally adjacent pixel meeting that threshold. Activity starts when
-consecutive samples meet the changed-pixel area threshold for the configured
-confirmation duration. While idle below the area threshold, the background
-adapts using elapsed time and a configurable time constant. It stays fixed
-during confirmation and activity so a rapid whole-frame change can qualify.
+The first frame seeds the background. `min_changed_pixels` counts all pixels
+whose absolute grayscale difference meets `pixel_threshold` and that have
+an orthogonal neighbor meeting that threshold. Separate groups add to the
+total. Isolated pixels are excluded. At 5 Hz, confirmation over 200 ms takes
+two consecutive significant samples, and 400 ms takes three. The background
+adapts with a configurable time constant while idle below the area threshold
+and stays fixed during confirmation and activity.
 
-During activity, a significant change against either the current stability
-reference or the preceding accepted frame restarts the stabilization timer.
-Sustained stability adopts the latest frame as the new background and emits
-a stabilization signal. Each result includes the current activity state,
-any activation or stabilization transition, and the filtered pixel count
-against the background before the sample updates it.
+During activity, significant change against either the reference or preceding
+sample restarts stabilization. Sustained stability reseeds the background and
+emits a stabilization signal. The standalone detector API returns activity,
+transition and the filtered count against the prior background. Long gaps
+restart timing evidence while carrying activity and give no credit toward
+background adaptation.
 
-The minimum sample period bounds the accepted cadence. After an interval
-longer than the configured maximum, the arriving frame starts fresh timing
-evidence. Activity carries across the gap, and the detector gives the gap no
-credit toward confirmation, stabilization or background adaptation.
-
-Capture supplies resized grayscale frames. The first accepted sample
-calibrates the background. The recording monitor and coordinator reset timing
-evidence on a camera generation change as they do after a long sample gap.
-The coordinator requires a current-generation seed before arming and routes
-detector activity through the session lifecycle. Target calibration remains pending.
+The coordinator requires a current-generation grayscale sample before arming.
+A separate [video qualification window](product/REQUIREMENTS.md#configuration-interpretations)
+gates fresh motion at startup and after camera reopen. This filters camera
+transients but can miss brief motion. Acquisition timeout, readiness, manual
+capture, pre-roll, active-event continuation and the recording timeline are
+independent of qualification. Target calibration remains pending.
 [Detection requirements](product/TECHNICAL_SPECIFICATION.md#42-significant-visual-change-detection)
 
 ## Capture handoff

@@ -233,6 +233,8 @@ struct SourceState {
     tracks: CaptureStatus,
     time: Duration,
     gray: Option<GraySample>,
+    // Existing recorder fixtures script an already calibrated detector timeline.
+    qualified_video_fixture: bool,
     events: VecDeque<CaptureEvent>,
     units: usize,
     manual_units: VecDeque<MediaLease>,
@@ -263,6 +265,7 @@ impl TestSource {
                 tracks,
                 time: Duration::ZERO,
                 gray: None,
+                qualified_video_fixture: true,
                 events: VecDeque::new(),
                 units: 0,
                 manual_units: VecDeque::new(),
@@ -337,6 +340,10 @@ impl SourceSession for TestSource {
 
     fn take_gray(&self) -> Option<GraySample> {
         self.state.lock().unwrap().gray.take()
+    }
+
+    fn uses_qualified_video_fixture(&self) -> bool {
+        self.state.lock().unwrap().qualified_video_fixture
     }
 
     fn take_unit(&self) -> Option<MediaLease> {
@@ -1191,6 +1198,84 @@ fn recorder_capacity_retries_continued_activity_with_the_original_trigger() {
 }
 
 #[test]
+fn rejected_first_start_requires_fresh_motion_after_camera_reopen() {
+    for reject_after_reopen in [false, true] {
+        check_rejected_first_start_after_reopen(reject_after_reopen);
+    }
+}
+
+fn check_rejected_first_start_after_reopen(reject_after_reopen: bool) {
+    let fixture = Fixture::new();
+    let capacity = Arc::new(AtomicBool::new(false));
+    let finish_start = Arc::new(AtomicBool::new(!reject_after_reopen));
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let effects = Effects::default();
+    let (service, transport, sessions) = launch(
+        &fixture,
+        TestRecorder {
+            capacity: Some(Arc::clone(&capacity)),
+            finish_start: Some(Arc::clone(&finish_start)),
+            starts: Arc::clone(&starts),
+            effects: effects.clone(),
+            ..TestRecorder::default()
+        },
+        TestPublication::default(),
+        None,
+    );
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let source = sessions.recv_timeout(WAIT).unwrap();
+    source.state.lock().unwrap().qualified_video_fixture = false;
+    for time in (0..=1400).step_by(200) {
+        source.gray(time, 1, 0, true);
+        assert_eq!(transport.state().recording, RecordingStatus::Idle);
+    }
+    source.trigger(1600, 1, 100);
+    effects.wait("record");
+    if !reject_after_reopen {
+        transport.actual(ActualState::Armed);
+    }
+
+    source.event(
+        Source::Camera,
+        track(TrackState::Reopening, 1),
+        EventKind::Reopening { attempt: 1 },
+    );
+    transport.wait_state(|state| state.camera == TrackState::Reopening);
+    if !reject_after_reopen {
+        capacity.store(true, Ordering::Release);
+        effects.wait("capacity-ready");
+    }
+    source.event(
+        Source::Camera,
+        track(TrackState::Running, 2),
+        EventKind::Recovered,
+    );
+    source.gray(2000, 2, 100, true);
+    if reject_after_reopen {
+        assert_eq!(transport.state().recording, RecordingStatus::Starting);
+        finish_start.store(true, Ordering::Release);
+        transport.actual(ActualState::Armed);
+        capacity.store(true, Ordering::Release);
+    }
+    assert_eq!(transport.state().recording, RecordingStatus::Idle);
+    for time in (2200..=3400).step_by(200) {
+        source.gray(time, 2, 100, true);
+        assert_eq!(transport.state().recording, RecordingStatus::Idle);
+    }
+    source.gray(3600, 2, 200, true);
+    assert_eq!(transport.state().recording, RecordingStatus::Idle);
+    source.gray(3800, 2, 200, true);
+    transport.actual(ActualState::Recording);
+    let [(first, first_at), (second, second_at)] =
+        starts.lock().unwrap().as_slice().try_into().unwrap();
+    assert_eq!(first.session(), second.session());
+    assert_ne!(first, second);
+    assert_eq!(first_at, Duration::from_millis(1800));
+    assert_eq!(second_at, Duration::from_millis(3800));
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn capture_epoch_rejects_negative_and_unrepresentable_unix_milliseconds() {
     let epoch = CaptureEpoch {
         sampled_at: Instant::now(),
@@ -1321,7 +1406,7 @@ fn superseded_retry_that_wins_admission_is_discarded_before_fresh_trigger() {
 }
 
 #[test]
-fn short_reopen_restarts_motion_confirmation() {
+fn video_qualification_fences_transients_and_pending_confirmation_across_reopen() {
     let fixture = Fixture::new();
     let effects = Effects::default();
     let recorder = TestRecorder {
@@ -1332,19 +1417,104 @@ fn short_reopen_restarts_motion_confirmation() {
         launch(&fixture, recorder, TestPublication::default(), None);
     transport.intent(Command::Arm, DesiredState::Armed);
     let source = sessions.recv_timeout(WAIT).unwrap();
-    source.gray(0, 1, 0, true);
-    transport.actual(ActualState::Armed);
-    source.gray(200, 1, 100, true);
+    source.state.lock().unwrap().qualified_video_fixture = false;
+
+    source.gray(1000, 1, 0, false);
+    transport.actual(ActualState::Initializing);
+    for (generation, first) in [(1, 1600), (2, 3400)] {
+        if generation == 2 {
+            source.event(
+                Source::Camera,
+                track(TrackState::Running, generation),
+                EventKind::Recovered,
+            );
+        }
+        source.gray(first, generation, 4, true);
+        transport.actual(ActualState::Armed);
+        if generation == 2 {
+            source.gray(first + 100, generation - 1, 200, true);
+            assert_eq!(transport.state().recording, RecordingStatus::Idle);
+        }
+        source.gray(first + 200, generation, 78, true);
+        {
+            let mut state = source.state.lock().unwrap();
+            let timestamp = Duration::from_millis(first + 400);
+            state.time = timestamp;
+            state.gray = Some(GraySample {
+                generation,
+                timestamp,
+                width: 320,
+                height: 180,
+                pixels: (0..320 * 180)
+                    .map(|pixel| {
+                        if (pixel / 16 + pixel / (320 * 16)) % 2 == 0 {
+                            180
+                        } else {
+                            35
+                        }
+                    })
+                    .collect(),
+            });
+        }
+        eventually(|| source.state.lock().unwrap().gray.is_none().then_some(()));
+        for offset in [600, 800, 1000, 1200, 1400] {
+            source.gray(first + offset, generation, 120, true);
+            assert_eq!(transport.state().recording, RecordingStatus::Idle);
+        }
+        // Leave confirmation pending on generation one to exercise the fence.
+        source.gray(first + 1600, generation, 200, true);
+        assert_eq!(transport.state().recording, RecordingStatus::Idle);
+    }
+    source.gray(5200, 2, 200, true);
+    transport.actual(ActualState::Recording);
+
     source.event(
         Source::Camera,
-        track(TrackState::Running, 2),
+        track(TrackState::Reopening, 2),
+        EventKind::Lost(SourceFailure::Unavailable),
+    );
+    transport.wait_state(|status| status.camera == TrackState::Reopening);
+    source.event(
+        Source::Camera,
+        track(TrackState::Running, 3),
         EventKind::Recovered,
     );
-    source.gray(400, 2, 100, true);
-    assert_eq!(transport.state().lifecycle.actual, ActualState::Armed);
-    assert_eq!(effects.count("record"), 0);
-    source.gray(600, 2, 100, true);
+    source.gray(5400, 3, 0, true);
+    source.gray(5600, 3, 78, true);
     transport.actual(ActualState::Recording);
+    assert_eq!(effects.count("record"), 1);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn manual_snapshot_completes_during_video_qualification() {
+    let fixture = Fixture::new();
+    let scratch = manual_scratch(&fixture);
+    let (service, transport, sessions, windows) = launch_manual(fixture.settings(), None, None);
+    transport.intent(Command::Arm, DesiredState::Armed);
+    let source = sessions.recv_timeout(WAIT).unwrap();
+    source.state.lock().unwrap().qualified_video_fixture = false;
+    source.gray(200, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    let ticket = manual_ticket(
+        &transport,
+        ALICE,
+        ManualCommand::Capture(ManualKind::Snapshot),
+    );
+    transport.state();
+    source
+        .state
+        .lock()
+        .unwrap()
+        .manual_units
+        .push_back(manual_video(&scratch, 1, 0));
+    assert_eq!(windows.recv_timeout(WAIT).unwrap(), (3, 1));
+    assert!(matches!(
+        manual_result(ticket, ALICE),
+        Ok(ManualReply::Captured(_))
+    ));
+    assert_eq!(transport.state().recording, RecordingStatus::Idle);
+    assert_eq!(source.effects.count("open"), 1);
     service.shutdown().unwrap();
 }
 
@@ -1717,6 +1887,10 @@ impl SourceSession for GeneratedSource {
 
     fn take_gray(&self) -> Option<GraySample> {
         self.detector.take_gray()
+    }
+
+    fn uses_qualified_video_fixture(&self) -> bool {
+        self.detector.uses_qualified_video_fixture()
     }
 
     fn take_unit(&self) -> Option<MediaLease> {

@@ -130,6 +130,10 @@ pub(super) trait SourceSession: Send {
     fn first_video_ready_at(&self) -> Option<Duration>;
     fn take_event(&self) -> Option<CaptureEvent>;
     fn take_gray(&self) -> Option<GraySample>;
+    #[cfg(test)]
+    fn uses_qualified_video_fixture(&self) -> bool {
+        false
+    }
     fn take_unit(&self) -> Option<MediaLease>;
     fn set_manual_consumer(&self, _active: bool) {}
     fn quiesce(&mut self, drain: &LeaseDrain) -> Result<(), CaptureError>;

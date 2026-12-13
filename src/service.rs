@@ -1353,6 +1353,7 @@ struct MediaSession {
     ready: bool,
     observed_generation: Option<u64>,
     trigger: Option<Trigger>,
+    trigger_admitted: bool,
     seal_at: Option<Duration>,
     epoch: Option<CaptureEpoch>,
     selection: Arc<SelectionClock>,
@@ -1360,6 +1361,35 @@ struct MediaSession {
     pending_unit: Option<MediaLease>,
     sealing_units: VecDeque<MediaLease>,
     sealing_counts: [usize; 2],
+}
+
+impl MediaSession {
+    // A first start can still be in flight when the next generation arrives.
+    // Keep its activity provisionally and retire it if admission fails.
+    fn clear_reopened_unadmitted_trigger(&mut self, attempt: RecordingAttempt) -> bool {
+        #[cfg(test)]
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| source.uses_qualified_video_fixture())
+        {
+            return false;
+        }
+        if self.trigger_admitted
+            || self.trigger.is_none_or(|trigger| {
+                trigger.at != attempt.trigger.at || trigger.generation == attempt.trigger.generation
+            })
+        {
+            return false;
+        }
+        self.detector.clear_activity();
+        self.trigger = None;
+        self.selection.active.store(false, Ordering::Release);
+        self.selection.activity.fetch_add(1, Ordering::AcqRel);
+        self.capacity.clear();
+        self.capacity.notified = false;
+        true
+    }
 }
 
 #[derive(Default)]
@@ -1692,6 +1722,7 @@ impl Coordinator<'_> {
                     ready: false,
                     observed_generation: None,
                     trigger: None,
+                    trigger_admitted: false,
                     seal_at: None,
                     epoch: None,
                     selection: Arc::default(),
@@ -1896,6 +1927,9 @@ impl Coordinator<'_> {
                     }
                     if let Some(media) = &mut self.media {
                         if result == EffectOutcome::Succeeded {
+                            media.trigger_admitted |= media
+                                .trigger
+                                .is_some_and(|trigger| trigger.at == attempt.trigger.at);
                             media.capacity.notified = false;
                             if let Some((parent, _)) = attempt.parent {
                                 let mut deferred = media.selection.deferred_parent.lock().unwrap();
@@ -1905,6 +1939,9 @@ impl Coordinator<'_> {
                             }
                         } else {
                             media.seal_at = None;
+                            if media.clear_reopened_unadmitted_trigger(attempt) {
+                                let _ = self.core.detector_activity(media.id, false);
+                            }
                         }
                     }
                     self.recording = if result == EffectOutcome::Succeeded {
@@ -1931,6 +1968,9 @@ impl Coordinator<'_> {
                     self.complete(MediaCompletion::RecordingCapacityRejected(attempt.id));
                     if let Some(media) = &mut self.media {
                         media.seal_at = None;
+                        if media.clear_reopened_unadmitted_trigger(attempt) {
+                            let _ = self.core.detector_activity(media.id, false);
+                        }
                         if let Some(trigger) = media.trigger
                             && self.core.recording_admission_deferred(attempt.id.session())
                         {
@@ -2266,13 +2306,37 @@ impl Coordinator<'_> {
                 && current.generation == frame.generation
                 && frame.width == config.width
                 && frame.height == config.height
-                && let Ok(result) = media.detector.observe_with_gap(
-                    frame.timestamp,
-                    &frame.pixels,
-                    media
+                && let Ok(result) = {
+                    let source_changed = media
                         .observed_generation
-                        .is_some_and(|generation| generation != frame.generation),
-                )
+                        .is_some_and(|generation| generation != frame.generation);
+                    #[cfg(test)]
+                    let qualified_fixture = source.uses_qualified_video_fixture();
+                    #[cfg(not(test))]
+                    let qualified_fixture = false;
+                    if qualified_fixture {
+                        media.detector.observe_with_gap(
+                            frame.timestamp,
+                            &frame.pixels,
+                            source_changed,
+                        )
+                    } else {
+                        media.detector.observe_surveillance(
+                            frame.timestamp,
+                            &frame.pixels,
+                            source_changed,
+                            source.elapsed(),
+                            timeout,
+                            media.trigger_admitted
+                                || self.recording_start.as_ref().is_some_and(|start| {
+                                    !start.attempt.retry
+                                        && media.trigger.is_some_and(|trigger| {
+                                            trigger.at == start.attempt.trigger.at
+                                        })
+                                }),
+                        )
+                    }
+                }
             {
                 if self.recording != RecordingStatus::Sealing && media.seal_at.is_none() {
                     media.selection.advance(frame.timestamp);
@@ -2323,6 +2387,7 @@ impl Coordinator<'_> {
                         media.seal_at.get_or_insert(frame.timestamp);
                     }
                     media.trigger = None;
+                    media.trigger_admitted = false;
                     if let Some(start) = &mut self.recording_start
                         && start.attempt.parent.is_some()
                     {

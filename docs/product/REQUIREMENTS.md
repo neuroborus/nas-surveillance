@@ -65,6 +65,18 @@ expiry and disarm when the desired state is already disarmed.
   stabilization interval as the single quiet window, and reject local caps
   above 3,600 seconds at startup. Actual A/V duration, keyframe safety and
   device qualification remain media and target acceptance criteria.
+- For §4.2, qualify each camera generation before admitting fresh motion.
+  The first accepted valid grayscale sample starts the window on the capture
+  session clock and each generation discards pending confirmation. The window
+  lasts at most 2 s or the camera startup timeout, whichever is shorter.
+  Before expiry, wait at least 1.4 s, clamped to the window, and require
+  400 ms of stability against both the reference and preceding valid sample
+  using the normal pixel and area thresholds. At expiry, waive stability
+  once two valid samples from the current generation arrive within the
+  configured maximum sample interval of each other. Fresh motion stays gated
+  until that pair arrives. The newer sample seeds the background and later
+  samples must confirm motion.
+  [Detection and sensitivity](../ARCHITECTURE.md#offline-detection)
 - For §4.6 and §4.7, use decimal byte ceilings for hosted video transfers,
   with 45,000,000 bytes in the example below the hosted 50 MB limit. Require
   a configured ceiling of at least 256,000 bytes. This leaves headroom over

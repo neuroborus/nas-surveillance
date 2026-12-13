@@ -621,14 +621,14 @@ require target evidence. [Storage behavior](ARCHITECTURE.md#media-retention-and-
 
 ### Detector, recorder and transport fixtures
 
-The offline detector tests exercise the public API with generated grayscale
-frames and controlled timestamps. They cover static scenes, small noise and
-isolated spikes, gradual drift, rapid global illumination, moving patches,
-composition changes, displacement and lens obstruction. They verify recovery
-to a changed background, retriggering, activity across brief quiet intervals
-and during alternating brightness, and timing resets across long gaps. They
-also cover invalid configuration and samples, state preservation after sample
-rejection, and inclusive size, area, magnitude and timing limits.
+Generated grayscale exercises noise, drift, isolated spikes, moving patches,
+obstruction, displacement, illumination, activity, retriggering and long gaps.
+The tests cover invalid inputs and inclusive size, area, magnitude and timing
+limits. Qualification cases cover delayed valid input, dark/red and block
+artifacts at startup and reopen, both stability comparisons and timing bounds,
+duplicate and sparse samples, post-warmup motion, a manual snapshot during
+warmup, fresh qualification and confirmation after a capacity-rejected first
+start, and continued recording across reopen.
 [Detector contract](ARCHITECTURE.md#offline-detection)
 
 Focused offline tests for the accepted recorder exercised calibration, sensor
