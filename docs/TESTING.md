@@ -61,8 +61,8 @@ PCM output. The preview workspace needs `O_TMPFILE`. The workspace gate ignores 
 The gate runs the camera timestamp and service groups before capture and
 recording, with hosted manual cases in their own serial group. Automatic
 delivery covers prepared-v9, canonical, mixed and shared-workspace cases.
-Dedicated groups run the held-export verifier and driver fixtures. The imported
-verifier uses typed PCM chunks for Rust 1.100.1. Generated absolute timestamps drive the production V4L2 gate without
+Dedicated groups run the held-export verifier, driver fixtures and executable signals.
+The verifier uses typed PCM chunks for Rust 1.100.1. Generated absolute timestamps drive the production V4L2 gate without
 devices. The cases cover startup rejection of zero, missing and implausible
 timestamps, jitter and dropped-frame gaps, the three-period cap at 30 and
 1 fps, and reset latching before both media branches. A capture fixture checks video and grayscale timing against AAC
@@ -730,11 +730,11 @@ manual send.
 ### Normal startup fixtures
 
 Rust 1.96 and FFmpeg 6.1.1 passed four preflight, nine hosted application and twelve normal-launch cases.
-Those fixtures cover fake HTTP, signals before admission or control publication and during held work,
-source release during rollover stop, scheduler error precedence and pending recording recovery on reopen.
-The binary fixture checks redacted rejection in both config modes, and successful validation, with either
-no database or a v1 database pending migration. It checks inventory and database bytes with fail-on-use
-media executables and a child-local socket filter. The access-denial case requires an unprivileged user.
+They cover fake HTTP, signal fences, rollover source release, fatal and cleanup error precedence, and recovery on reopen.
+The binary preflight fixture checks redacted rejection and read-only validation with absent or v1 state,
+unchanged inventory and database bytes, and fail-on-use media and socket probes. Access denial needs an unprivileged user.
+The normal binary startup case denies socket and connect syscalls, waits for the hosted poll worker, and
+checks schema initialization, clean SIGTERM exit and released state ownership.
 [Application entry point](ARCHITECTURE.md#normal-startup-and-shutdown)
 
 ### Synthetic diagnostic fixtures
@@ -744,8 +744,9 @@ crops, held decode, playback leases, preview retries and rebuilds, signals and t
 The original-first v11 precursor remains in the diagnostic group of the synthetic media gate.
 Its v12 fixture withholds readiness and checks original decode, a 45-second timeout,
 zero acknowledgements and an empty output directory after joined cleanup. The earlier focused run used Rust 1.100.1 and FFmpeg and FFprobe 6.1.1.
-The operator owns v12 paired exports and receipts, repeat decoding against
-fixed HOST schedules, executable signals and reaping, and package/trace proofs.
+The executable SIGINT and SIGTERM cases observe active FFmpeg video and audio children on Linux and require exit 0 within ten seconds,
+both sources reaped before exit (an isolated subreaper retains any orphans), empty logs and unchanged prior output inventory. The r264 sandbox returned `EPERM` from `PTRACE_TRACEME`.
+The v11 missing-preview tracer exceeded its 90-second deadline with the tracee stopped. The [supervisor HOST gate](#supervisor-container-gate) owns syscall proof, alias-mount rejection, PID 1 tracing, and revision-bound package and paired-media acceptance against fixed HOST schedules.
 
 ### Bounded startup replay
 

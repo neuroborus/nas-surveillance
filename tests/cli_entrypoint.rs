@@ -20,6 +20,9 @@ use std::{
 
 use rusqlite::Connection;
 
+#[path = "fixtures/cli_shutdown.rs"]
+mod shutdown;
+
 const TOKEN: &str = "123456:synthetic_token_material";
 const DIAGNOSE: &str = "--diagnose-synthetic";
 const OUTPUT_DIR: &str = "--output-dir";
@@ -30,10 +33,14 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
         fs::create_dir_all(&target).unwrap();
-        let root = target.canonicalize().unwrap().join(format!(
+        Self::in_directory(&target.canonicalize().unwrap())
+    }
+
+    fn in_directory(parent: &Path) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = parent.join(format!(
             "cli-entrypoint-{}-{}",
             process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
@@ -62,6 +69,13 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&OsStr], token: Option<&Path>) -> Command {
+        let mut command = self.binary_command(args, token);
+        // The child-local filter kills on any network attempt.
+        unsafe { command.pre_exec(|| filter_sockets(libc::SECCOMP_RET_KILL_PROCESS)) };
+        command
+    }
+
+    fn binary_command(&self, args: &[&OsStr], token: Option<&Path>) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_nas-surveillance"));
         command
             .args(args)
@@ -71,9 +85,6 @@ impl Fixture {
         if let Some(token) = token {
             command.env("TELEGRAM_BOT_TOKEN_FILE", token);
         }
-        // The pre-exec hook installs a child-local filter using only stack data
-        // and prctl. It persists across exec and kills on any network attempt.
-        unsafe { command.pre_exec(forbid_sockets) };
         command
     }
 
@@ -116,7 +127,7 @@ impl Drop for Fixture {
     }
 }
 
-fn forbid_sockets() -> io::Result<()> {
+fn filter_sockets(action: u32) -> io::Result<()> {
     use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
 
     let mut filter = [
@@ -143,7 +154,7 @@ fn forbid_sockets() -> io::Result<()> {
             code: (BPF_RET | BPF_K) as u16,
             jt: 0,
             jf: 0,
-            k: libc::SECCOMP_RET_KILL_PROCESS,
+            k: action,
         },
         libc::sock_filter {
             code: (BPF_RET | BPF_K) as u16,
@@ -297,7 +308,10 @@ impl ConfigCase {
         let mut settings = fixture.settings();
         let spool = fixture.0.join("spool");
         for role in ["recordings", "state", "spool", "scratch"] {
-            fs::create_dir(fixture.0.join(role)).unwrap();
+            DirBuilder::new()
+                .mode(0o700)
+                .create(fixture.0.join(role))
+                .unwrap();
         }
         let state = fixture.0.join("state");
         if pending_database {
