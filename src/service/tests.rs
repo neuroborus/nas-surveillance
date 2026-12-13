@@ -112,7 +112,13 @@ impl Fixture {
         cap: u32,
         slots: u32,
     ) -> Settings {
-        Settings::parse(&self.archive_settings_text(audio, routes, cap, slots)).unwrap()
+        let settings =
+            Settings::parse(&self.archive_settings_text(audio, routes, cap, slots)).unwrap();
+        assert_eq!(
+            (settings.camera().input_fps, settings.camera().output_fps),
+            (15, 10)
+        );
+        settings
     }
 
     fn archive_settings_text(&self, audio: bool, routes: &str, cap: u32, slots: u32) -> String {
@@ -130,7 +136,7 @@ impl Fixture {
             .replace("width = 1920", "width = 320")
             .replace("height = 1080", "height = 180")
             .replace("input_fps = 30", "input_fps = 15")
-            .replace("output_fps = 15", "output_fps = 10")
+            .replace("output_fps = 30", "output_fps = 10")
             .replace("bitrate_kbps = 2000", "bitrate_kbps = 400")
             .replace(
                 "enabled = true",

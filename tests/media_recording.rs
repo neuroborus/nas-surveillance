@@ -26,7 +26,7 @@ use nas_surveillance::{
 #[path = "fixtures/media.rs"]
 mod media;
 
-use media::{read, seconds, settings, tool};
+use media::{authorized_example, read, seconds, settings, tool};
 
 fn start(settings: &Settings, input: SyntheticInput) -> RecordingMonitor {
     let (_, Some(MediaEffect::Acquire(id))) = Orchestrator::new(DesiredState::Armed, &[]) else {
@@ -939,6 +939,68 @@ fn decode_frames(path: &std::path::Path) -> Vec<u8> {
         ],
         &[],
     )
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn normal_profile_publishes_playable_1080p30() {
+    let settings = Settings::parse(&authorized_example()).unwrap();
+    let archive = Archive::new();
+    let reservation = archive.reserve_part();
+    let (mut core, Some(MediaEffect::Acquire(session))) =
+        Orchestrator::new(DesiredState::Armed, &[])
+    else {
+        panic!("armed startup must acquire");
+    };
+    let capture = Capture::new(&settings)
+        .start_synthetic(SyntheticInput::default())
+        .unwrap();
+    let mut monitor = RecordingMonitor::new(session, capture, &settings);
+    core.complete_media(MediaCompletion::Acquisition(
+        session,
+        EffectOutcome::Succeeded,
+    ));
+    let Some(MediaEffect::StartRecording(recording)) = core.start_recording() else {
+        panic!("expected start");
+    };
+    let mut stage =
+        PartStager::start(recording, &monitor, Duration::ZERO, reservation.clone()).unwrap();
+    poll_until(&mut monitor, |monitor, _| {
+        assert_eq!(stage.collect(monitor, seconds(2.0)).unwrap(), None);
+        stage.ready_to_seal()
+    });
+    let (format, frames) = monitor
+        .units()
+        .find_map(|lease| match lease.info().codec {
+            Codec::H264 { format, frames, .. } => Some((format, frames)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((format.width, format.height), (1920, 1080));
+    assert_eq!((format.frames_per_second, frames), (30, 30));
+    let _ = stage.seal().unwrap();
+    monitor.stop_capture().unwrap();
+
+    let publisher = OriginalPublisher::new(&settings, 1).unwrap();
+    let Publication::Ready(report) = publisher
+        .submit(&reservation)
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected a playable original");
+    };
+    let packets = packet_times(&report.path, "v:0");
+    assert!(packets.len() >= 30);
+    for (index, &(pts, duration)) in packets.iter().enumerate() {
+        assert_eq!(duration, 3_000);
+        assert_eq!(pts - packets[0].0, index as i64 * 3_000);
+    }
+    assert_eq!(
+        decode_frames(&report.path).len(),
+        packets.len() * 1920 * 1080
+    );
 }
 
 #[test]

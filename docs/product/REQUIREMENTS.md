@@ -60,7 +60,8 @@ expiry and disarm when the desired state is already disarmed.
   chats at runtime.
 - For §4.3 and §6, keep camera input cadence separate from output cadence
   because the target advertises 1080p30 at H.264 and MJPEG. Default to
-  1080p30 input and 1080p15 output in the example, use the detector's
+  1080p30 for input and recording in the example, with independent 5 fps
+  detection. Keep explicit lower recording rates supported. Use the detector's
   stabilization interval as the single quiet window, and reject local caps
   above 3,600 seconds at startup. Actual A/V duration, keyframe safety and
   device qualification remain media and target acceptance criteria.

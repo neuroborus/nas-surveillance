@@ -13,7 +13,7 @@ const BOTH_REQUESTERS: &str = "[{ actor = 1001, route = 2001 }, { actor = 1002, 
 
 fn media_settings(fixture: &Fixture, audio: bool, requesters: &str, routes: &str) -> Settings {
     let path = fixture.0.display();
-    Settings::parse(
+    let settings = Settings::parse(
         &include_str!("../../../../config.example.toml")
             .replace("/data/", &format!("{path}/"))
             .replace("/run/surveillance/scratch", &format!("{path}/scratch"))
@@ -28,6 +28,7 @@ fn media_settings(fixture: &Fixture, audio: bool, requesters: &str, routes: &str
             )
             .replace("width = 1920", "width = 160")
             .replace("height = 1080", "height = 90")
+            .replace("output_fps = 30", "output_fps = 15")
             .replace("width = 320", "width = 64")
             .replace("height = 180", "height = 36")
             .replace("min_changed_pixels = 1152", "min_changed_pixels = 40")
@@ -40,7 +41,9 @@ fn media_settings(fixture: &Fixture, audio: bool, requesters: &str, routes: &str
             .replace("encoder = \"auto\"", "encoder = \"software\"")
             .replace("enabled = true", &format!("enabled = {audio}")),
     )
-    .unwrap()
+    .unwrap();
+    assert_eq!(settings.camera().output_fps as usize, FPS);
+    settings
 }
 
 fn run_tool(program: &str, args: &[&str]) -> Vec<u8> {

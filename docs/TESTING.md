@@ -107,9 +107,9 @@ confirmed bounded staging, lease revocation and scratch reuse. Supervisor cases
 covered explicit encoder failure, automatic fallback, camera recovery and three
 attempts per source. Runner FINALIZE owns the full gate.
 
-The recorder media tests use the same synthetic capture entry point. A
-focused run for the accepted recorder with FFmpeg and FFprobe 6.1.1 decoded
-a retained closed-IDR TS fragment at 13 fps and an AAC ADTS unit to 1,024 samples.
+The final integrated media gate captures synthetic 1080p30, decodes the
+published original, and verifies its 30 fps packet timing. A focused FFmpeg
+and FFprobe 6.1.1 run decoded a 13 fps closed-IDR TS fragment and 1,024 AAC samples.
 The tests observed activation, time eviction, source loss and a settled audio
 gap over retained video. At 1 fps, a focused test retained three adjacent
 one-second GOPs and decoded the first independently. A 32 KiB idle case

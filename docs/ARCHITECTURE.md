@@ -42,7 +42,7 @@ inputs and errors. Rotate credentials through deployment.
 `StartupConfig::load` bounds configuration and secret reads, rejects unknown
 keys and validates path and budget relationships. Linux open flags reject
 final symlinks and avoid blocking on substituted pipes. The example uses
-1080p30 input and 1080p15 output. Device selection is checked at acquisition.
+1080p30 for input and recording. Device selection is checked at acquisition.
 Use disjoint HDD archive, application-volume state/spool and tmpfs scratch.
 Storage checks writable space before issuing or growing grants. Scratch
 covers leased history, queues and open media. Spool covers preview source
@@ -571,10 +571,10 @@ detector activity through the session lifecycle. Target calibration remains pend
 ## Capture handoff
 
 A `camera::Capture` starts a supervised session. V4L2 acquires the configured
-input mode, initially H.264 at 1920 × 1080 and 30 fps. A common decoded stream
-feeds the H.264 encoder at the configured output cadence, initially 15 fps,
-and supplies the grayscale sampler while detection is enabled. Both modes
-require timestamped ingress and verified closed video before reporting ready.
+input mode, normally H.264 at 1920 × 1080 and 30 fps. The decoded stream feeds
+the H.264 encoder at its configured cadence, normally 30 fps, and an independent
+grayscale sampler, normally 5 fps, during detection. Both modes require
+timestamped ingress and verified closed video before reporting ready.
 Surveillance also requires grayscale output. Real V4L2 H.264 uses VA-API
 decode when VA-API encoding and a render node are selected. Encoder frames
 stay on hardware surfaces. The detector branch

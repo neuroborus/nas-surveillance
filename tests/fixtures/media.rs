@@ -9,12 +9,17 @@ use nas_surveillance::{camera::MediaLease, config::Settings};
 
 const EXAMPLE: &str = include_str!("../../config.example.toml");
 
-pub fn settings(changes: &[(&str, &str)]) -> Settings {
-    let mut input = EXAMPLE
+pub fn authorized_example() -> String {
+    EXAMPLE
         .replace("control = []", "control = [{ actor = 1, route = 2 }]")
         .replace("delivery_routes = []", "delivery_routes = [2]")
+}
+
+pub fn settings(changes: &[(&str, &str)]) -> Settings {
+    let mut input = authorized_example()
         .replace("width = 1920", "width = 160")
         .replace("height = 1080", "height = 90")
+        .replace("output_fps = 30", "output_fps = 15")
         .replace("width = 320", "width = 64")
         .replace("height = 180", "height = 36")
         .replace("min_changed_pixels = 1152", "min_changed_pixels = 40")

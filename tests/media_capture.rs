@@ -258,6 +258,7 @@ fn synthetic_av_decodes_on_one_timeline() {
         ("sample_rate_hz = 16000", "sample_rate_hz = 32000"),
         ("segment_seconds = 1", "segment_seconds = 2"),
     ]);
+    assert_eq!(settings.camera().output_fps, 13);
     let mut capture = Capture::new(&settings);
     let mut session = capture
         .start_synthetic(SyntheticInput {
@@ -661,6 +662,10 @@ fn one_fps_keeps_running_with_shortest_timeout() {
         ("startup_timeout_seconds = 3", "startup_timeout_seconds = 1"),
         ("enabled = true", "enabled = false"),
     ]);
+    assert_eq!(
+        (settings.camera().input_fps, settings.camera().output_fps),
+        (1, 1)
+    );
     let mut capture = Capture::new(&settings);
     let mut session = capture.start_synthetic(SyntheticInput::default()).unwrap();
     let mut units = Vec::new();

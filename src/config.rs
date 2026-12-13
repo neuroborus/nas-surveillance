@@ -664,9 +664,14 @@ mod tests {
         assert_eq!(settings.storage().retention_days, 30);
         assert_eq!(settings.storage().max_archive_bytes, None);
         assert_eq!(
-            (settings.camera().input_fps, settings.camera().output_fps),
-            (30, 15)
+            (settings.camera().width, settings.camera().height),
+            (1920, 1080)
         );
+        assert_eq!(
+            (settings.camera().input_fps, settings.camera().output_fps),
+            (30, 30)
+        );
+        assert_eq!(settings.detection().fps, 5);
         assert_eq!(settings.recording().max_recording_seconds, 3600);
         assert_eq!(
             settings.detector_config().stabilization_time,
@@ -679,11 +684,11 @@ mod tests {
                 "max_recording_seconds = 3601",
             ),
             ("max_recording_seconds = 3600", "max_recording_seconds = 4"),
-            ("output_fps = 15", "output_fps = 31"),
+            ("output_fps = 30", "output_fps = 31"),
             ("input_format = \"h264\"", "input_format = \"raw\""),
             ("height = 1080", "height = 1079"),
             ("fps = 5", "fps = 0"),
-            ("fps = 5", "fps = 16"),
+            ("fps = 5", "fps = 31"),
             ("pixel_threshold = 20", "pixel_threshold = 0"),
             ("confirmation_ms = 200", "confirmation_ms = 199"),
             ("encoder = \"auto\"", "encoder = \"vaapi\""),

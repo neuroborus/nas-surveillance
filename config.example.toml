@@ -7,7 +7,7 @@ input_format = "h264" # h264 or mjpeg
 width = 1920
 height = 1080
 input_fps = 30
-output_fps = 15
+output_fps = 30
 # Also bounds the initial detector seed wait and temporary manual startup.
 startup_timeout_seconds = 15
 
