@@ -729,13 +729,13 @@ manual send.
 
 ### Normal startup fixtures
 
-Fixtures cover read-only preflight, hosted fake HTTP and real subprocess signals
-before admission, before control publication and during held work. FFmpeg cases
-check source release during a blocked rollover stop and a clean signal exit,
-then verify scheduler error precedence and pending recording recovery on reopen.
-Focused offline development passed four preflight, nine hosted application
-and twelve normal-launch cases on Rust 1.96 and FFmpeg 6.1.1.
-[Callable library path](ARCHITECTURE.md#normal-startup-and-shutdown)
+Rust 1.96 and FFmpeg 6.1.1 passed four preflight, nine hosted application and twelve normal-launch cases.
+Those fixtures cover fake HTTP, signals before admission or control publication and during held work,
+source release during rollover stop, scheduler error precedence and pending recording recovery on reopen.
+The binary fixture checks redacted rejection in both config modes, and successful validation, with either
+no database or a v1 database pending migration. It checks inventory and database bytes with fail-on-use
+media executables and a child-local socket filter. The access-denial case requires an unprivileged user.
+[Application entry point](ARCHITECTURE.md#normal-startup-and-shutdown)
 
 ### Synthetic diagnostic fixtures
 
@@ -986,15 +986,14 @@ operator verified `BotClient::send_video`. Hosted Telegram accepted a
 The probe established standalone outbound transport acceptance.
 
 The supervising operator's wrong-mount and unwritable-mount acceptance
-remains pending until Runner releases the checkout and the assembled entry
-point is available. Verify the actual host bind sources and their
+remains pending until Runner releases the assembled checkout. Verify the actual host bind sources and their
 disjointness, including a descendant mounted directly at a separate role
 path. Verify effective access and mount identity under the non-root
 deployment identity, including a read-only mount of the same inode and
 replacement of a role mount between preflight and admission. The container
 preflight sees only its visible ancestor chains.
 
-The production executable and live acceptance remain pending. The operator owns
+Live acceptance remains pending. The operator owns
 target validation and Telegram relay reporting for calibration, A/V sync, full
 rollover, five-second automatic previews, delivery, deployment and resource use.
 [Initial host observations](NAS_DISCOVERY.md#initial-findings)

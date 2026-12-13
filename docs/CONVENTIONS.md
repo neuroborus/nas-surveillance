@@ -16,7 +16,7 @@ point thin and put lifecycle decisions in the library.
 | `Cargo.toml`, `Cargo.lock` | Application package, declared features and locked dependencies |
 | `src/lib.rs`, `src/orchestrator.rs` | Library entry point, typed control policy and lifecycle decisions |
 | `src/service.rs`, `src/service/` | Service coordinator, transport-neutral control and bounded effect dispatch |
-| `src/main.rs` | Future executable for service composition, startup and shutdown |
+| `src/main.rs` | Executable dispatch and exit reporting |
 | `src/config.rs`, `src/diagnostics.rs` | Validated configuration, safe secrets boundary and health reporting |
 | `src/camera.rs`, `src/encoding.rs` | Device acquisition and codec/muxer boundaries |
 | `src/detection.rs`, `src/buffer.rs`, `src/recording.rs`, `src/recording/` | Deterministic visual rules, bounded history, local recording and incident staging |

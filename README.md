@@ -16,10 +16,23 @@ and supervises [Linux capture](docs/ARCHITECTURE.md#capture-handoff).
 The library includes a [recording monitor](docs/ARCHITECTURE.md#recording-monitor)
 with bounded A/V history and [incident staging](docs/ARCHITECTURE.md#incident-staging)
 for closed media units and [recoverable MP4 publication](docs/ARCHITECTURE.md#original-publication)
-for local originals. The callable library path `cli::run_normal` runs checked startup and handles
-SIGINT and SIGTERM. It uses the owned Telegram runtime for polling, replies,
-manual uploads and durable delivery. The production executable and deployment
-acceptance remain pending. [Normal startup and shutdown](docs/ARCHITECTURE.md#normal-startup-and-shutdown)
+for local originals.
+
+Build the executable with the locked dependencies and select an invocation.
+
+```bash
+cargo build --release --locked
+target/release/nas-surveillance --config config.local.toml
+target/release/nas-surveillance --config config.local.toml --validate-config
+target/release/nas-surveillance --diagnose-synthetic --output-dir "$diagnostic_parent"
+```
+
+Normal startup uses the checked store, joined runtime and shared Telegram
+client. Validation checks configuration, credentials and storage without
+opening SQLite. Set `diagnostic_parent` to an existing private absolute
+directory for the synthetic diagnostic. Normal startup and the diagnostic
+handle SIGINT and SIGTERM. Paired diagnostic acceptance and deployment
+acceptance are pending. [Normal startup and shutdown](docs/ARCHITECTURE.md#normal-startup-and-shutdown)
 
 Capture combines the V4L2 timing and FFmpeg 8 input fixes with VA-API H.264
 decode and encode. The supervising operator's physical Ubuntu 26.04

@@ -6,8 +6,7 @@ The Rust library assembles typed control, checked SQLite ownership, capture,
 archive recording and publication, bounded recovery and hosted delivery. Offline
 tests use generated media and fake HTTP. The amd64 package pins the Rust builder
 and Ubuntu runtime with non-root Compose and scoped mounts.
-The synthetic driver is callable in process. The executable and HOST acceptance are pending.
-Schema v12 adds live-preview metadata after v11 production rollover.
+The executable dispatches to the checked application on v12, which adds live-preview metadata. HOST acceptance is pending.
 Hosted transfer workspaces share the checked spool budget. The checked runtime owns
 capture, rollover and live preview production after input reconciliation.
 [Package boundaries and handoff](DEVELOPMENT.md#release-package-assets)
@@ -75,10 +74,10 @@ requires stable operator-controlled parents and mounts.
 
 ### Normal startup and shutdown
 
-`cli::Invocation::parse` validates arguments without filesystem access. `cli::run_normal` checks inputs and calls
-`telegram::runtime::start` on the existing generic archive runtime. One checked store supplies policy, replay and
-the transfer pool. At `DeliveryReady` the adapter shares one client for verification, polling, replies, manual
-uploads and durable delivery.
+The binary dispatches OS arguments through `cli::Invocation::parse`. Validation stops at `CheckedStartup::check`.
+`cli::run_normal` checks inputs, calls `telegram::runtime::start` and joins the checked archive runtime.
+One checked store supplies saved intent, policy, replay and the transfer pool. At `DeliveryReady` the adapter
+shares one client for verification, polling, replies, manual uploads and durable delivery.
 
 The SIGINT/SIGTERM bridge uses an atomic stop bit and a nonblocking pipe. The stop bit races admission. The
 bridge worker cancels pending startup or requests root shutdown, including when a signal arrives before
@@ -93,8 +92,9 @@ before admission and copies exact revisions under playback leases into exclusive
 exports. Typed disarm follows detector confirmation and a committed A/V prefix in the trigger's capture
 generation. Original decode can precede preview readiness. A preview crop survives retries for its
 accepted generation and becomes visible on the ready commit. Paired decode and durable preview
-settlement release the archive job. Both receipts must match within 60 seconds. A stop caught during
-workspace cleanup or the final signal handoff rolls back the exports.
+settlement release the archive job. Both receipts must match within 60 seconds. A stop caught during workspace
+cleanup or the final signal handoff rolls back exports. Exit status is 2 for usage, 1 for
+failure and 0 for validation, completed diagnostics or clean shutdown. Only completed diagnostics print success.
 [Diagnostic fixtures](TESTING.md#synthetic-diagnostic-fixtures)
 
 ## Offline lifecycle
