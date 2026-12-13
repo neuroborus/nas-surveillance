@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{
-    BotClient, Error, Failure, delivery_chat,
+    BotClient, Error, Failure, private_chat_id,
     runtime::{run_worker, worker_failure},
 };
 use crate::{
@@ -400,7 +400,7 @@ impl PrivateChatVerification {
         for route in routes
             .iter()
             .copied()
-            .filter(|&route| delivery_chat(route).is_some())
+            .filter(|&route| private_chat_id(route).is_some())
         {
             if !state.routes.iter().any(|entry| entry.id == route) {
                 let next_check = (!state.blocked.contains(&route.0)).then_some(now);

@@ -37,7 +37,7 @@ use super::{
     control::{
         Acknowledgement, Action, COMMANDS, Dispatch, PollSession, PollSource, Step, buttons,
     },
-    delivery_chat,
+    private_chat_id,
     verification::NoticeScope,
 };
 
@@ -71,7 +71,7 @@ impl Text {
         let chat = requester
             .route
             .filter(|&route| route == self.destination)
-            .and_then(delivery_chat)
+            .and_then(private_chat_id)
             .ok_or(Error::NotStarted)?;
         let operation = requester_operation(control.clone(), *requester, client);
         let keyboard = self.keyboard();

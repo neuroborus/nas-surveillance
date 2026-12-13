@@ -294,6 +294,9 @@ fn binary_normal_startup_admits_state_and_stops_cleanly() {
 }
 
 fn normal_startup(workspace: &Path) {
+    const MENU_WARNING: &str = "Telegram private command menu setup failed: \
+                                retryable Telegram failure (Connect)\n";
+
     let fixture = Fixture::in_directory(workspace);
     let token = fixture.0.join("private-token");
     assert_eq!(ConfigCase::Valid.set_up(&fixture, &token, false), None);
@@ -309,9 +312,9 @@ fn normal_startup(workspace: &Path) {
     unsafe { command.pre_exec(|| filter_sockets(libc::SECCOMP_RET_ERRNO | libc::EACCES as u32)) };
     let mut app = App::spawn(command, &fixture.0);
     app.ready(|pid| {
-        tasks(pid)
-            .any(|task| fs::read(task.join("comm")).is_ok_and(|name| name == b"telegram-poll\n"))
-            .then_some(())
+        let polling = tasks(pid)
+            .any(|task| fs::read(task.join("comm")).is_ok_and(|name| name == b"telegram-poll\n"));
+        (polling && app.stderr().starts_with(MENU_WARNING)).then_some(())
     });
     assert!(matches!(
         directory.try_lock(),
@@ -319,7 +322,7 @@ fn normal_startup(workspace: &Path) {
     ));
 
     app.finish(libc::SIGTERM);
-    app.assert_clean_exit();
+    app.assert_exit(0, b"", MENU_WARNING.as_bytes());
 
     directory.try_lock().unwrap();
     let db = Connection::open_with_flags(

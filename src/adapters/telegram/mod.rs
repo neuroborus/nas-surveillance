@@ -7,10 +7,11 @@ pub mod runtime;
 pub mod service;
 
 use std::{
+    collections::HashSet,
     fmt,
     fs::File,
     future::poll_fn,
-    io::{self, Read, Seek, Take},
+    io::{self, Read, Seek, Take, Write},
     marker::PhantomData,
     net::{IpAddr, SocketAddr},
     pin::{Pin, pin},
@@ -56,6 +57,7 @@ const POLL_HEADROOM_SECONDS: u32 = 5;
 const MAX_UPDATES: usize = 100;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const GET_CHAT_TIMEOUT: Duration = Duration::from_secs(5);
+const MENU_TIMEOUT: Duration = Duration::from_secs(5);
 const PHOTO_MAX_BYTES: u64 = 10_000_000;
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const VIDEO_FILENAME: &str = "video.mp4";
@@ -309,6 +311,7 @@ pub struct BotClient {
     http: Box<dyn Http>,
     send_http: SendHttp,
     delivery_policy: DeliveryRoutePolicy,
+    control_chats: Vec<ChatId>,
     verification: PrivateChatVerification,
     video_max_bytes: u64,
     send_timeout: Duration,
@@ -358,10 +361,18 @@ impl BotClient {
         delivery_policy: DeliveryRoutePolicy,
     ) -> Self {
         let delivery = settings.delivery();
+        let mut seen = HashSet::new();
+        let control_chats = settings
+            .control_origins()
+            .iter()
+            .filter(|&&(_, route)| seen.insert(route.0))
+            .filter_map(|&(_, route)| private_chat_id(route))
+            .collect();
         Self {
             http,
             send_http,
             delivery_policy,
+            control_chats,
             verification: PrivateChatVerification::default(),
             video_max_bytes: delivery.video_max_bytes,
             send_timeout: Duration::from_secs(delivery.attempt_timeout_seconds.into()),
@@ -402,18 +413,70 @@ impl BotClient {
         route: RouteId,
         call: impl FnOnce(Value) -> Result<Object<ChatFullInfo>, Error>,
     ) -> Result<PrivateChatProof, Error> {
-        let chat_id = delivery_chat(route)
+        let chat_id = private_chat_id(route)
             .filter(|_| self.delivery_policy.allows(route))
             .ok_or(Error::Terminal(Failure::InvalidLookupRoute))?;
-        let chat = call(json!({ "chat_id": chat_id }))?;
-        let chat = chat.into_inner();
-        if chat.id != chat_id || chat.kind != "private" {
-            return Err(Error::Terminal(Failure::Rejected));
-        }
+        call(json!({ "chat_id": chat_id }))?
+            .into_inner()
+            .require_private(chat_id)?;
         if !self.delivery_policy.allows(route) {
             return Err(Error::Terminal(Failure::InvalidLookupRoute));
         }
         Ok(self.verification.proof(route))
+    }
+
+    fn configure_command_menus(&self, stopping: impl Fn() -> bool + Clone + Send + Sync + 'static) {
+        let commands = control::COMMANDS
+            .map(|command| json!({ "command": command.name, "description": command.description }));
+        for &chat_id in &self.control_chats {
+            if stopping() {
+                break;
+            }
+            let result = self.configure_command_menu(chat_id, &commands, stopping.clone());
+            if stopping() {
+                break;
+            }
+            if let Err(error) = result {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Telegram private command menu setup failed: {error}"
+                );
+                if matches!(error, Error::RateLimited { .. }) {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn configure_command_menu(
+        &self,
+        chat_id: ChatId,
+        commands: &[Value],
+        stopping: impl Fn() -> bool + Clone + Send + Sync + 'static,
+    ) -> Result<(), Error> {
+        let lookup = Operation::watching(Instant::now() + GET_CHAT_TIMEOUT, stopping.clone());
+        self.json_cancellable::<Object<ChatFullInfo>>(
+            Method::GetChat,
+            &json!({ "chat_id": chat_id }),
+            &lookup,
+        )?
+        .into_inner()
+        .require_private(chat_id)?;
+
+        let registration = Operation::watching(Instant::now() + MENU_TIMEOUT, stopping);
+        let registered: bool = self.json_cancellable(
+            Method::SetMyCommands,
+            &json!({
+                "scope": { "type": "chat", "chat_id": chat_id },
+                "commands": commands,
+            }),
+            &registration,
+        )?;
+        if registered {
+            Ok(())
+        } else {
+            Err(Error::Ambiguous(Failure::InvalidResponse))
+        }
     }
 
     /// Poll at the next unacknowledged offset with a wait of 0–50 seconds and
@@ -746,6 +809,7 @@ enum StreamMedia<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Method {
     GetChat,
+    SetMyCommands,
     GetUpdates,
     AnswerCallbackQuery,
     SendMessage,
@@ -757,6 +821,7 @@ impl Method {
     fn name(self) -> &'static str {
         match self {
             Self::GetChat => "getChat",
+            Self::SetMyCommands => "setMyCommands",
             Self::GetUpdates => "getUpdates",
             Self::AnswerCallbackQuery => "answerCallbackQuery",
             Self::SendMessage => "sendMessage",
@@ -1241,6 +1306,16 @@ struct ChatFullInfo {
     kind: String,
 }
 
+impl ChatFullInfo {
+    fn require_private(self, chat_id: ChatId) -> Result<(), Error> {
+        if self.id == chat_id && self.kind == "private" {
+            Ok(())
+        } else {
+            Err(Error::Terminal(Failure::Rejected))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct SentMessage {
     chat: Object<SentChat>,
@@ -1252,7 +1327,7 @@ struct SentChat {
     id: ChatId,
 }
 
-fn delivery_chat(route: RouteId) -> Option<ChatId> {
+fn private_chat_id(route: RouteId) -> Option<ChatId> {
     i64::try_from(route.0).ok().filter(|&id| id > 0).map(ChatId)
 }
 
@@ -2502,6 +2577,9 @@ pub(crate) mod tests {
                         json!({"ok": true, "result": {"id": body["chat_id"], "type": "private"}});
                     return Ok(async_response(200, chat.to_string()));
                 }
+                if request.url().path() == "/botsynthetic/setMyCommands" {
+                    return Ok(async_response(200, r#"{"ok":true,"result":true}"#));
+                }
                 observed.fetch_add(1, Ordering::Relaxed);
                 exchange(request).await
             }
@@ -2524,6 +2602,118 @@ pub(crate) mod tests {
             Box::pin(exchange(request))
         }));
         (client, calls)
+    }
+
+    #[test]
+    fn private_command_menus_use_only_exact_verified_control_chats() {
+        let input = include_str!("../../../config.example.toml")
+            .replace(
+                "control = []",
+                "control = [{ actor = 1001, route = 2002 }, { actor = 1002, route = 2002 }, \
+                 { actor = 1003, route = 2003 }, { actor = 1004, route = 2004 }, \
+                 { actor = 1005, route = 2001 }, { actor = 1006, route = 2005 }]",
+            )
+            .replace("delivery_routes = []", "delivery_routes = [2001, 2006]");
+        let settings = Settings::parse(&input).unwrap();
+        let client = lookup_client(&settings);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = requests.clone();
+        let (mut client, _) = with_mock_send(client, move |request| {
+            let observed = observed.clone();
+            async move {
+                assert!(*request.timeout().unwrap() <= Duration::from_secs(5));
+                let method = request.url().path().rsplit('/').next().unwrap().to_owned();
+                let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                let result = if method == "getChat" {
+                    let id = body["chat_id"].as_i64().unwrap();
+                    match id {
+                        2001 | 2002 => json!({ "id": id, "type": "private" }),
+                        2003 => json!({ "id": 2002, "type": "private" }),
+                        2004 => json!({ "id": id, "type": "group" }),
+                        2005 => json!([id, "private"]),
+                        _ => panic!("unexpected chat lookup"),
+                    }
+                } else {
+                    assert_eq!(method, "setMyCommands");
+                    json!(true)
+                };
+                observed.lock().unwrap().push((method, body));
+                Ok(async_response(
+                    200,
+                    json!({ "ok": true, "result": result }).to_string(),
+                ))
+            }
+        });
+        let clock = TestClock::install(&mut client);
+        let client = Arc::new(client);
+        // The independent verifier issues delivery proofs before menu setup starts.
+        let verifier = start_test_verifier(&client);
+        let delivery_routes = [RouteId(2001), RouteId(2006)];
+        wait_for_proof(&verifier, delivery_routes[0]);
+        clock.advance_to(&client, Duration::from_secs(1));
+        wait_for_proof(&verifier, delivery_routes[1]);
+        let proofs = delivery_routes.map(|route| verifier.status(route).unwrap());
+        client.configure_command_menus(|| false);
+        assert_eq!(
+            delivery_routes.map(|route| verifier.status(route).unwrap()),
+            proofs,
+        );
+        assert_eq!(client.verification.routes(), delivery_routes);
+
+        let commands = control::COMMANDS
+            .map(|command| json!({ "command": command.name, "description": command.description }));
+        let lookup = |id| ("getChat".to_owned(), json!({ "chat_id": id }));
+        let register = |id| {
+            (
+                "setMyCommands".to_owned(),
+                json!({ "scope": { "type": "chat", "chat_id": id }, "commands": commands }),
+            )
+        };
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                lookup(2002),
+                register(2002),
+                lookup(2003),
+                lookup(2004),
+                lookup(2001),
+                register(2001),
+                lookup(2005),
+            ],
+        );
+    }
+
+    #[test]
+    fn private_command_menu_rate_limit_ends_the_pass_at_either_stage() {
+        for limited_method in ["getChat", "setMyCommands"] {
+            let input = include_str!("../../../config.example.toml")
+                .replace(
+                    "control = []",
+                    "control = [{ actor = 1001, route = 2002 }, { actor = 1002, route = 2003 }]",
+                )
+                .replace("delivery_routes = []", "delivery_routes = [2001]");
+            let settings = Settings::parse(&input).unwrap();
+            let client = lookup_client(&settings);
+            let (client, calls) = with_mock_send(client, move |request| async move {
+                let limited = request.url().path().ends_with(limited_method);
+                let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                if limited {
+                    Ok(async_response(
+                        429,
+                        r#"{"ok":false,"error_code":429,"parameters":{"retry_after":60}}"#,
+                    ))
+                } else {
+                    assert_eq!(body, json!({ "chat_id": 2002 }));
+                    Ok(async_response(
+                        200,
+                        r#"{"ok":true,"result":{"id":2002,"type":"private"}}"#,
+                    ))
+                }
+            });
+            client.configure_command_menus(|| false);
+            let expected = if limited_method == "getChat" { 1 } else { 2 };
+            assert_eq!(calls.load(Ordering::Relaxed), expected);
+        }
     }
 
     fn send_operation() -> Operation {

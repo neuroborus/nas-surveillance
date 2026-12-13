@@ -4,7 +4,8 @@ use crate::{
         BotClient,
         runtime::bind,
         tests::{
-            lookup_client, scripted_lookup, use_storage_policy, with_hosted_send, with_mock_send,
+            async_response, lookup_client, request_bytes, scripted_lookup, use_storage_policy,
+            with_hosted_send, with_mock_send,
         },
     },
     cli::{
@@ -112,18 +113,32 @@ fn normal_launch_signal_cancels_hosted_lookup() {
         false,
         || {
             let fixture = Fixture::new();
-            let (config, settings) = configure(&fixture, false);
+            let (config, settings) = configure_with_routes(&fixture, false, "3001");
             let (lookup, started) = mpsc::channel();
             let (client, _) = with_mock_send(lookup_client(&settings), move |request| {
                 let lookup = lookup.clone();
                 async move {
-                    if request.url().path() == "/botsynthetic/getChat" {
-                        let (send, receive) = tokio::sync::oneshot::channel::<reqwest::Response>();
-                        lookup.send(send).unwrap();
-                        return Ok(receive.await.unwrap());
+                    match request.url().path() {
+                        "/botsynthetic/getChat" => {
+                            let body: serde_json::Value =
+                                serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                            if body["chat_id"] == 3001 {
+                                let (send, receive) = tokio::sync::oneshot::channel();
+                                lookup.send(send).unwrap();
+                                return Ok(receive.await.unwrap());
+                            }
+                            let response = serde_json::json!({
+                                "ok": true,
+                                "result": { "id": body["chat_id"], "type": "private" },
+                            });
+                            Ok(async_response(200, response.to_string()))
+                        }
+                        "/botsynthetic/setMyCommands" => {
+                            Ok(async_response(200, r#"{"ok":true,"result":true}"#))
+                        }
+                        "/botsynthetic/getUpdates" => std::future::pending().await,
+                        _ => panic!("unexpected Telegram request"),
                     }
-                    assert_eq!(request.url().path(), "/botsynthetic/getUpdates");
-                    std::future::pending().await
                 }
             });
             let result = thread::spawn(move || {
@@ -208,8 +223,12 @@ fn send_signal(signal: libc::c_int) {
 }
 
 fn configure(fixture: &Fixture, audio: bool) -> (PathBuf, Settings) {
+    configure_with_routes(fixture, audio, "2001, 2002")
+}
+
+fn configure_with_routes(fixture: &Fixture, audio: bool, routes: &str) -> (PathBuf, Settings) {
     let text = fixture
-        .settings_text("2001, 2002", 120)
+        .settings_text(routes, 120)
         .replace(
             "min_archive_free_bytes = 10000000000",
             "min_archive_free_bytes = 1",

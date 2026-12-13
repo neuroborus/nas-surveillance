@@ -1,4 +1,5 @@
 use std::{
+    io::{self, Write},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::Instant,
@@ -20,6 +21,7 @@ use crate::adapters::telegram::{
 };
 
 const POLLING: &str = "telegram-poll";
+const COMMAND_MENUS: &str = "telegram-command-menus";
 
 impl Adapter {
     pub(in crate::adapters::telegram) fn run_hosted(self, delivery: DeliveryHandle) {
@@ -29,9 +31,11 @@ impl Adapter {
         if control.is_shutting_down() {
             return;
         }
-        let Ok(mut verifier) =
-            DeliveryVerifier::start_inner(client, Some(delivery.clone()), Some(control.clone()))
-        else {
+        let Ok(mut verifier) = DeliveryVerifier::start_inner(
+            client.clone(),
+            Some(delivery.clone()),
+            Some(control.clone()),
+        ) else {
             // Hosted verifier launch reports at the failure site, before its own rollback.
             return;
         };
@@ -65,6 +69,24 @@ impl Adapter {
         })();
         if let Err(error) = result {
             control.fail_runtime(RuntimeError::Interface(error.into()));
+        } else if !control.is_shutting_down() {
+            let control = control.clone();
+            match thread::Builder::new()
+                .name(COMMAND_MENUS.into())
+                .spawn(move || {
+                    run_worker(Some(&control), COMMAND_MENUS, || {
+                        let stop = control.clone();
+                        client.configure_command_menus(move || stop.is_shutting_down());
+                    });
+                }) {
+                Ok(worker) => workers.push((COMMAND_MENUS, worker)),
+                Err(_) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "Telegram private command menu worker could not start"
+                    );
+                }
+            }
         }
         while !control.is_shutting_down() {
             thread::park_timeout(POLL);

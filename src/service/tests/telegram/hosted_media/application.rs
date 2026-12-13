@@ -433,13 +433,13 @@ fn hosted_application_binding_poison_preserves_poll_identity() {
 #[test]
 fn hosted_application_lookup_poison_preserves_failure_during_shutdown() {
     let fixture = Fixture::new();
-    let settings = fixture.archive_settings_with_routes(false, "2002");
+    let settings = fixture.archive_settings_with_routes(false, "3001");
     let preflight = checked(&settings);
     let (begin, lookup_started) = mpsc::channel();
     let (release, panic_now) = mpsc::channel();
     let panic_now = Mutex::new(panic_now);
     let (client, lookup) = scripted_lookup(&settings);
-    let (mut client, _) = with_mock_send(client, |request| async move {
+    let (mut client, _) = with_hosted_send(client, |request| async move {
         assert_eq!(request.url().path(), "/botsynthetic/getUpdates");
         std::future::pending().await
     });

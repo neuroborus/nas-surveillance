@@ -687,16 +687,15 @@ retry, the interruption backoff cap and success reset.
 ### Telegram service binding
 
 A focused development run passed 30 Telegram tests on Rust 1.100.1, including
-seven service-backed cases. Workspace fixtures cover the eight catalog entries,
-keyboard and slash/callback mappings, menu descriptions and bounded help.
-Fake updates and ports exercise exact-pair authorization, revocation before or
-during intent writes, and suppression of replies and acknowledgements.
-Fixtures cover same-offset Busy retry, stopped ingress, bounded requester and
-acknowledgement queues, and cursor advancement on acknowledgement overflow.
+seven service-backed cases. Workspace fixtures cover the catalog, bounded help,
+exact-pair authorization, revocation during intent writes, reply suppression,
+same-offset Busy retry, stopped ingress and bounded queues with overflow handling.
+Fake HTTP exercises exact private menu scope and payload, deduplication, separate
+delivery proofs, invalid chats, both rate-limit stages and shutdown during setup.
+An authorized `/start` gets its keyboard while the menu lookup is pending.
 A stalled clip leaves status responsive. History covers 100 rows and unavailable
-media. Notices cover startup, health and withheld handles for finalized
-recordings on verified delivery-only routes. Media cases cover forged selectors,
-requester binding, expiry at send and retry of the same captured payload.
+media. Notices cover startup, health and withheld handles on delivery-only routes.
+Media cases cover forged selectors, requester binding, expiry and same-payload retry.
 [Adapter contract](ARCHITECTURE.md#telegram-control-input)
 
 ### Hosted automatic delivery and lookup

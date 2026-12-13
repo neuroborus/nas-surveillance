@@ -3754,6 +3754,146 @@ mod telegram {
         },
     };
 
+    #[test]
+    fn hosted_command_replies_during_menu_setup_and_shutdown_cancels_the_lookup() {
+        exercise_hosted_menu_setup(None);
+    }
+
+    #[test]
+    fn hosted_polling_continues_after_either_menu_request_is_rate_limited() {
+        for method in ["getChat", "setMyCommands"] {
+            exercise_hosted_menu_setup(Some(method));
+        }
+    }
+
+    fn exercise_hosted_menu_setup(limited_method: Option<&'static str>) {
+        use crate::{
+            adapters::telegram::runtime::bind,
+            service::runtime::{CheckedArchiveRuntime, StartupCancellation},
+        };
+
+        let fixture = Fixture::new();
+        let settings = fixture.archive_settings_with_routes(false, "3001");
+        let (menu_seen, menu_requests) = mpsc::channel();
+        let (poll_seen, polls) = mpsc::sync_channel(1);
+        let (reply_seen, replies) = mpsc::channel();
+        let (cancelled, lookup_dropped) = mpsc::channel::<()>();
+        let cancelled = Arc::new(Mutex::new(Some(cancelled)));
+        let menu_entered = Arc::new(tokio::sync::Notify::new());
+        let polled = Arc::new(AtomicBool::new(false));
+        let client = lookup_client(&settings);
+        let (mut client, _) = with_mock_send(client, move |request| {
+            let menu_seen = menu_seen.clone();
+            let poll_seen = poll_seen.clone();
+            let reply_seen = reply_seen.clone();
+            let menu_entered = menu_entered.clone();
+            let cancelled = cancelled.clone();
+            let polled = polled.clone();
+            async move {
+                let method = request.url().path().rsplit('/').next().unwrap().to_owned();
+                let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                match method.as_str() {
+                    "getChat" if body["chat_id"] == 3001 => Ok(async_response(
+                        200,
+                        r#"{"ok":true,"result":{"id":3001,"type":"private"}}"#,
+                    )),
+                    "getUpdates" if !polled.swap(true, Ordering::Relaxed) => {
+                        menu_entered.notified().await;
+                        let updates = if limited_method.is_none() {
+                            vec![update_body(1, ALICE, "start", false)]
+                        } else {
+                            Vec::new()
+                        };
+                        Ok(async_response(
+                            200,
+                            json!({ "ok": true, "result": updates }).to_string(),
+                        ))
+                    }
+                    "getUpdates" => {
+                        let offset = if limited_method.is_none() { 2 } else { 0 };
+                        assert_eq!(body["offset"], offset);
+                        poll_seen.try_send(()).unwrap();
+                        std::future::pending().await
+                    }
+                    "sendMessage" => {
+                        if body["chat_id"] == 2001 {
+                            assert_eq!(body["text"], "Surveillance controls");
+                            assert!(body["reply_markup"]["inline_keyboard"].is_array());
+                            reply_seen.send(()).unwrap();
+                        } else {
+                            assert_eq!(body["chat_id"], 3001);
+                        }
+                        Ok(async_response(
+                            200,
+                            json!({"ok": true, "result": {
+                                "message_id": 46, "chat": {"id": body["chat_id"]}
+                            }})
+                            .to_string(),
+                        ))
+                    }
+                    "getChat" | "setMyCommands" => {
+                        menu_seen.send(method.clone()).unwrap();
+                        if limited_method == Some(method.as_str()) {
+                            menu_entered.notify_one();
+                            Ok(async_response(
+                                429,
+                                r#"{"ok":false,"error_code":429,"parameters":{"retry_after":60}}"#,
+                            ))
+                        } else if limited_method.is_none() {
+                            let _lookup_guard = cancelled.lock().unwrap().take().unwrap();
+                            menu_entered.notify_one();
+                            std::future::pending().await
+                        } else {
+                            assert_eq!(body, json!({ "chat_id": 2001 }));
+                            Ok(async_response(
+                                200,
+                                r#"{"ok":true,"result":{"id":2001,"type":"private"}}"#,
+                            ))
+                        }
+                    }
+                    _ => panic!("unexpected Telegram request"),
+                }
+            }
+        });
+        let checked = super::runtime::checked(&settings);
+        // The lookup's five-second deadline starts after runtime launch begins.
+        let earliest_lookup_deadline = Instant::now() + Duration::from_secs(5);
+        let runtime = CheckedArchiveRuntime::start_composed(
+            settings,
+            checked,
+            StartupCancellation::default(),
+            (),
+            |_, _, _| panic!("the disarmed runtime must not open capture"),
+            move |_, control, store| {
+                use_storage_policy(&mut client, store);
+                bind(control, client, store)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(menu_requests.recv_timeout(WAIT).unwrap(), "getChat");
+        if limited_method == Some("setMyCommands") {
+            assert_eq!(menu_requests.recv_timeout(WAIT).unwrap(), "setMyCommands");
+        }
+        polls.recv_timeout(WAIT).unwrap();
+        assert!(!runtime.control().is_shutting_down());
+        if limited_method.is_none() {
+            replies.recv_timeout(WAIT).unwrap();
+            assert_eq!(lookup_dropped.try_recv(), Err(mpsc::TryRecvError::Empty));
+            let started = Instant::now();
+            runtime.shutdown().unwrap();
+            assert!(started.elapsed() < WAIT);
+            assert!(Instant::now() < earliest_lookup_deadline);
+            assert_eq!(
+                lookup_dropped.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected),
+            );
+        } else {
+            runtime.shutdown().unwrap();
+        }
+        assert!(menu_requests.try_recv().is_err());
+    }
+
     #[derive(Default)]
     struct Poller {
         updates: Vec<Update>,

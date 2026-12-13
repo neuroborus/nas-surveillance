@@ -848,30 +848,30 @@ and blocks the route until a fresh service instance.
 
 ### Telegram control input
 
-`adapters::telegram::control` maps eight slash commands and fixed buttons to typed actions.
-Slash commands require a full leading entity and any suffix must match the
-trusted username. The callback chat comes from the accessible message. The
-adapter binds the sender and actual private chat to exact-pair policy. Arm,
-disarm and status use typed tickets. Events use recent history. Snapshot and
-clip request manual capture. Start shows the keyboard and help lists commands.
+`adapters::telegram::control` maps eight slash commands and buttons to typed actions.
+Slash commands require a full leading entity and any suffix must match the trusted
+username. Callbacks take the chat from the accessible message. Both bind sender and
+private chat to exact-pair policy. Arm, disarm and status use typed tickets.
+Events lists history. Snapshot and clip request capture. Start opens the keyboard and help lists commands.
 
-The polling lane owns `PollSession`. Each poll waits up to five seconds with
-a ten-second HTTP deadline. The ordered cursor advances on skip, permanent
-refusal or acceptance. Backpressure retains the current item and pre-dispatch
-interruption retries at the same offset with capped backoff. Rate limits use
-the full delay. Oversize lowers the batch limit. Oversize at limit one,
-invalid responses and terminal errors stop polling. A higher offset confirms
-earlier IDs. Restart can receive unconfirmed updates. Acknowledgements,
-replies, manual handoff and notices run independently, release the shared
-binding before HTTP and cancel pending requests on shutdown.
+`PollSession` waits up to five seconds per poll, with a ten-second HTTP deadline.
+Skip, permanent refusal or acceptance advances the cursor. Backpressure retains the
+item. Pre-dispatch interruption retries at the same offset with capped backoff. Rate
+limits use the full delay. Oversize reduces batch size and stops polling at limit one.
+Invalid or terminal responses stop polling. Higher offsets confirm earlier IDs.
+Restart can replay unconfirmed updates. Independent acknowledgement, reply, manual
+handoff and notice lanes release the binding before HTTP and cancel on shutdown.
 
-The adapter reserves one of 32 requester slots before dispatch. Busy ingress
-retains the offset and leaves the slot free. Legacy disconnected ingress
-consumes the update as a refusal. Outbound handoff scans ready tickets
-independently of polling, so a pending clip does not delay a ready status
-reply. Recent history holds its slot through the last page. Pages carry up to
-100 rows in total and split on row boundaries within the 4,096-character text
-limit.
+After local binding, advisory menu setup runs alongside polling. For each distinct
+positive control chat ID, `getChat` must return the exact ID and private type before
+`setMyCommands` registers the catalog in that chat's scope. Each request has five seconds.
+A rate limit ends the pass. Shutdown cancels and joins it. Delivery proofs stay separate.
+
+Dispatch reserves one of 32 requester slots. Busy ingress frees the slot and
+retains the offset. Legacy disconnected ingress consumes the update as a refusal.
+Outbound handoff scans ready tickets independently so a pending clip cannot delay a
+ready status reply. History holds its slot through the last page, splitting up to 100
+rows on row boundaries within the 4,096-character text limit.
 
 The coordinator checks authorization before executing queued commands. An
 authorized intent write already underway settles normally and a successful

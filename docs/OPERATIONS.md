@@ -91,6 +91,15 @@ active manual work. Status and new manual captures remain available while
 disarmed. Use controlled synthetic scenes and sound for testing, and keep real
 deployment settings and identifiers private. [Telegram setup](../README.md#telegram-setup)
 
+On each hosted startup, advisory setup verifies each distinct configured control
+chat with `getChat` and registers commands in that private chat's scope while
+polling continues. Lookup and registration each have a five-second deadline.
+A rate limit ends the pass for that startup. During authorized live acceptance,
+use [getMyCommands](https://core.telegram.org/bots/api#getmycommands) with
+`scope.type = "chat"` and the verified private control chat ID. Confirm all eight
+catalog entries in that chat's Telegram menu and exercise authorized `/start`
+and `/help`. Keep the token, chat IDs and raw responses out of the acceptance record.
+
 ### Compose and scratch
 
 The example uses a synthetic project and private env file. Set

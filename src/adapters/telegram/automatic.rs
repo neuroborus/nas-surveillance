@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{BotClient, Error, Failure, VideoOptions, delivery_chat};
+use super::{BotClient, Error, Failure, VideoOptions, private_chat_id};
 use crate::{
     delivery::{
         CheckedDeliveryAdapter, DeliveryAdapter, DeliveryNotice, Dispatch, NoticeKind,
@@ -174,7 +174,7 @@ impl BotClient {
         text: &str,
         operation: &Operation,
     ) -> Result<super::Receipt, Error> {
-        let chat = delivery_chat(route).ok_or(Error::NotStarted)?;
+        let chat = private_chat_id(route).ok_or(Error::NotStarted)?;
         if !self.verification.is_bound(route, operation) {
             return Err(Error::NotStarted);
         }
