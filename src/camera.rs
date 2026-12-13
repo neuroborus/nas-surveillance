@@ -2287,12 +2287,15 @@ impl<'a> Attempt<'a> {
         } else {
             format!("PTS-{}", self.clock_origin(rate)?)
         };
-        let filters = format!(
+        let mut filters = format!(
             "asettb=1/{rate},asetpts='{time}',ashowinfo@ingress,\
              aresample={rate}:async={}:min_comp=0.002:min_hard_comp=3600:comp_duration=1:max_soft_comp=0.01,\
              asetnsamples=n={AAC_SAMPLES}:p=0,asettb=1/{rate},asetpts=N+STARTPTS,ashowinfo@pcm",
             rate / 100
         );
+        if config.gain_db != 0 {
+            filters.push_str(&format!(",volume={}dB", config.gain_db));
+        }
         command.args([
             "-map",
             "0:a:0",
@@ -4068,6 +4071,7 @@ pub(crate) mod tests {
                     device: "/unused".into(),
                     sample_rate_hz: 16_000,
                     bitrate_kbps: 64,
+                    gain_db: 0,
                 }),
                 synthetic: Some(SyntheticInput::default()),
                 timeout: video.timeout,

@@ -205,6 +205,8 @@ pub struct AudioSettings {
     pub device: String,
     pub sample_rate_hz: u32,
     pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub gain_db: i32,
 }
 
 fn audio_enabled() -> bool {
@@ -413,6 +415,9 @@ impl RawSettings {
             || !(16..=128).contains(&audio.bitrate_kbps)
         {
             return Err(ConfigError::Invalid("audio mode"));
+        }
+        if !(-24..=24).contains(&audio.gain_db) {
+            return Err(ConfigError::Invalid("audio gain"));
         }
 
         validate_recording(&self.recording, audio)?;
@@ -651,6 +656,24 @@ mod tests {
                 Settings::parse(&authorized_example().replace(old, new)).is_err(),
                 "{new}"
             );
+        }
+    }
+
+    #[test]
+    fn config_audio_gain_defaults_to_zero_and_validates_signed_bounds() {
+        let input = authorized_example();
+        let omitted = input.replace("gain_db = 0", "");
+        assert_eq!(Settings::parse(&omitted).unwrap().audio().gain_db, 0);
+        for gain in [-24, 0, 24] {
+            let input = input.replace("gain_db = 0", &format!("gain_db = {gain}"));
+            assert_eq!(Settings::parse(&input).unwrap().audio().gain_db, gain);
+        }
+        for gain in [-25, 25] {
+            let input = input.replace("gain_db = 0", &format!("gain_db = {gain}"));
+            assert!(matches!(
+                Settings::parse(&input),
+                Err(ConfigError::Invalid("audio gain"))
+            ));
         }
     }
 

@@ -58,10 +58,10 @@ video and audio, `-readrate_initial_burst`, libx264 and native AAC, H.264 and AA
 decoding, MPEG-TS and ADTS, seekable `fd` and `subfile`, and raw grayscale and
 PCM output. The preview workspace needs `O_TMPFILE`. The workspace gate ignores media cases.
 
-The gate runs the camera timestamp and service groups before capture and
-recording, with hosted manual cases in their own serial group. Automatic
-delivery covers prepared-v9, canonical, mixed and shared-workspace cases.
-Dedicated groups run the held-export verifier, driver fixtures and executable signals.
+Camera timestamp and service groups precede capture and recording. Hosted manual
+cases run serially. Automatic delivery covers prepared-v9, canonical, mixed and
+shared-workspace cases. Separate groups cover held exports, drivers and signals.
+Final integrated media compares decoded tone levels for omitted, zero and −6 dB gain.
 The verifier uses typed PCM chunks for Rust 1.100.1. Generated absolute timestamps drive the production V4L2 gate without
 devices. The cases cover startup rejection of zero, missing and implausible
 timestamps, jitter and dropped-frame gaps, the three-period cap at 30 and

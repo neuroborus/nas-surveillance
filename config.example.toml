@@ -16,6 +16,7 @@ enabled = true
 device = "hw:CARD=Camera,DEV=0"
 sample_rate_hz = 16000
 bitrate_kbps = 64 # mono AAC-LC
+gain_db = 0 # optional whole dB, -24 through +24, applied before AAC
 
 [detection]
 width = 320

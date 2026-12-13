@@ -250,6 +250,51 @@ fn audio(units: &[&Unit], rate: u32) -> Vec<(f64, f64)> {
 
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
+fn synthetic_microphone_gain_changes_decoded_levels_and_defaults_to_zero() {
+    let level = |gain_setting| {
+        let settings = settings(&[("gain_db = 0", gain_setting)]);
+        let mut capture = Capture::new(&settings);
+        let mut session = capture.start_synthetic(SyntheticInput::default()).unwrap();
+        let mut units = Vec::new();
+        wait_for(&session, seconds(8.0), || {
+            units.extend(
+                take(&session)
+                    .into_iter()
+                    .filter(|unit| matches!(unit.info.codec, Codec::AacLc { .. })),
+            );
+            units
+                .last()
+                .is_some_and(|unit| unit.info.timing.presentation_ns >= 2_250_000_000)
+        });
+        session.stop().unwrap();
+
+        let units: Vec<_> = units.iter().collect();
+        let envelope = audio(&units, settings.audio().sample_rate_hz);
+        // Measure the stable center of the generated tone away from AAC
+        // priming and the edges of the marker.
+        let peaks: Vec<_> = envelope
+            .into_iter()
+            .filter_map(|(time, peak)| (2.05..2.19).contains(&time).then_some(peak))
+            .collect();
+        assert!(peaks.len() >= 20, "{peaks:?}");
+        peaks.iter().sum::<f64>() / peaks.len() as f64
+    };
+
+    let omitted = level("");
+    let zero = level("gain_db = 0");
+    let attenuated = level("gain_db = -6");
+    assert!((0.6..0.8).contains(&(omitted / 32768.0)), "{omitted}");
+    let default_change_db = 20.0 * (zero / omitted).log10();
+    assert!(default_change_db.abs() < 0.5, "{default_change_db} dB");
+    let configured_change_db = 20.0 * (attenuated / zero).log10();
+    assert!(
+        (configured_change_db + 6.0).abs() < 1.0,
+        "{configured_change_db} dB"
+    );
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
 fn synthetic_av_decodes_on_one_timeline() {
     let settings = settings(&[
         ("encoder = \"auto\"", "encoder = \"software\""),

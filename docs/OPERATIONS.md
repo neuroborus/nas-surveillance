@@ -78,6 +78,9 @@ contention or unexpected grants. Observe device opens and eventual release.
 With audio enabled, the microphone feeds the armed pre-event buffer and
 recordings. While disarmed, only an explicitly authorized manual video clip
 opens the microphone, and capture releases it when the clip is taken.
+The optional `audio.gain_db` accepts whole dB from −24 to +24. Omission and
+zero both use the original capture filter chain. The observed ALSA Mic level
+was +48 dB out of +50 dB. Keep production digital gain at zero.
 Telegram sends previews, recordings and requested media outside the NAS to
 the configured recipients.
 

@@ -626,10 +626,10 @@ A separate ALSA worker encodes mono AAC-LC and delivers individual ADTS access
 units. The workers project source timestamps onto one host monotonic epoch.
 Camera samples carry video timestamps and respect the detector's minimum
 spacing across reopens. Audio uses bounded soft resampling and retains late
-starts. The handoff includes each source generation, presentation and decode
-times, playable span and codec parameters. AAC metadata accounts for encoder
-priming and final padding. Recording can order the streams by timestamps and
-use the metadata when it remuxes them.
+starts. Optional gain adjusts shared PCM once before AAC encoding. The handoff
+includes each source generation, presentation and decode times, playable span
+and codec parameters. Recording uses timestamps and AAC priming and padding
+metadata when remuxing the streams.
 
 Status and coalesced events expose source loss, timeouts, degradation,
 fallback, recovery and retry exhaustion. Each outage allows three deadline-
