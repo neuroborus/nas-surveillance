@@ -376,21 +376,21 @@ const ACCOUNTING_SCHEMA: &[&str] = &[
     ) STRICT;
     CREATE INDEX event_parts_by_incident ON event_parts(incident_id, id);
 ",
-    include_str!("../src/storage/media.sql"),
-    include_str!("../src/storage/media_accounting.sql"),
+    include_str!("../src/storage/migrations/media.sql"),
+    include_str!("../src/storage/migrations/media_accounting.sql"),
 ];
-const RETENTION_SCHEMA: &str = include_str!("../src/storage/media_retention.sql");
-const READINESS_SCHEMA: &str = include_str!("../src/storage/delivery_readiness.sql");
-const CHECKPOINT_SCHEMA: &str = include_str!("../src/storage/delivery_checkpoints.sql");
+const RETENTION_SCHEMA: &str = include_str!("../src/storage/migrations/media_retention.sql");
+const READINESS_SCHEMA: &str = include_str!("../src/storage/migrations/delivery_readiness.sql");
+const CHECKPOINT_SCHEMA: &str = include_str!("../src/storage/migrations/delivery_checkpoints.sql");
 const V11_EXTENSIONS: &[&str] = &[
     RETENTION_SCHEMA,
     READINESS_SCHEMA,
     CHECKPOINT_SCHEMA,
-    include_str!("../src/storage/delivery_scheduler.sql"),
-    include_str!("../src/storage/recording_grants.sql"),
-    include_str!("../src/storage/recording_handoff.sql"),
-    include_str!("../src/storage/owned_previews.sql"),
-    include_str!("../src/storage/recording_rollover.sql"),
+    include_str!("../src/storage/migrations/delivery_scheduler.sql"),
+    include_str!("../src/storage/migrations/recording_grants.sql"),
+    include_str!("../src/storage/migrations/recording_handoff.sql"),
+    include_str!("../src/storage/migrations/owned_previews.sql"),
+    include_str!("../src/storage/migrations/recording_rollover.sql"),
 ];
 
 fn historical_storage(f: &Fixture, version: u32, extensions: &[&str]) -> Connection {

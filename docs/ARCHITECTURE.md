@@ -260,12 +260,12 @@ outside the UGOS factory SSD. Target acceptance verifies placement and access.
 
 The adapter uses system SQLite 3.37+ through rusqlite for strict tables.
 Foreign keys enforce part ownership. Full synchronous commits protect intent.
-Storage checks application ID, version and canonical schema before migrating.
-One transaction extends accounting v3 through retention v4, readiness v5,
-delivery checkpoints v6, scheduler v7, grants v8, handoff v9, owned previews
-v10, rollover v11 and live-preview metadata v12. Legacy requests keep closure
-timing and a null capture generation. Invalid schemas or intent yield typed
-startup errors. Fresh state starts disarmed. Lock waits cap at 100 ms.
+Storage validates application ID, version and canonical schema before migration.
+One transaction applies pending SQL from inline v1 and `src/storage/migrations/`.
+The files cover media v2, accounting v3, retention v4, readiness v5, checkpoints v6,
+scheduler v7, grants v8, handoff v9, owned previews v10, rollover v11 and live preview v12.
+Legacy requests keep closure timing and a null capture generation. Invalid schemas or
+intent yield typed startup errors. Fresh state starts disarmed. Lock waits cap at 100 ms.
 
 The service restores intent before acquisition. Its storage worker reports
 commits with the original write identifier. Rejection leaves the previous

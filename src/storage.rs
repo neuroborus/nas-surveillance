@@ -64,17 +64,17 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
     CREATE INDEX event_parts_by_incident ON event_parts(incident_id, id);
 ",
-    include_str!("storage/media.sql"),
-    include_str!("storage/media_accounting.sql"),
-    include_str!("storage/media_retention.sql"),
-    include_str!("storage/delivery_readiness.sql"),
-    include_str!("storage/delivery_checkpoints.sql"),
-    include_str!("storage/delivery_scheduler.sql"),
-    include_str!("storage/recording_grants.sql"),
-    include_str!("storage/recording_handoff.sql"),
-    include_str!("storage/owned_previews.sql"),
-    include_str!("storage/recording_rollover.sql"),
-    include_str!("storage/live_preview.sql"),
+    include_str!("storage/migrations/media.sql"),
+    include_str!("storage/migrations/media_accounting.sql"),
+    include_str!("storage/migrations/media_retention.sql"),
+    include_str!("storage/migrations/delivery_readiness.sql"),
+    include_str!("storage/migrations/delivery_checkpoints.sql"),
+    include_str!("storage/migrations/delivery_scheduler.sql"),
+    include_str!("storage/migrations/recording_grants.sql"),
+    include_str!("storage/migrations/recording_handoff.sql"),
+    include_str!("storage/migrations/owned_previews.sql"),
+    include_str!("storage/migrations/recording_rollover.sql"),
+    include_str!("storage/migrations/live_preview.sql"),
 ];
 
 #[cfg(test)]

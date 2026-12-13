@@ -20,7 +20,8 @@ point thin and put lifecycle decisions in the library.
 | `src/config.rs`, `src/diagnostics.rs` | Validated configuration, safe secrets boundary and health reporting |
 | `src/camera.rs`, `src/encoding.rs` | Device acquisition and codec/muxer boundaries |
 | `src/detection.rs`, `src/buffer.rs`, `src/recording.rs`, `src/recording/` | Deterministic visual rules, bounded history, local recording and incident staging |
-| `src/storage.rs` | App-owned paths, durable state, metadata, retention and storage safeguards |
+| `src/storage.rs`, `src/storage/` | App-owned paths, durable state, metadata, retention and storage safeguards |
+| `src/storage/migrations/` | SQLite migration SQL for v2 onward |
 | `src/telegram.rs`, `src/delivery.rs` | Telegram adapter and independent durable outbound jobs. Keep typed interface contracts at their core owner. |
 | `tests/`, `tests/fixtures/` | Cross-module tests and synthetic or generated fixtures |
 | `Dockerfile`, `docker-compose.yml` | Reproducible image and isolated NAS deployment |
