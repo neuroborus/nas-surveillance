@@ -422,10 +422,10 @@ persist a reason and a pending notice and release the affected preview hold.
 If the configured attempt limit falls, startup closes jobs that already used
 the revised budget. Legacy spool sends remain outside automatic recovery.
 
-`src/delivery/adapter.rs` owns the adapter traits, checked forwarding, and
-part, payload and notice contracts. Checkpoint handles retain their leases.
-The scheduler's `operation` module owns deadlines, cancellation, wakeups and
-shutdown grace. Concrete adapters own playable segmentation and network I/O.
+`src/delivery/adapter.rs` owns adapter contracts and checked forwarding. The
+scheduler’s `operation` owns deadlines, cancellation, wakeups and shutdown grace.
+Its `worker` owns context, notices, checkpoints and settlement. Checkpoint handles
+retain leases. Concrete adapters own playable segmentation and network I/O.
 [Reviewed delivery policy](product/REQUIREMENTS.md#automatic-delivery-after-uncertain-acceptance)
 
 ### Bounded automatic delivery
