@@ -1,17 +1,19 @@
 use super::{
-    Dispatch, PartDescription, PayloadError, SendOutcome, SourceReader, SourceSpan, TransferPartId,
+    CheckedDeliveryAdapter, DeliveryAdapter, DeliveryNotice, NoticeOutcome, PartDescription,
+    PartRequest, PreparedReader, SendOutcome,
+    adapter::{Checked, fingerprint},
 };
 use crate::{
     orchestrator::RouteId,
     service::{Control, runtime::RuntimeError},
     storage::{
-        AdmissionPass, DeliverySelection, FileCandidate, IncidentId, LOCK_WAIT, Maintenance,
-        MediaError, MediaJobId, MediaProducer, MediaStorage, PendingSource, StorageError,
-        TransferLane, TransferReservation, TransferSpool,
+        AdmissionPass, DeliverySelection, FileCandidate, LOCK_WAIT, Maintenance, MediaError,
+        MediaJobId, MediaProducer, MediaStorage, PendingSource, StorageError, TransferLane,
+        TransferReservation,
     },
 };
 use std::{
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Seek},
     ops::{Deref, DerefMut},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak,
@@ -28,263 +30,11 @@ const SETTLE_RETRY: Duration = Duration::from_millis(20);
 const WATCH_POLL: Duration = Duration::from_millis(20);
 const SHUTDOWN_SETTLEMENT_GRACE: Duration = Duration::from_secs(1);
 
-pub struct PreparedPart<P> {
-    pub source: SourceSpan,
-    pub last: bool,
-    pub payload: P,
-}
-
-/// Describe the next ordinal using the previous committed span, or prepare
-/// the same part described by a sealed manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartRequest {
-    Describe {
-        ordinal: u64,
-        previous: Option<SourceSpan>,
-    },
-    Regenerate {
-        part: TransferPartId,
-        expected: PartDescription,
-    },
-}
-
-/// An exclusively owned immutable payload. Each I/O call must use the
-/// supplied operation to bound blocking and observe cancellation.
-pub trait PayloadIo {
-    fn read(&mut self, buf: &mut [u8], operation: &Operation) -> io::Result<usize>;
-    fn seek(&mut self, position: SeekFrom, operation: &Operation) -> io::Result<u64>;
-}
-
-pub struct PreparedReader<P> {
-    payload: P,
-    operation: Arc<Operation>,
-}
-
-impl<P> Dispatch<PreparedReader<P>> {
-    /// Access the adapter's immutable payload metadata during dispatch.
-    pub fn prepared_payload(&self) -> &P {
-        &self.payload.get_ref().payload
-    }
-
-    /// Bind the reader for its sole dispatch. The caller cancels this
-    /// operation when the exchange stops and joins the borrowed reader.
-    pub(crate) fn bind_send_reader(&mut self, operation: Arc<Operation>) {
-        self.payload.get_mut().operation = operation;
-    }
-}
-
-impl<P: PayloadIo> Read for PreparedReader<P> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.operation.check()?;
-        self.payload.read(buf, &self.operation)
-    }
-}
-
-impl<P: PayloadIo> Seek for PreparedReader<P> {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.operation.check()?;
-        self.payload.seek(position, &self.operation)
-    }
-}
-
-/// The scheduler owns the source and dispatch handles. Each call must stop
-/// all its work before returning. Use the operation deadline and cancellation
-/// for I/O and waits, including waits that do not touch the bounded readers.
-/// Check cancellation immediately before each external request. The check
-/// includes media expiry for automatic media sends.
-pub trait DeliveryAdapter: Send + Sync + 'static {
-    /// An exclusively owned immutable reader. Keep at most one prepared
-    /// payload per call, within the supplied byte ceiling.
-    type Payload: PayloadIo;
-
-    /// Consult local verification state when selecting work and retry times.
-    fn route_verified(&self, _route: RouteId) -> bool {
-        true
-    }
-
-    /// Bind any adapter-specific route verification before opening a source
-    /// or sending a notice. Storage independently enforces the allowlist.
-    /// Media admission calls this under the storage lock, so it must only
-    /// inspect and bind local verification state.
-    fn bind_route(&self, _route: RouteId, _operation: &Arc<Operation>) -> bool {
-        true
-    }
-
-    /// Check the proof bound to this attempt. An on-time receipt may be
-    /// settled after the attempt deadline while its route proof is current.
-    fn route_bound(&self, _route: RouteId, _operation: &Operation) -> bool {
-        true
-    }
-
-    fn prepare(
-        &self,
-        source: SourceReader<'_>,
-        request: PartRequest,
-        video_max_bytes: u64,
-        operation: &Operation,
-    ) -> Result<PreparedPart<Self::Payload>, PayloadError>;
-
-    /// The checked spool used for admission before a durable preparation attempt.
-    fn shared_transfer_spool(&self) -> Option<&TransferSpool> {
-        None
-    }
-
-    /// Check whether the exact leased source already satisfies the send contract.
-    fn prepare_direct(
-        &self,
-        _source: SourceReader<'_>,
-        _request: PartRequest,
-        _video_max_bytes: u64,
-    ) -> Option<PreparedPart<Self::Payload>> {
-        None
-    }
-
-    /// Prepare one part using the reservation held by the delivery worker.
-    fn prepare_reserved(
-        &self,
-        source: SourceReader<'_>,
-        request: PartRequest,
-        video_max_bytes: u64,
-        operation: &Operation,
-        _reservation: &TransferReservation,
-    ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
-        self.prepare(source, request, video_max_bytes, operation)
-    }
-
-    /// Return `SendOutcome::NotStarted` when cancellation stopped the operation
-    /// before it started an outbound request for the part.
-    fn send(
-        &self,
-        dispatch: &mut Dispatch<PreparedReader<Self::Payload>>,
-        operation: &Operation,
-    ) -> SendOutcome;
-
-    fn notify(&self, notice: DeliveryNotice, operation: &Operation) -> NoticeOutcome;
-}
-
-/// Explicit local verification required by the checked archive runtime.
-/// These methods run under the store mutex and must use bounded local state.
-pub trait CheckedDeliveryAdapter: DeliveryAdapter {
-    fn verify_route(&self, route: RouteId) -> bool;
-    fn bind_attempt(&self, route: RouteId, operation: &Arc<Operation>) -> bool;
-    fn verify_attempt(&self, route: RouteId, operation: &Operation) -> bool;
-}
-
-pub(crate) struct Checked<A>(A);
-
-impl<A: CheckedDeliveryAdapter> DeliveryAdapter for Checked<A> {
-    type Payload = A::Payload;
-
-    fn route_verified(&self, route: RouteId) -> bool {
-        self.0.verify_route(route)
-    }
-
-    fn bind_route(&self, route: RouteId, operation: &Arc<Operation>) -> bool {
-        self.0.bind_attempt(route, operation)
-    }
-
-    fn route_bound(&self, route: RouteId, operation: &Operation) -> bool {
-        self.0.verify_attempt(route, operation)
-    }
-
-    fn prepare(
-        &self,
-        source: SourceReader<'_>,
-        request: PartRequest,
-        video_max_bytes: u64,
-        operation: &Operation,
-    ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
-        self.0.prepare(source, request, video_max_bytes, operation)
-    }
-
-    fn shared_transfer_spool(&self) -> Option<&TransferSpool> {
-        self.0.shared_transfer_spool()
-    }
-
-    fn prepare_direct(
-        &self,
-        source: SourceReader<'_>,
-        request: PartRequest,
-        video_max_bytes: u64,
-    ) -> Option<PreparedPart<Self::Payload>> {
-        self.0.prepare_direct(source, request, video_max_bytes)
-    }
-
-    fn prepare_reserved(
-        &self,
-        source: SourceReader<'_>,
-        request: PartRequest,
-        video_max_bytes: u64,
-        operation: &Operation,
-        reservation: &TransferReservation,
-    ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
-        self.0
-            .prepare_reserved(source, request, video_max_bytes, operation, reservation)
-    }
-
-    fn send(
-        &self,
-        dispatch: &mut Dispatch<PreparedReader<Self::Payload>>,
-        operation: &Operation,
-    ) -> SendOutcome {
-        self.0.send(dispatch, operation)
-    }
-
-    fn notify(&self, notice: DeliveryNotice, operation: &Operation) -> NoticeOutcome {
-        self.0.notify(notice, operation)
-    }
-}
-
 impl<A: CheckedDeliveryAdapter> DeliveryLoop<Checked<A>> {
     pub(crate) fn checked(storage: SharedStorage, adapter: A) -> Result<Self, MediaError> {
         // Checked startup replay restores the notice retry before dispatch.
         Self::attach_adapter(storage, Checked(adapter), MediaStorage::delivery_now, false)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeliveryNotice {
-    pub route: RouteId,
-    pub kind: NoticeKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoticeKind {
-    Job {
-        job: MediaJobId,
-        failure: Option<super::DeliveryFailure>,
-        possible_duplicate: bool,
-    },
-    Preview {
-        incident: IncidentId,
-        failure: PreviewFailure,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreviewFailure {
-    ProducerFailed,
-    Unrecoverable,
-    Revoked,
-}
-
-impl PreviewFailure {
-    pub(crate) fn storage_reason(self) -> &'static str {
-        match self {
-            Self::ProducerFailed => "producer_failed",
-            Self::Unrecoverable => "unrecoverable",
-            Self::Revoked => "revoked",
-        }
-    }
-}
-
-pub enum NoticeOutcome {
-    Delivered,
-    /// The request may have been accepted. Settle without replay.
-    Ambiguous,
-    /// The request did not start or was rejected without acceptance.
-    Retry,
-    RateLimited(Duration),
 }
 
 /// An absolute monotonic deadline shared by preparation and send. Adapters
@@ -1344,8 +1094,7 @@ impl<A: DeliveryAdapter> DeliveryWorker<'_, A> {
                 payload: prepared.payload,
                 operation: Arc::clone(operation),
             };
-            let (bytes, sha256) =
-                super::fingerprint(&mut reader, max, operation.deadline()).ok()?;
+            let (bytes, sha256) = fingerprint(&mut reader, max, operation.deadline()).ok()?;
             let description = PartDescription {
                 source: prepared.source,
                 bytes,
