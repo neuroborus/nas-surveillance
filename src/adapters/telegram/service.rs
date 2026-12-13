@@ -33,7 +33,7 @@ use crate::{
 };
 
 use super::{
-    BotClient, Error, Failure, InlineButton, Receipt,
+    BotClient, Error, Failure, InlineButton, MAX_HTML_TEXT_BYTES, Receipt,
     control::{
         Acknowledgement, Action, COMMANDS, Dispatch, PollSession, PollSource, Step, buttons,
     },
@@ -43,7 +43,6 @@ use super::{
 
 pub const REQUESTER_CAPACITY: usize = 32;
 pub const ACKNOWLEDGEMENT_CAPACITY: usize = 32;
-const MAX_TEXT: usize = 4096;
 
 pub struct Text {
     pub destination: RouteId,
@@ -54,7 +53,6 @@ pub struct Text {
 
 #[derive(Clone, Copy)]
 enum TextStyle {
-    Plain,
     Html,
     Menu,
 }
@@ -84,14 +82,7 @@ impl Text {
         let keyboard = self.keyboard();
         let row = keyboard.as_ref().map(|buttons| buttons.as_slice());
         let rows = row.as_slice();
-        match self.style {
-            TextStyle::Plain => client.send_message_cancellable(chat, &self.text, rows, &operation),
-            // Count the complete HTML source against a conservative byte budget.
-            _ if self.text.is_empty() || self.text.len() > MAX_TEXT => {
-                Err(Error::Terminal(Failure::RequestSetup))
-            }
-            _ => client.send_html_message(chat, &self.text, rows, &operation),
-        }
+        client.send_html_message(chat, &self.text, rows, &operation)
     }
 
     fn for_requester(
@@ -322,13 +313,7 @@ impl Binding {
                 if !self.control.is_shutting_down()
                     && self.control.authorize_requester(requester).is_ok()
                 {
-                    return Text::for_requester(
-                        &self.control,
-                        requester,
-                        notice.into(),
-                        TextStyle::Plain,
-                    )
-                    .map(Outbound::Text);
+                    return Pending::warning(notice).take(&self.control, requester);
                 }
             }
         }
@@ -353,14 +338,15 @@ impl Binding {
         };
         let text = match &handoff.notice {
             AutomaticNotice::Health(notice) => format!(
-                "{} ({} occurrences)",
-                notice_text(notice.notice),
+                "{} <b>{}</b> ({} occurrences)",
+                notice_icon(notice.notice),
+                escape_html(notice_text(notice.notice)),
                 notice.occurrences
             ),
             AutomaticNotice::Event(notice) => {
                 let ready = match notice.ready {
-                    EventMediaKind::Preview => "Event preview ready",
-                    EventMediaKind::Recording => "Event recording finalized",
+                    EventMediaKind::Preview => "🎬 <b>Event preview ready</b>",
+                    EventMediaKind::Recording => "✅ <b>Event recording finalized</b>",
                 };
                 let event = notice.event.incident;
                 let identity = utc_timestamp(event.triggered_at_ms).map_or_else(
@@ -368,7 +354,8 @@ impl Binding {
                     |timestamp| format!("Event {} at {timestamp}", event.id.get()),
                 );
                 format!(
-                    "{ready}\n{identity} | duration {}",
+                    "{ready}\n{} | duration {}",
+                    escape_html(&identity),
                     event_duration(&notice.event)
                 )
             }
@@ -376,7 +363,7 @@ impl Binding {
         Some(Text {
             destination,
             text,
-            style: TextStyle::Plain,
+            style: TextStyle::Html,
             origin: TextOrigin::Automatic(scope, handoff),
         })
     }
@@ -403,7 +390,7 @@ impl Text {
                 let result = if scope.route == destination
                     && client.verification.bind_notice(&scope, &operation)
                 {
-                    client.send_automatic_text(scope.route, &text, &operation)
+                    client.send_automatic_html(scope.route, &text, &operation)
                 } else {
                     Err(Error::NotStarted)
                 };
@@ -619,7 +606,7 @@ fn event_reply(reply: Result<EventReply, EventError>) -> Pending {
             for event in events {
                 let row = event_row(&event);
                 // Rows contain only bounded fields and complete markup.
-                if page.len() + 1 + row.len() > MAX_TEXT {
+                if page.len() + 1 + row.len() > MAX_HTML_TEXT_BYTES {
                     pages.push_back(std::mem::replace(&mut page, heading.to_owned()));
                 }
                 page.push('\n');
@@ -784,6 +771,17 @@ fn event_row(event: &EventSummary) -> String {
         ),
         event_duration(event),
     )
+}
+
+fn notice_icon(notice: Notice) -> &'static str {
+    match notice {
+        Notice::Started | Notice::ShuttingDown | Notice::Stopped => "ℹ️",
+        Notice::MediaRecovered
+        | Notice::RecordingWriteRecovered
+        | Notice::TrackRecovered(_)
+        | Notice::PublicationRecovered => "✅",
+        _ => "⚠️",
+    }
 }
 
 fn notice_text(notice: Notice) -> &'static str {

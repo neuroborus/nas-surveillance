@@ -192,9 +192,13 @@ impl Route {
                 !route.authorized() || lease.is_cancelled()
             });
             let stream = match media.kind {
-                ManualKind::Snapshot => StreamMedia::Photo,
-                ManualKind::Clip => StreamMedia::Video(VideoOptions {
-                    caption: (media.audio == ManualAudio::Degraded).then_some("Audio is degraded."),
+                ManualKind::Snapshot => StreamMedia::Photo(Some("📸 <b>Snapshot</b>")),
+                ManualKind::Clip => StreamMedia::HtmlVideo(VideoOptions {
+                    caption: Some(if media.audio == ManualAudio::Degraded {
+                        "🎥 <b>Video clip</b>\n⚠️ <i>Audio is degraded.</i>"
+                    } else {
+                        "🎥 <b>Video clip</b>"
+                    }),
                     // The builder emits fragmented MP4. Let Telegram inspect it.
                     ..VideoOptions::default()
                 }),
@@ -213,7 +217,7 @@ impl Route {
                 return None;
             }
             match outcome {
-                DeliveryOutcome::Delivered => return Some("Manual capture delivered."),
+                DeliveryOutcome::Delivered => return None,
                 DeliveryOutcome::TerminalFailure => return Some("Manual delivery failed."),
                 DeliveryOutcome::Ambiguous => {
                     return Some("Manual delivery could not be confirmed.");
@@ -323,7 +327,7 @@ fn send(
     read_at: &(impl Fn(u64, &mut [u8]) -> io::Result<usize> + Sync),
     operation: &Operation,
 ) -> Result<Receipt, Error> {
-    let photo = matches!(stream, StreamMedia::Photo);
+    let photo = matches!(stream, StreamMedia::Photo(_));
     check_before_send(operation)?;
     let max_bytes = if photo {
         PHOTO_MAX_BYTES
@@ -731,7 +735,7 @@ mod tests {
                 send(
                     &client,
                     ChatId(2001),
-                    StreamMedia::Photo,
+                    StreamMedia::Photo(None),
                     1,
                     &read_at,
                     &operation

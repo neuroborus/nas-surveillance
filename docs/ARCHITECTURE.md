@@ -882,18 +882,18 @@ callback ID and requester pair. A full or disconnected queue drops the
 acknowledgement and increments the session's drop counter. Handoff discards
 acknowledgements for revoked requesters.
 
-Committed policy governs notice destinations and automatic media `Begin` and
-`Report`. The verified route list filters handoff. Health notices coalesce
-and rotate among eligible routes. The same scope must remain live through
+Notices and delivery outcomes use Telegram HTML. Committed policy governs notice
+destinations and automatic media `Begin` and `Report`. Verified routes filter handoff.
+Health notices coalesce and rotate. The same scope must remain live through
 dispatch and settlement. Expiry or revocation cancels stalled HTTP. Unstarted
 sends return for fresh selection. Possible acceptance ends the handoff.
 
 `Adapter::with_manual_delivery` adds one worker with one waiting slot. Busy
 handoff replies before taking custody. The worker uses the original pair and
 typed handle for `BeginDelivery` and `Report`, including for manual-only chats.
-`Adapter::send_text` checks the same pair throughout the outcome exchange.
-Owned sessions cancel in-flight lookups on route removal or delivery stop.
-The verifier revokes scopes after the scheduler settles shutdown receipts. [Hosted fixtures](TESTING.md#hosted-manual-delivery)
+Successful captures send one photo or video with an HTML caption that notes degraded audio when applicable.
+HTML captions include markup in a 1,024-byte budget. Error replies recheck the same requester pair.
+Owned sessions cancel lookups on route removal or delivery stop. Shutdown settles receipts before scope revocation. [Hosted fixtures](TESTING.md#hosted-manual-delivery)
 
 ## Hosted video preparation
 

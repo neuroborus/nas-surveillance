@@ -210,8 +210,10 @@ async fn captured_part(request: reqwest::Request) -> MediaPart {
     assert_eq!(body.len(), length);
     let prefix =
         format!("--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n");
-    let caption = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nAudio is degraded.\r\n"
+    let caption_prefix =
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n");
+    let parse_mode = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n"
     );
     let part = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
@@ -226,10 +228,24 @@ async fn captured_part(request: reqwest::Request) -> MediaPart {
             .unwrap(),
     );
     let body = &body[route_end + 2..];
-    let (degraded, body) = match body.strip_prefix(caption.as_bytes()) {
-        Some(body) => (true, body),
-        None => (false, body),
-    };
+    let body = body.strip_prefix(caption_prefix.as_bytes()).unwrap();
+    let caption_end = body.windows(2).position(|bytes| bytes == b"\r\n").unwrap();
+    let caption = std::str::from_utf8(&body[..caption_end]).unwrap();
+    assert!(caption.len() <= 1024);
+    let degraded = caption.ends_with("\n⚠️ <i>Audio is degraded.</i>");
+    match kind {
+        ManualKind::Snapshot => assert_eq!(caption, "📸 <b>Snapshot</b>"),
+        ManualKind::Clip if degraded => {
+            assert_eq!(
+                caption,
+                "🎥 <b>Video clip</b>\n⚠️ <i>Audio is degraded.</i>"
+            );
+        }
+        ManualKind::Clip => assert_eq!(caption, "🎥 <b>Video clip</b>"),
+    }
+    let body = body[caption_end + 2..]
+        .strip_prefix(parse_mode.as_bytes())
+        .unwrap();
     let payload = body
         .strip_prefix(part.as_bytes())
         .unwrap()
@@ -300,7 +316,7 @@ fn hosted_manual_media_decodes_commands_and_buttons() {
         let transport = Transport(service.control());
         let (sent, received) = mpsc::channel();
         let control = service.control();
-        let (client, calls) = mock_send(move |request| {
+        let (mut client, calls) = mock_send(move |request| {
             let sent = sent.clone();
             let control = Transport(control.clone());
             async move {
@@ -316,6 +332,7 @@ fn hosted_manual_media_decodes_commands_and_buttons() {
                 Ok(async_response(200, receipt))
             }
         });
+        let jobs = observe_manual_jobs(&mut client);
         let mut adapter = Adapter::new(service.control(), Arc::new(client), 1, None)
             .unwrap()
             .with_manual_delivery()
@@ -388,15 +405,14 @@ fn hosted_manual_media_decodes_commands_and_buttons() {
                         assert_eq!(effects.count("unit"), 0);
                     }
                     confirm.send(()).unwrap();
-                    let reply = next_text(&mut adapter);
-                    assert_eq!(reply.destination, requester.route.unwrap());
-                    assert_eq!(reply.text, "Manual capture delivered.");
                     if armed {
                         assert_eq!(transport.state().recording, RecordingStatus::Active);
                         assert_eq!(effects.count("record"), 1);
                         assert_eq!(effects.count("seal"), 0);
                         assert_eq!(effects.count("release"), 0);
                     }
+                    jobs.recv_timeout(WAIT).unwrap();
+                    assert!(adapter.take_outbound().is_none());
                     assert!(matches!(
                         manual_call(&transport, requester, ManualCommand::Open(media.handle)),
                         Err(ManualError::StaleHandle)
@@ -498,13 +514,14 @@ fn hosted_manual_media_snapshot_decodes_first_frame_after_request() {
         )
     };
     let (sent, received) = mpsc::channel();
-    let (client, calls) = mock_send(move |request| {
+    let (mut client, calls) = mock_send(move |request| {
         let sent = sent.clone();
         async move {
             sent.send(captured_part(request).await).unwrap();
             Ok(async_response(200, RECEIPT))
         }
     });
+    let jobs = observe_manual_jobs(&mut client);
     let mut adapter = Adapter::new(service.control(), Arc::new(client), 1, None)
         .unwrap()
         .with_manual_delivery()
@@ -538,7 +555,8 @@ fn hosted_manual_media_snapshot_decodes_first_frame_after_request() {
     assert_eq!(part.kind, ManualKind::Snapshot);
     assert!(!part.degraded);
     assert_eq!(part.bytes.len() as u64, media.bytes);
-    assert_eq!(next_text(&mut adapter).text, "Manual capture delivered.");
+    jobs.recv_timeout(WAIT).unwrap();
+    assert!(adapter.take_outbound().is_none());
     let output = fixture.0.join("fresh.jpg");
     fs::write(&output, part.bytes).unwrap();
     let jpeg = decode_gray(output.to_str().unwrap());
@@ -708,8 +726,9 @@ fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
                     let fields = body.strip_suffix(preview.as_slice()).unwrap();
                     let fields = std::str::from_utf8(fields).unwrap();
                     assert!(fields.contains("name=\"chat_id\"\r\n\r\n2002\r\n"));
+                    assert!(fields.contains("name=\"parse_mode\"\r\n\r\nHTML\r\n"));
                     assert!(fields.contains(&format!(
-                        "name=\"caption\"\r\n\r\nRecording part {part}\r\n"
+                        "name=\"caption\"\r\n\r\n🎬 <b>Recording part</b> <code>{part}</code>\r\n"
                     )));
                     Ok(async_response(200, PREVIEW_RECEIPT))
                 }
@@ -717,6 +736,7 @@ fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
                     let body: Value =
                         serde_json::from_slice(&request_bytes(request).await?).unwrap();
                     assert_eq!(body["chat_id"], 2002);
+                    assert_eq!(body["parse_mode"], "HTML");
                     notices
                         .send(body["text"].as_str().unwrap().to_owned())
                         .unwrap();
@@ -789,7 +809,7 @@ fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
     assert_eq!(startup_notice.destination, BOB.route.unwrap());
     assert_eq!(
         startup_notice.text,
-        "Surveillance service started (1 occurrences)"
+        "ℹ️ <b>Surveillance service started</b> (1 occurrences)"
     );
     assert!(adapter.take_outbound().is_none());
     assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -852,10 +872,10 @@ fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
         if delivered
             && notices
                 .iter()
-                .any(|text| text == "The incident preview is unavailable.")
+                .any(|text| text.starts_with("⚠️ <b>Event preview unavailable</b>"))
             && notices
                 .iter()
-                .any(|text| text == "Surveillance service started (1 occurrences)")
+                .any(|text| text == "ℹ️ <b>Surveillance service started</b> (1 occurrences)")
         {
             break;
         }
@@ -913,13 +933,15 @@ fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
     assert_eq!(calls.load(Ordering::Relaxed), calls_during_stall);
     assert_eq!(adapter.step(Instant::now, || false), Step::Ready);
     assert_eq!(adapter.offset(), 5);
-    let reply = next_text(&mut adapter);
-    assert_eq!(reply.destination, CAROL.route.unwrap());
-    assert_eq!(reply.text, "Manual capture delivered.");
-    assert_eq!(
-        uploaded.recv_timeout(WAIT).unwrap().route,
-        CAROL.route.unwrap()
-    );
+    let carol_photo = eventually(|| {
+        assert!(adapter.take_outbound().is_none());
+        uploaded.try_recv().ok()
+    });
+    assert_eq!(carol_photo.route, CAROL.route.unwrap());
+    while !matches!(
+        events.recv_timeout(WAIT).unwrap(),
+        ManualDeliveryEvent::JobFinished
+    ) {}
     assert!(uploaded.try_recv().is_err());
     assert!(adapter.take_outbound().is_none());
     assert_eq!(calls.load(Ordering::Relaxed), calls_during_stall + 1);

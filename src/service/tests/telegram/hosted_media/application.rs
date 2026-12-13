@@ -123,12 +123,8 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
                         replies.send(text.to_owned()).unwrap();
                         return Ok(held(&reply_releases).await);
                     }
-                    if text == "Manual capture delivered." {
-                        assert_eq!(body["chat_id"], 2001);
-                        replies.send(text.to_owned()).unwrap();
-                        return Ok(async_response(200, RECEIPT));
-                    }
                     assert_eq!(body["chat_id"], 2002);
+                    assert_eq!(body["parse_mode"], "HTML");
                     Ok(async_response(200, PREVIEW_RECEIPT))
                 }
                 "/botsynthetic/sendPhoto" => {
@@ -262,9 +258,6 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
         .unwrap();
     let terminal = next_poll(8);
     first_reply.send(async_response(200, RECEIPT)).unwrap();
-    for _ in 0..2 {
-        assert_eq!(pending(&replied), "Manual capture delivered.");
-    }
     assert!(pending(&replied).starts_with("<b>Available commands</b>"));
     let last_reply = pending(&held_replies);
     terminal.send(async_response(401, TERMINAL_POLL)).unwrap();
@@ -528,7 +521,10 @@ fn hosted_application_shutdown_returns_only_unstarted_notices() {
                         let body: Value =
                             serde_json::from_slice(&request_bytes(request).await?).unwrap();
                         assert_eq!(body["chat_id"], 2002);
-                        assert_eq!(body["text"], "Surveillance service started (1 occurrences)");
+                        assert_eq!(
+                            body["text"],
+                            "ℹ️ <b>Surveillance service started</b> (1 occurrences)"
+                        );
                         Ok(held(&sent).await)
                     }
                     path => panic!("unexpected dispatch: {path}"),
@@ -705,7 +701,7 @@ fn hosted_application_paces_acknowledgements_replies_and_notices_after_rate_limi
                         (
                             notices,
                             text,
-                            text.starts_with("Surveillance service started"),
+                            text.starts_with("ℹ️ <b>Surveillance service started</b>"),
                         )
                     }
                 }
@@ -717,7 +713,10 @@ fn hosted_application_paces_acknowledgements_replies_and_notices_after_rate_limi
     });
     let runtime = run(settings, preflight, client);
     let (notice_start, first_notice) = pending(&notified);
-    assert_eq!(first_notice, "Surveillance service started (1 occurrences)");
+    assert_eq!(
+        first_notice,
+        "ℹ️ <b>Surveillance service started</b> (1 occurrences)"
+    );
     let control = runtime.control();
     control.signals.notify(Notice::PublicationFailed, 1);
     control.signals.notify(Notice::PublicationRecovered, 1);
@@ -729,7 +728,11 @@ fn hosted_application_paces_acknowledgements_replies_and_notices_after_rate_limi
     for (lane, first, second) in [
         (&acked, ack_start, "query-2"),
         (&replied, reply_start, "<b>Available commands</b>"),
-        (&notified, notice_start, "Publication or delivery failed"),
+        (
+            &notified,
+            notice_start,
+            "⚠️ <b>Publication or delivery failed</b>",
+        ),
     ] {
         let (sent, text) = pending(lane);
         assert!(sent.duration_since(first) >= Duration::from_secs(1));

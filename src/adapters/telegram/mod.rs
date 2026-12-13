@@ -629,6 +629,9 @@ impl BotClient {
         buttons: &[&[InlineButton<'_>]],
         operation: &Operation,
     ) -> Result<Receipt, Error> {
+        if text.is_empty() || text.len() > MAX_HTML_TEXT_BYTES {
+            return Err(Error::Terminal(Failure::RequestSetup));
+        }
         let mut body = message_body(chat_id, text, buttons);
         body["parse_mode"] = json!("HTML");
         self.send_message_body(chat_id, body, operation)
@@ -675,36 +678,28 @@ impl BotClient {
         options: VideoOptions<'_>,
         operation: &Operation,
     ) -> Result<Receipt, Error> {
+        self.send_dispatched_video(dispatch, StreamMedia::Video(options), operation)
+    }
+
+    fn send_dispatched_video<P: PayloadIo + Send>(
+        &self,
+        dispatch: &mut Dispatch<PreparedReader<P>>,
+        media: StreamMedia<'_>,
+        operation: &Operation,
+    ) -> Result<Receipt, Error> {
         let chat_id = ChatId(
             i64::try_from(dispatch.route().0)
                 .map_err(|_| Error::Terminal(Failure::RequestSetup))?,
         );
-        self.send_video_stream(
+        self.send_media_stream(
             chat_id,
             dispatch.byte_len(),
-            options,
+            media,
             operation,
             |read_operation| {
                 dispatch.bind_send_reader(read_operation);
                 dispatch
             },
-        )
-    }
-
-    fn send_video_stream<R: Read + Send>(
-        &self,
-        chat_id: ChatId,
-        bytes: u64,
-        options: VideoOptions<'_>,
-        operation: &Operation,
-        bind_reader: impl FnOnce(Arc<Operation>) -> R,
-    ) -> Result<Receipt, Error> {
-        self.send_media_stream(
-            chat_id,
-            bytes,
-            StreamMedia::Video(options),
-            operation,
-            bind_reader,
         )
     }
 
@@ -717,16 +712,20 @@ impl BotClient {
         bind_reader: impl FnOnce(Arc<Operation>) -> R,
     ) -> Result<Receipt, Error> {
         check_before_send(operation)?;
-        let (method, field, filename, mime, max_bytes, fields) = match media {
-            StreamMedia::Photo => (
+        let html = matches!(
+            &media,
+            StreamMedia::Photo(Some(_)) | StreamMedia::HtmlVideo(_)
+        );
+        let (method, field, filename, mime, max_bytes, mut fields) = match media {
+            StreamMedia::Photo(caption) => (
                 Method::SendPhoto,
                 "photo",
                 "photo.jpg",
                 "image/jpeg",
                 PHOTO_MAX_BYTES,
-                vec![("chat_id", chat_id.0.to_string())],
+                caption_fields(chat_id, caption),
             ),
-            StreamMedia::Video(options) => (
+            StreamMedia::Video(options) | StreamMedia::HtmlVideo(options) => (
                 Method::SendVideo,
                 "video",
                 VIDEO_FILENAME,
@@ -735,6 +734,15 @@ impl BotClient {
                 video_fields(chat_id, options),
             ),
         };
+        if html {
+            // Count the complete HTML source against a conservative byte budget.
+            if !fields.iter().any(|(name, value)| {
+                *name == "caption" && !value.is_empty() && value.len() <= MAX_HTML_CAPTION_BYTES
+            }) {
+                return Err(Error::Terminal(Failure::RequestSetup));
+            }
+            fields.push(("parse_mode", "HTML".to_owned()));
+        }
         if bytes == 0 || bytes > max_bytes {
             return Err(Error::Terminal(Failure::MediaSize));
         }
@@ -821,9 +829,13 @@ impl BotClient {
     }
 }
 
+const MAX_HTML_TEXT_BYTES: usize = 4096;
+const MAX_HTML_CAPTION_BYTES: usize = 1024;
+
 enum StreamMedia<'a> {
-    Photo,
+    Photo(Option<&'a str>),
     Video(VideoOptions<'a>),
+    HtmlVideo(VideoOptions<'a>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1373,11 +1385,16 @@ fn message_body(chat_id: ChatId, text: &str, buttons: &[&[InlineButton<'_>]]) ->
     body
 }
 
-fn video_fields(chat_id: ChatId, options: VideoOptions<'_>) -> Vec<(&'static str, String)> {
+fn caption_fields(chat_id: ChatId, caption: Option<&str>) -> Vec<(&'static str, String)> {
     let mut fields = vec![("chat_id", chat_id.0.to_string())];
-    if let Some(caption) = options.caption {
+    if let Some(caption) = caption {
         fields.push(("caption", caption.to_owned()));
     }
+    fields
+}
+
+fn video_fields(chat_id: ChatId, options: VideoOptions<'_>) -> Vec<(&'static str, String)> {
+    let mut fields = caption_fields(chat_id, options.caption);
     for (field, value) in [
         ("duration", options.duration_seconds),
         ("width", options.width),
@@ -2274,6 +2291,7 @@ pub(crate) mod tests {
             let field = |key| format!("name=\"{key}\"\r\n\r\n");
             let has_value = |key, value| encoded.contains(&format!("{}{value}\r\n", field(key)));
             assert!(has_value("chat_id", "2001"));
+            assert!(!encoded.contains(&field("parse_mode")));
             if method == Method::SendPhoto {
                 assert!(encoded.contains("name=\"photo\"; filename=\"photo.jpg\""));
                 assert!(
@@ -2809,16 +2827,16 @@ pub(crate) mod tests {
             Ok(async_response(200, ACK))
         });
         let receipt = client
-            .send_video_stream(
+            .send_media_stream(
                 CHAT,
                 size as u64,
-                VideoOptions {
+                StreamMedia::Video(VideoOptions {
                     caption: Some("synthetic"),
                     duration_seconds: Some(5),
                     width: Some(16),
                     height: Some(12),
                     supports_streaming: Some(true),
-                },
+                }),
                 &send_operation(),
                 |_| Cursor::new(input),
             )
@@ -2835,9 +2853,13 @@ pub(crate) mod tests {
         });
         assert_eq!(
             client
-                .send_video_stream(CHAT, 10, VideoOptions::default(), &send_operation(), |_| {
-                    Cursor::new(b"short")
-                })
+                .send_media_stream(
+                    CHAT,
+                    10,
+                    StreamMedia::Video(VideoOptions::default()),
+                    &send_operation(),
+                    |_| { Cursor::new(b"short") }
+                )
                 .err(),
             Some(Error::Ambiguous(Failure::Exchange))
         );
@@ -2846,9 +2868,13 @@ pub(crate) mod tests {
         let (client, calls) = mock_send(|_| async { Ok(async_response(200, ACK)) });
         assert_eq!(
             client
-                .send_video_stream(CHAT, 10, VideoOptions::default(), &send_operation(), |_| {
-                    Cursor::new(b"0123456789")
-                })
+                .send_media_stream(
+                    CHAT,
+                    10,
+                    StreamMedia::Video(VideoOptions::default()),
+                    &send_operation(),
+                    |_| { Cursor::new(b"0123456789") }
+                )
                 .err(),
             Some(Error::Ambiguous(Failure::Exchange))
         );
@@ -2863,10 +2889,10 @@ pub(crate) mod tests {
         for operation in [cancelled, Operation::new(Instant::now(), None)] {
             assert_eq!(
                 client
-                    .send_video_stream::<Cursor<&[u8]>>(
+                    .send_media_stream::<Cursor<&[u8]>>(
                         CHAT,
                         10,
-                        VideoOptions::default(),
+                        StreamMedia::Video(VideoOptions::default()),
                         &operation,
                         |_| panic!("unexpected reader")
                     )
@@ -2918,10 +2944,10 @@ pub(crate) mod tests {
                     reading.recv_timeout(Duration::from_secs(2)).unwrap();
                     operation.cancel();
                 });
-                let result = client.send_video_stream(
+                let result = client.send_media_stream(
                     CHAT,
                     (UPLOAD_CHUNK_BYTES * 8) as u64,
-                    VideoOptions::default(),
+                    StreamMedia::Video(VideoOptions::default()),
                     &stop,
                     |read_operation| {
                         let reads = &reads;
@@ -3018,10 +3044,10 @@ pub(crate) mod tests {
         let operation = send_operation();
         assert_eq!(
             client
-                .send_video_stream(
+                .send_media_stream(
                     CHAT,
                     (UPLOAD_CHUNK_BYTES * 3) as u64,
-                    VideoOptions::default(),
+                    StreamMedia::Video(VideoOptions::default()),
                     &operation,
                     |_| io::repeat(0),
                 )
@@ -3042,9 +3068,13 @@ pub(crate) mod tests {
         });
         assert_eq!(
             client
-                .send_video_stream(CHAT, 10, VideoOptions::default(), &send_operation(), |_| {
-                    Cursor::new(b"0123456789")
-                },)
+                .send_media_stream(
+                    CHAT,
+                    10,
+                    StreamMedia::Video(VideoOptions::default()),
+                    &send_operation(),
+                    |_| { Cursor::new(b"0123456789") },
+                )
                 .err(),
             Some(Error::Ambiguous(Failure::Exchange))
         );
@@ -3105,10 +3135,10 @@ pub(crate) mod tests {
                 attempt.cancel();
                 pid
             });
-            let result = client.send_video_stream(
+            let result = client.send_media_stream(
                 CHAT,
                 10,
-                VideoOptions::default(),
+                StreamMedia::Video(VideoOptions::default()),
                 &operation,
                 |read_operation| {
                     let reader_stopped = &reader_stopped;

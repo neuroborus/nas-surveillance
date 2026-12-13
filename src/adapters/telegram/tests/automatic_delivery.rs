@@ -440,6 +440,8 @@ impl Upload {
                 .unwrap()
         };
         assert_eq!(field("chat_id"), CHAT.0.to_string());
+        assert_eq!(field("parse_mode"), "HTML");
+        assert!(field("caption").len() <= 1024);
         assert!((1..CEILING).contains(&(video.len() as u64)));
         assert!((video.len() as u64) < HOSTED_VIDEO_LIMIT_BYTES);
         Ok(Self {
@@ -450,7 +452,10 @@ impl Upload {
     }
 
     fn verify(&self, part: &ManifestPart, path: &Path) {
-        assert_eq!(self.caption, format!("Recording part {}", part.id));
+        assert_eq!(
+            self.caption,
+            format!("🎬 <b>Recording part</b> <code>{}</code>", part.id)
+        );
         assert_eq!(self.video.len() as u64, part.bytes);
         assert_eq!(<[u8; 32]>::from(Sha256::digest(&self.video)), part.hash);
         let micros = part.span.end - part.span.start;
@@ -713,7 +718,10 @@ fn prepared_v9_recovers_workspace_and_delivers_replayed_archive() {
                     assert_eq!(upload.video, bytes);
                     assert_eq!(
                         upload.caption,
-                        format!("Recording part {}", TransferPartId { job, ordinal: 0 })
+                        format!(
+                            "🎬 <b>Recording part</b> <code>{}</code>",
+                            TransferPartId { job, ordinal: 0 }
+                        )
                     );
                 } else {
                     assert!(request.url().path().ends_with("/sendMessage"));
@@ -909,8 +917,12 @@ fn shared_workspace_wait_preserves_preview_progress_and_receipt_charge() {
         )
         .unwrap();
 
-    let archive_captions = [archive_job, next_archive]
-        .map(|job| format!("Recording part {}", TransferPartId { job, ordinal: 0 }));
+    let archive_captions = [archive_job, next_archive].map(|job| {
+        format!(
+            "🎬 <b>Recording part</b> <code>{}</code>",
+            TransferPartId { job, ordinal: 0 }
+        )
+    });
     let sent_archive = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&sent_archive);
     let (client, _) = mock_with_settings(&settings, private_lookup);
@@ -1356,7 +1368,7 @@ fn hosted_loop_sends_whole_preview_and_resumes_split_archive() {
         .0;
     let uploads = Arc::new(Mutex::new(Vec::new()));
     let second_part = format!(
-        "Recording part {}",
+        "🎬 <b>Recording part</b> <code>{}</code>",
         TransferPartId {
             job: archive_job,
             ordinal: 1
@@ -1683,7 +1695,9 @@ fn hosted_loop_rechecks_allowlist_and_expiry_after_dispatch_marker() {
             assert_eq!(body["chat_id"], CHAT.0);
             assert_eq!(
                 body["text"],
-                format!("Recording delivery {job}. Delivery stopped with parts unconfirmed.")
+                format!(
+                    "⚠️ <b>Recording delivery</b> <code>{job}</code>\n<i>Delivery stopped with parts unconfirmed.</i>"
+                )
             );
             Ok(async_response(200, ACK))
         });
@@ -1885,7 +1899,7 @@ fn hosted_loop_retries_ambiguous_part_and_coalesces_warning_across_reopens() {
                     assert_eq!(
                         body["text"],
                         format!(
-                            "Recording delivery {job}. A retry may duplicate a part from an earlier attempt."
+                            "⚠️ <b>Recording delivery</b> <code>{job}</code>\n<i>A retry may duplicate a part from an earlier attempt.</i>"
                         )
                     );
                     notices.fetch_add(1, Ordering::Relaxed);
@@ -1943,7 +1957,10 @@ fn hosted_loop_retries_ambiguous_part_and_coalesces_warning_across_reopens() {
     assert_eq!(part.id, TransferPartId { job, ordinal: 0 });
     assert_eq!(uploads.len(), 3);
     for upload in uploads.iter() {
-        assert_eq!(upload.caption, format!("Recording part {}", part.id));
+        assert_eq!(
+            upload.caption,
+            format!("🎬 <b>Recording part</b> <code>{}</code>", part.id)
+        );
         assert_eq!(upload.video, uploads[0].video);
         assert_eq!(<[u8; 32]>::from(Sha256::digest(&upload.video)), part.hash);
     }
@@ -1964,7 +1981,14 @@ fn accepted_notice_with_lost_receipt_is_not_replayed() {
             assert_eq!(request.url().path(), "/botsynthetic/sendMessage");
             let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
             assert_eq!(body["chat_id"], CHAT.0);
-            assert_eq!(body["text"], "The incident preview is unavailable.");
+            assert_eq!(body["parse_mode"], "HTML");
+            assert_eq!(
+                body["text"],
+                format!(
+                    "⚠️ <b>Event preview unavailable</b>\nEvent <code>{}</code>",
+                    event.incident.get()
+                )
+            );
             if rate_limited {
                 Ok(async_response(
                     429,
@@ -2016,11 +2040,18 @@ fn accepted_notice_is_not_replayed_after_busy_shutdown() {
 
     let (mut client, _) = mock_with_settings(&settings, private_lookup);
     use_storage_policy(&mut client, &store);
-    let (client, calls) = with_mock_send(client, |request| async move {
+    let (client, calls) = with_mock_send(client, move |request| async move {
         assert_eq!(request.url().path(), "/botsynthetic/sendMessage");
         let body: Value = serde_json::from_slice(&request_bytes(request).await?).unwrap();
         assert_eq!(body["chat_id"], CHAT.0);
-        assert_eq!(body["text"], "The incident preview is unavailable.");
+        assert_eq!(body["parse_mode"], "HTML");
+        assert_eq!(
+            body["text"],
+            format!(
+                "⚠️ <b>Event preview unavailable</b>\nEvent <code>{}</code>",
+                event.incident.get()
+            )
+        );
         Ok(async_response(200, ACK))
     });
     let client = Arc::new(client);
@@ -2504,7 +2535,7 @@ fn media_receipt_busy_retry_rechecks_current_scope_and_preserves_a_renewed_scope
                 let (finished, result) = mpsc::channel();
                 let sender = thread::spawn(move || {
                     finished
-                        .send(sending_client.send_automatic_text(LOOKUP_ROUTE, "test", &other_send))
+                        .send(sending_client.send_automatic_html(LOOKUP_ROUTE, "test", &other_send))
                         .unwrap();
                 });
                 send_started.recv_timeout(wait).unwrap();

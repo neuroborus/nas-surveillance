@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{BotClient, Error, Failure, VideoOptions, private_chat_id};
+use super::{BotClient, Error, Failure, StreamMedia, VideoOptions, private_chat_id};
 use crate::{
     delivery::{
         CheckedDeliveryAdapter, DeliveryAdapter, DeliveryNotice, Dispatch, NoticeKind,
@@ -85,7 +85,7 @@ impl DeliveryAdapter for HostedDelivery {
         let Ok(duration_seconds) = u32::try_from(duration) else {
             return SendOutcome::NotStarted;
         };
-        let caption = format!("Recording part {}", dispatch.part());
+        let caption = format!("🎬 <b>Recording part</b> <code>{}</code>", dispatch.part());
         let options = VideoOptions {
             caption: Some(&caption),
             duration_seconds: Some(duration_seconds),
@@ -94,10 +94,11 @@ impl DeliveryAdapter for HostedDelivery {
         if !self.route_bound(dispatch.route(), operation) {
             return SendOutcome::NotStarted;
         }
-        match self
-            .client
-            .send_video_cancellable(dispatch, options, operation)
-        {
+        match self.client.send_dispatched_video(
+            dispatch,
+            StreamMedia::HtmlVideo(options),
+            operation,
+        ) {
             Ok(receipt) if self.route_bound(dispatch.route(), operation) => {
                 Receipt::new(receipt.message_id.to_string())
                     .map_or(SendOutcome::Ambiguous, SendOutcome::Accepted)
@@ -122,25 +123,28 @@ impl DeliveryAdapter for HostedDelivery {
             return NoticeOutcome::Retry;
         }
         let text = match notice.kind {
-            NoticeKind::Preview { .. } => "The incident preview is unavailable.".to_owned(),
+            NoticeKind::Preview { incident, .. } => format!(
+                "⚠️ <b>Event preview unavailable</b>\nEvent <code>{}</code>",
+                incident.get()
+            ),
             NoticeKind::Job {
                 job,
                 failure,
                 possible_duplicate,
             } => {
-                let mut text = format!("Recording delivery {job}.");
+                let mut text = format!("⚠️ <b>Recording delivery</b> <code>{job}</code>");
                 if failure.is_some() {
-                    text.push_str(" Delivery stopped with parts unconfirmed.");
+                    text.push_str("\n<i>Delivery stopped with parts unconfirmed.</i>");
                 }
                 if possible_duplicate {
-                    text.push_str(" A retry may duplicate a part from an earlier attempt.");
+                    text.push_str("\n<i>A retry may duplicate a part from an earlier attempt.</i>");
                 }
                 text
             }
         };
         match self
             .client
-            .send_automatic_text(notice.route, &text, operation)
+            .send_automatic_html(notice.route, &text, operation)
         {
             Ok(_) => NoticeOutcome::Delivered,
             Err(Error::RateLimited { retry_after }) => NoticeOutcome::RateLimited(retry_after),
@@ -168,7 +172,7 @@ impl CheckedDeliveryAdapter for HostedDelivery {
 }
 
 impl BotClient {
-    pub(super) fn send_automatic_text(
+    pub(super) fn send_automatic_html(
         &self,
         route: RouteId,
         text: &str,
@@ -178,7 +182,7 @@ impl BotClient {
         if !self.verification.is_bound(route, operation) {
             return Err(Error::NotStarted);
         }
-        match self.send_message_cancellable(chat, text, &[], operation) {
+        match self.send_html_message(chat, text, &[], operation) {
             Err(Error::Terminal(Failure::BotBlocked)) => {
                 self.verification.block(route, operation);
                 Err(Error::Terminal(Failure::BotBlocked))

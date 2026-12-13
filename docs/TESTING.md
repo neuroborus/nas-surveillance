@@ -718,8 +718,9 @@ durable retry when shutdown interrupts an unstarted notice under SQLite contenti
 The serial media group covers generated JPEGs and five-second MP4s, A/V timing and
 degradation, capture release before send, exact requester authorization, retries,
 expiry and cancellation. The mixed fixture uses typed controls, the shared client
-and fake HTTP to observe automatic previews and recorder status during a stalled
-manual send.
+and fake HTTP to observe automatic previews and recorder status during a stalled send.
+Fake HTTP checks one captioned attachment and zero success texts per successful capture,
+HTML mode and caption bounds, and an explicit text response for delivery failure.
 [Hosted binder contract](ARCHITECTURE.md#telegram-control-input)
 
 ### Normal startup fixtures

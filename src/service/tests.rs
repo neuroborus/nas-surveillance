@@ -4317,19 +4317,22 @@ mod telegram {
             }
         }
         assert_eq!(found.len(), 4);
-        assert_eq!(found[0], "Surveillance service started (1 occurrences)");
-        assert!(
-            found
-                .iter()
-                .any(|entry| entry == "Recorder input queue is full (2 occurrences)")
+        assert_eq!(
+            found[0],
+            "ℹ️ <b>Surveillance service started</b> (1 occurrences)"
         );
         assert!(
             found
                 .iter()
-                .any(|entry| entry == "Microphone became unavailable (1 occurrences)")
+                .any(|entry| entry == "⚠️ <b>Recorder input queue is full</b> (2 occurrences)")
+        );
+        assert!(
+            found
+                .iter()
+                .any(|entry| entry == "⚠️ <b>Microphone became unavailable</b> (1 occurrences)")
         );
         assert!(found.contains(&format!(
-            "Event recording finalized\nEvent {} at 2023-11-14 22:13:20.104 UTC | duration 8.500 s",
+            "✅ <b>Event recording finalized</b>\nEvent {} at 2023-11-14 22:13:20.104 UTC | duration 8.500 s",
             latest.id.get()
         )));
         clock.advance_to(&client, Duration::from_secs(1));
@@ -4460,8 +4463,8 @@ mod telegram {
                         8
                     );
                 }
-                "Surveillance service started (3 occurrences)" => {
-                    assert!(body.get("parse_mode").is_none());
+                "ℹ️ <b>Surveillance service started</b> (3 occurrences)" => {
+                    assert_eq!(body["parse_mode"], "HTML");
                     assert!(body.get("reply_markup").is_none());
                 }
                 other => panic!("unexpected reply: {other}"),
@@ -4488,7 +4491,11 @@ mod telegram {
         wait_for_proof(&verifier, ALICE.route.unwrap());
 
         let automatic = next_text(&mut adapter);
-        assert!(automatic.text.starts_with("Surveillance service started"));
+        assert!(
+            automatic
+                .text
+                .starts_with("ℹ️ <b>Surveillance service started</b>")
+        );
         let mut source = Poller::batch([update(1, ALICE, "start", false)]);
         assert_eq!(source.step(&mut adapter), Step::Ready);
         let reply = next_text(&mut adapter);
@@ -4508,7 +4515,10 @@ mod telegram {
         refresh.accept();
         wait_for_proof(&verifier, ALICE.route.unwrap());
         let retried = next_text(&mut adapter);
-        assert_eq!(retried.text, "Surveillance service started (3 occurrences)");
+        assert_eq!(
+            retried.text,
+            "ℹ️ <b>Surveillance service started</b> (3 occurrences)"
+        );
         assert_eq!(adapter.send_text(retried).unwrap().message_id, 46);
         assert!(adapter.take_outbound().is_none());
 
@@ -4594,7 +4604,7 @@ mod telegram {
                     body["text"]
                         .as_str()
                         .unwrap()
-                        .starts_with("Event preview ready")
+                        .starts_with("🎬 <b>Event preview ready</b>")
                 );
                 if let Some(started) = started {
                     let (late, response) = tokio::sync::oneshot::channel::<()>();
@@ -4622,7 +4632,7 @@ mod telegram {
         assert!(
             next_text(&mut adapter)
                 .text
-                .starts_with("Surveillance service started")
+                .starts_with("ℹ️ <b>Surveillance service started</b>")
         );
 
         for incident in incidents {
@@ -4699,7 +4709,7 @@ mod telegram {
         assert!(
             next_text(&mut adapter)
                 .text
-                .starts_with("Surveillance service started")
+                .starts_with("ℹ️ <b>Surveillance service started</b>")
         );
 
         control.signals.notify(
@@ -4754,11 +4764,11 @@ mod telegram {
 
         assert_eq!(
             next_text(&mut adapter).text,
-            "Recording writes recovered (1 occurrences)"
+            "✅ <b>Recording writes recovered</b> (1 occurrences)"
         );
         assert_eq!(
             next_text(&mut adapter).text,
-            "Recording write failed (3 occurrences)"
+            "⚠️ <b>Recording write failed</b> (3 occurrences)"
         );
         assert_eq!(next_text(&mut adapter).text, expected_event);
         for _ in 1..events::EVENT_NOTICES {
@@ -4841,13 +4851,13 @@ mod telegram {
         }
         assert_eq!(
             texts.recv_timeout(WAIT).unwrap(),
-            "Recorder input queue is full (2 occurrences)"
+            "⚠️ <b>Recorder input queue is full</b> (2 occurrences)"
         );
         assert!(
             texts
                 .recv_timeout(WAIT)
                 .unwrap()
-                .starts_with("Event preview ready")
+                .starts_with("🎬 <b>Event preview ready</b>")
         );
         let origin = ControlOrigin {
             actor: ALICE.actor,
@@ -5186,6 +5196,18 @@ mod telegram {
         body
     }
 
+    fn observe_manual_jobs(client: &mut BotClient) -> Receiver<()> {
+        use crate::adapters::telegram::ManualDeliveryEvent;
+
+        let (finished, jobs) = mpsc::channel();
+        client.manual_delivery_probe = Some(Box::new(move |event| {
+            if matches!(event, ManualDeliveryEvent::JobFinished) {
+                finished.send(()).unwrap();
+            }
+        }));
+        jobs
+    }
+
     #[test]
     fn hosted_manual_photo_retries_settlement_under_pressure_before_a_fresh_send() {
         let fixture = Fixture::new();
@@ -5202,7 +5224,7 @@ mod telegram {
         let (retried, retry) = mpsc::channel();
         let (confirm, receipt) = tokio::sync::oneshot::channel();
         let receipt = Mutex::new(Some(receipt));
-        let (client, calls) = with_mock_send(client, move |request| {
+        let (mut client, calls) = with_mock_send(client, move |request| {
             let index = sends.fetch_add(1, Ordering::Relaxed);
             let response = (index == 0).then(|| response.lock().unwrap().take().unwrap());
             let first_sent = first_sent.clone();
@@ -5215,15 +5237,11 @@ mod telegram {
                     // The connector failed before sending a request.
                     return Err(Failure::Connect);
                 }
-                if index == 3 {
-                    assert!(request.url().path().ends_with("/sendMessage"));
-                    let body: Value =
-                        serde_json::from_slice(&request_bytes(request).await?).unwrap();
-                    assert_eq!(body["chat_id"], 2001);
-                    assert_eq!(body["text"], "Manual capture delivered.");
-                    return Ok(async_response(200, RECEIPT));
-                }
-                assert_multipart(request, "sendPhoto", "photo.jpg", "image/jpeg", PHOTO).await;
+                let body =
+                    assert_multipart(request, "sendPhoto", "photo.jpg", "image/jpeg", PHOTO).await;
+                let wire = String::from_utf8_lossy(&body);
+                assert!(wire.contains("name=\"caption\"\r\n\r\n📸 <b>Snapshot</b>\r\n"));
+                assert!(wire.contains("name=\"parse_mode\"\r\n\r\nHTML\r\n"));
                 match index {
                     0 => {
                         first_sent.send(()).unwrap();
@@ -5241,6 +5259,7 @@ mod telegram {
                 }
             }
         });
+        let jobs = observe_manual_jobs(&mut client);
         let mut adapter = Adapter::new(service.control(), Arc::new(client), 1, None)
             .unwrap()
             .with_manual_delivery()
@@ -5300,13 +5319,10 @@ mod telegram {
             Err(ManualError::Busy)
         ));
         confirm.send(RECEIPT).unwrap();
-        let reply = next_text(&mut adapter);
-        assert_eq!(reply.destination, ALICE.route.unwrap());
-        assert_eq!(reply.text, "Manual capture delivered.");
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
-        assert_eq!(adapter.send_text(reply).unwrap().message_id, 46);
-        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        jobs.recv_timeout(WAIT).unwrap();
         assert!(original.is_cancelled());
+        assert!(adapter.take_outbound().is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert!(matches!(
             manual_call(
                 &transport,
@@ -5321,18 +5337,19 @@ mod telegram {
     #[test]
     fn hosted_manual_clip_reports_degraded_audio_and_never_replays_uncertain_acceptance() {
         for (response, expected) in [
+            (Some((200, RECEIPT)), None),
             (
                 Some((403, r#"{"ok":false,"error_code":403}"#)),
-                "Manual delivery failed.",
+                Some("Manual delivery failed."),
             ),
             (
                 Some((
                     200,
                     r#"{"ok":true,"result":{"message_id":46,"chat":{"id":2002}}}"#,
                 )),
-                "Manual delivery could not be confirmed.",
+                Some("Manual delivery could not be confirmed."),
             ),
-            (None, "Manual delivery could not be confirmed."),
+            (None, Some("Manual delivery could not be confirmed.")),
         ] {
             let fixture = Fixture::new();
             let scratch = manual_scratch(&fixture);
@@ -5343,11 +5360,22 @@ mod telegram {
                 TestRecorder::default(),
                 CLIP,
             );
-            let (client, calls) = mock_send(move |request| async move {
+            let (mut client, calls) = mock_send(move |request| async move {
+                if request.url().path().ends_with("/sendMessage") {
+                    let body: Value =
+                        serde_json::from_slice(&request_bytes(request).await?).unwrap();
+                    assert_eq!(body["chat_id"], 2001);
+                    assert_eq!(body["parse_mode"], "HTML");
+                    assert_eq!(body["text"], "⚠️ <i>Manual delivery failed.</i>");
+                    return Ok(async_response(200, RECEIPT));
+                }
                 let body =
                     assert_multipart(request, "sendVideo", "video.mp4", "video/mp4", CLIP).await;
                 let wire = String::from_utf8_lossy(&body);
-                assert!(wire.contains("name=\"caption\"\r\n\r\nAudio is degraded."));
+                assert!(wire.contains(
+                    "name=\"caption\"\r\n\r\n🎥 <b>Video clip</b>\n⚠️ <i>Audio is degraded.</i>\r\n"
+                ));
+                assert!(wire.contains("name=\"parse_mode\"\r\n\r\nHTML\r\n"));
                 assert!(!wire.contains("name=\"supports_streaming\""));
                 // The complete upload was consumed. Losing the response
                 // leaves remote acceptance possible.
@@ -5355,6 +5383,7 @@ mod telegram {
                     .map(|(status, body)| async_response(status, body))
                     .ok_or(Failure::Exchange)
             });
+            let jobs = observe_manual_jobs(&mut client);
             let client = Arc::new(client);
             let mut adapter = Adapter::new(service.control(), client.clone(), 1, None)
                 .unwrap()
@@ -5367,9 +5396,17 @@ mod telegram {
             else {
                 panic!("expected clip lease")
             };
-            let reply = next_text(&mut adapter);
-            assert_eq!(reply.destination, ALICE.route.unwrap());
-            assert_eq!(reply.text, expected);
+            if expected.is_none() {
+                assert!(adapter.take_outbound().is_none());
+            }
+            let reply = expected.map(|message| {
+                let reply = next_text(&mut adapter);
+                assert_eq!(reply.destination, ALICE.route.unwrap());
+                assert_eq!(reply.text, format!("⚠️ <i>{message}</i>"));
+                reply
+            });
+            jobs.recv_timeout(WAIT).unwrap();
+            assert!(adapter.take_outbound().is_none());
             assert!(matches!(
                 manual_call(
                     &transport,
@@ -5379,10 +5416,17 @@ mod telegram {
                 Err(ManualError::StaleHandle)
             ));
             assert_released(&reader);
-            assert!(adapter.revoke_requester(ALICE));
-            assert!(matches!(adapter.send_text(reply), Err(Error::NotStarted)));
+            let terminal = response.is_some_and(|(status, _)| status == 403);
+            if terminal {
+                assert_eq!(adapter.send_text(reply.unwrap()).unwrap().message_id, 46);
+            } else {
+                assert!(adapter.revoke_requester(ALICE));
+                if let Some(reply) = reply {
+                    assert!(matches!(adapter.send_text(reply), Err(Error::NotStarted)));
+                }
+            }
             drop(adapter);
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(calls.load(Ordering::Relaxed), 1 + usize::from(terminal));
             service.shutdown().unwrap();
         }
     }
@@ -5441,9 +5485,9 @@ mod telegram {
             assert_eq!(
                 reply.text,
                 if expire {
-                    "Manual capture expired or was cancelled."
+                    "⚠️ <i>Manual capture expired or was cancelled.</i>"
                 } else {
-                    "Manual delivery failed."
+                    "⚠️ <i>Manual delivery failed.</i>"
                 }
             );
             assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -5482,7 +5526,7 @@ mod telegram {
         let reply = next_text(&mut adapter);
         assert_eq!(
             reply.text,
-            "Manual delivery retry is outside the retention window."
+            "⚠️ <i>Manual delivery retry is outside the retention window.</i>"
         );
         assert!(reader.retained_until().unwrap() < media.expires_at);
         assert!(!reader.is_cancelled());
@@ -9118,8 +9162,11 @@ async fn match_automatic_video(
     };
     let route: i64 = field("chat_id").parse().unwrap();
     assert_eq!(route, expected_route);
+    assert_eq!(field("parse_mode"), "HTML");
     let (job, part) = field("caption")
-        .strip_prefix("Recording part ")
+        .strip_prefix("🎬 <b>Recording part</b> <code>")
+        .unwrap()
+        .strip_suffix("</code>")
         .unwrap()
         .split_once(':')
         .unwrap();
