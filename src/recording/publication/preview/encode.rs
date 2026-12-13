@@ -100,6 +100,9 @@ impl<'a> Work<'a> {
         })?;
         let end = window.start + duration_us * 1_000;
         let audio = self.prepare_audio(fragments, &mut media, &(window.start..end))?;
+        #[cfg(test)]
+        self.control
+            .pause_at(super::descriptor::Checkpoint::Encode)?;
         self.encode(
             &video,
             window.start,
@@ -118,6 +121,9 @@ impl<'a> Work<'a> {
         drop(output);
         check_output(&file, &expected, ceilings.1)?;
         self.verify_decode(&file, expected.len(), video.frames, audio)?;
+        #[cfg(test)]
+        self.control
+            .pause_at(super::descriptor::Checkpoint::Probe)?;
         self.verify_timing(&file, expected.len(), first_us, duration_us, audio)?;
         check_output(&file, &expected, ceilings.1)?;
         self.control.check()?;

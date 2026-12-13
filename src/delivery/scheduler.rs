@@ -546,6 +546,7 @@ pub(crate) enum Checkpoint {
     BeforeReceipt,
     AfterCommitDecision,
     ReceiptBusy,
+    DispatchOutcomeBusy,
     BeforeWorkspace,
     AfterWorkspace,
     WorkspaceAdmissionBusy,
@@ -1487,8 +1488,11 @@ impl<A: DeliveryAdapter> DeliveryWorker<'_, A> {
             outcome
         };
         let completion = dispatch.complete(outcome, now);
-        let receipt_busy = matches!(completion.outcome, Some(SendOutcome::Accepted(_)))
-            .then_some(Checkpoint::ReceiptBusy);
+        let settlement_busy = if matches!(completion.outcome, Some(SendOutcome::Accepted(_))) {
+            Checkpoint::ReceiptBusy
+        } else {
+            Checkpoint::DispatchOutcomeBusy
+        };
         self.checkpoint_hook(Checkpoint::BeforeReceipt);
         self.settle(
             |store| {
@@ -1498,7 +1502,7 @@ impl<A: DeliveryAdapter> DeliveryWorker<'_, A> {
                     self.commit_verified(route, operation, tx)
                 })
             },
-            receipt_busy,
+            Some(settlement_busy),
         )
     }
 

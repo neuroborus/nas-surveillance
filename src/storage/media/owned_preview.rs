@@ -728,6 +728,16 @@ impl Owner<'_> {
             store.owned_preview_writer = Some((incident, Arc::downgrade(&terminal)));
             Ok(PreviewTurn { file, spool, space })
         })?;
+        #[cfg(test)]
+        let take_pause = |owner: &mut Self, matches: fn(engine::Checkpoint) -> bool| {
+            owner.access(|store| {
+                Ok(store
+                    .stall_preview
+                    .lock()
+                    .unwrap()
+                    .take_if(|(point, _)| matches(*point)))
+            })
+        };
         if phase == "writing" {
             let committed = self.access(|store| {
                 Ok(store.storage.db.query_row(
@@ -740,6 +750,12 @@ impl Owner<'_> {
                 let input = input.ok_or(MediaError::Unavailable)?;
                 self.prepare_claim(&mut turn, WriterFile::Source)?;
                 self.prepare_claim(&mut turn, WriterFile::Journal)?;
+                #[cfg(test)]
+                if let Some((_, stall)) =
+                    take_pause(self, |point| point == engine::Checkpoint::Copy)?
+                {
+                    stall(cancel);
+                }
                 turn.copy_input(&input, &checked, deadline, &cancelled)?;
                 self.access(|store| {
                     store.eligible_owned_preview(incident, clock.now())?;
@@ -774,24 +790,42 @@ impl Owner<'_> {
                 )?;
                 turn.refresh(store, "writing")
             })?;
-            let verified =
-                match turn.encode(request, source, journal, &checked, deadline, &cancelled) {
-                    Ok(verified) => verified,
-                    Err(PrepareError::Failed(PreviewFailure::NoPlayablePrefix))
-                        if declaration.closed_ns.is_some() =>
-                    {
-                        self.access(|store| {
-                            store.disposition_unavailable(
-                                incident,
-                                clock.now(),
-                                Some(&checked.digest),
-                                false,
-                            )
-                        })?;
-                        return Err(MediaError::Unavailable);
-                    }
-                    Err(error) => return Err(engine_error(error)),
-                };
+            #[cfg(test)]
+            let encoding_pause = take_pause(self, |point| {
+                matches!(
+                    point,
+                    engine::Checkpoint::Encode | engine::Checkpoint::Probe
+                )
+            })?
+            .map(|(point, stall)| {
+                let gate: Box<dyn FnOnce()> = Box::new(move || stall(cancel));
+                (point, gate)
+            });
+            let verified = match turn.encode(
+                request,
+                source,
+                journal,
+                &checked,
+                (deadline, &cancelled),
+                #[cfg(test)]
+                encoding_pause,
+            ) {
+                Ok(verified) => verified,
+                Err(PrepareError::Failed(PreviewFailure::NoPlayablePrefix))
+                    if declaration.closed_ns.is_some() =>
+                {
+                    self.access(|store| {
+                        store.disposition_unavailable(
+                            incident,
+                            clock.now(),
+                            Some(&checked.digest),
+                            false,
+                        )
+                    })?;
+                    return Err(MediaError::Unavailable);
+                }
+                Err(error) => return Err(engine_error(error)),
+            };
             self.access(|store| {
                 store.eligible_owned_preview(incident, clock.now())?;
                 let closed_ms = declaration.request.wall_time(checked.end_ns)?;
@@ -805,9 +839,7 @@ impl Owner<'_> {
             .file
             .run_checked(&|| check_progress(deadline, &cancelled))?;
         #[cfg(test)]
-        if let Some(stall) =
-            self.access(|store| Ok(store.stall_preview_ready.lock().unwrap().take()))?
-        {
+        if let Some((_, stall)) = take_pause(self, |point| point == engine::Checkpoint::Ready)? {
             stall(cancel);
         }
         let cleanup = self.access(|store| {
@@ -1040,8 +1072,8 @@ impl PreviewTurn {
         source: File,
         journal: File,
         checked: &CheckedInput,
-        deadline: Instant,
-        cancel: &dyn Fn() -> bool,
+        (deadline, cancel): (Instant, &dyn Fn() -> bool),
+        #[cfg(test)] encoding_pause: Option<engine::EncodingPause<'_>>,
     ) -> Result<VerifiedPreview, PrepareError> {
         let io_error = |error| io::Error::other(error);
         let id = self.file.media.id;
@@ -1090,6 +1122,8 @@ impl PreviewTurn {
             },
             deadline,
             cancel,
+            #[cfg(test)]
+            encoding_pause,
         )?;
         let named = FileIo::open(&self.file.io.output)
             .map_err(io_error)?

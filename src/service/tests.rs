@@ -8767,9 +8767,10 @@ fn checked_archive_runtime_serves_ready_work_during_writer_replay() {
     }
 }
 
-struct HeldPreviewSend {
+struct CapturedAutomaticSend {
     attempt: i64,
     job: i64,
+    part: i64,
     incident: i64,
     media: i64,
     payload: Vec<u8>,
@@ -8778,9 +8779,8 @@ struct HeldPreviewSend {
 async fn match_live_preview_send(
     request: reqwest::Request,
     database: &Path,
-) -> Result<Option<HeldPreviewSend>, crate::telegram::Failure> {
+) -> Result<Option<CapturedAutomaticSend>, crate::telegram::Failure> {
     use crate::telegram::tests::request_bytes;
-    use sha2::{Digest, Sha256};
 
     let video = request.url().path().ends_with("/sendVideo");
     assert!(video || request.url().path().ends_with("/sendMessage"));
@@ -8788,6 +8788,23 @@ async fn match_live_preview_send(
         assert!(!request_bytes(request).await?.is_empty());
         return Ok(None);
     }
+
+    let (send, kind, preview_incident) = match_automatic_video(request, database, 2001).await?;
+    if kind == "archive" {
+        return Ok(None);
+    }
+    assert_eq!(kind, "preview");
+    assert_eq!(preview_incident, Some(send.incident));
+    Ok(Some(send))
+}
+
+async fn match_automatic_video(
+    request: reqwest::Request,
+    database: &Path,
+    expected_route: i64,
+) -> Result<(CapturedAutomaticSend, String, Option<i64>), crate::telegram::Failure> {
+    use crate::telegram::tests::request_bytes;
+    use sha2::{Digest, Sha256};
 
     let boundary = request.headers()["content-type"]
         .to_str()
@@ -8815,7 +8832,7 @@ async fn match_live_preview_send(
             .unwrap()
     };
     let route: i64 = field("chat_id").parse().unwrap();
-    assert_eq!(route, 2001);
+    assert_eq!(route, expected_route);
     let (job, part) = field("caption")
         .strip_prefix("Recording part ")
         .unwrap()
@@ -8870,18 +8887,18 @@ async fn match_live_preview_send(
             Err(error) => panic!("fake video must match its active dispatch and payload: {error}"),
         }
     };
-    if kind == "archive" {
-        return Ok(None);
-    }
-    assert_eq!(kind, "preview");
-    assert_eq!(preview_incident, Some(incident));
-    Ok(Some(HeldPreviewSend {
-        attempt,
-        job,
-        incident,
-        media,
-        payload: payload.to_vec(),
-    }))
+    Ok((
+        CapturedAutomaticSend {
+            attempt,
+            job,
+            part,
+            incident,
+            media,
+            payload: payload.to_vec(),
+        },
+        kind,
+        preview_incident,
+    ))
 }
 
 #[test]
@@ -8920,8 +8937,74 @@ fn checked_runtime_live_preview_defers_before_creating_the_input_pair() {
     run_checked_live_preview(LivePreviewCase::Pressure);
 }
 
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_recovers_a_playable_prefix_on_disarm() {
+    run_checked_live_preview(LivePreviewCase::Interrupted);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_recovers_a_zero_grant_rollover_after_restart() {
+    run_checked_live_preview(LivePreviewCase::ZeroGrantRestart);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_recovers_a_converted_partial_copy() {
+    run_checked_live_preview(LivePreviewCase::CopyRestart);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_keeps_detached_history_during_a_new_incident() {
+    run_checked_live_preview(LivePreviewCase::Detached);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_reuses_the_detached_duration_cut() {
+    run_checked_live_preview(LivePreviewCase::DetachedDuration);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_waits_for_an_earlier_committed_cut() {
+    run_checked_live_preview(LivePreviewCase::LateCut);
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_delays_keep_unfinished_work_ineligible() {
+    use crate::recording::preview_engine::Checkpoint;
+
+    for point in [Checkpoint::Encode, Checkpoint::Probe, Checkpoint::Ready] {
+        run_checked_live_preview(LivePreviewCase::Delayed(point));
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_defers_a_second_rollover_under_playback_lease() {
+    run_checked_live_preview(LivePreviewCase::Leased { playback: true });
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_live_preview_defers_a_second_rollover_under_dispatch_lease() {
+    run_checked_live_preview(LivePreviewCase::Leased { playback: false });
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LivePreviewCase {
+    Interrupted,
+    ZeroGrantRestart,
+    CopyRestart,
+    Detached,
+    DetachedDuration,
+    LateCut,
+    Delayed(crate::recording::preview_engine::Checkpoint),
+    Leased { playback: bool },
     StalledArchive,
     ShortParts,
     CompetingParts,
@@ -8937,32 +9020,60 @@ const PREVIEW_END_NS: i64 = PREVIEW_TRIGGER_NS + 5_000_000_000;
 
 fn run_checked_live_preview(case: LivePreviewCase) {
     use crate::{
+        recording::preview_engine::Checkpoint,
         service::runtime::{CheckedArchiveRuntime as ArchiveRuntime, StartupCancellation},
-        storage::MediaError,
+        storage::{MediaError, MediaId},
         telegram::runtime::HostedClient,
         telegram::tests::{async_response, lookup_client, use_storage_policy, with_mock_send},
     };
 
     let _capture = real_time_archive_fixture();
     let fixture = Fixture::new();
+    let retrigger = case == LivePreviewCase::Detached;
+    let detached_duration = case == LivePreviewCase::DetachedDuration;
+    let detached = retrigger || detached_duration;
+    let late_cut = case == LivePreviewCase::LateCut;
+    let interrupted = case == LivePreviewCase::Interrupted;
+    let restart = case == LivePreviewCase::ZeroGrantRestart;
+    let copy_restart = case == LivePreviewCase::CopyRestart;
+    let checkpoint = match case {
+        LivePreviewCase::CopyRestart => Checkpoint::Copy,
+        LivePreviewCase::Delayed(point) => point,
+        _ => Checkpoint::Ready,
+    };
+    let leased = match case {
+        LivePreviewCase::Leased { playback } => Some(playback),
+        _ => None,
+    };
     let quiet_pressure = case == LivePreviewCase::QuietPressure;
-    let quiet = case == LivePreviewCase::QuietTail || quiet_pressure;
+    let quiet = case == LivePreviewCase::QuietTail || quiet_pressure || detached;
     let competing = case == LivePreviewCase::CompetingParts;
     let short = case == LivePreviewCase::ShortParts;
     let stalled = case == LivePreviewCase::StalledArchive;
     let pressure = case == LivePreviewCase::Pressure;
     let cap = match case {
         LivePreviewCase::ShortParts => 2,
-        LivePreviewCase::QuietTail | LivePreviewCase::CompetingParts => 5,
+        LivePreviewCase::DetachedDuration => 4,
+        LivePreviewCase::LateCut => 7,
+        LivePreviewCase::QuietTail
+        | LivePreviewCase::CompetingParts
+        | LivePreviewCase::ZeroGrantRestart
+        | LivePreviewCase::Leased { .. } => 5,
         _ => 30,
     };
     let settings_for = |spool| {
+        let slots = if quiet && !retrigger { 1 } else { 2 };
         let mut text = fixture
-            .archive_settings_text(true, "2001", cap, if quiet { 1 } else { 2 })
+            .archive_settings_text(true, "2001", cap, slots)
             .replace("output_fps = 10", "output_fps = 15")
             .replace("spool_bytes = 536870912", &format!("spool_bytes = {spool}"));
         if !quiet {
             text = text.replace("quiet_seconds = 1", "quiet_seconds = 10");
+        }
+        if retrigger {
+            text = text.replace("pre_roll_seconds = 3", "pre_roll_seconds = 1");
+        } else if detached_duration {
+            text = text.replace("pre_roll_seconds = 3", "pre_roll_seconds = 2");
         }
         if short {
             text = text
@@ -9001,19 +9112,40 @@ fn run_checked_live_preview(case: LivePreviewCase) {
         if quiet_pressure {
             store.initial_archive_journal_limit = Some(3_200);
         }
-        if stalled || quiet_pressure {
+        store.exhaust_journal_on_detach = retrigger;
+        store.exhaust_journal_after_detached_cut = detached_duration;
+        if late_cut {
+            store.force_next_archive_probe_cut();
+        }
+        if stalled || quiet_pressure || detached || late_cut {
             store.stall_next_mux(move || {
                 mux_entered.send(()).unwrap();
                 let _ = mux_gate.recv_timeout(ARCHIVE_WAIT);
             });
         }
-        store.stall_next_preview_ready(move |stop| {
+        let pause = move |stop: &AtomicBool| {
             preview_entered.send(()).unwrap();
             while !stop.load(Ordering::Acquire)
                 && preview_gate.recv_timeout(POLL) == Err(mpsc::RecvTimeoutError::Timeout)
             {
             }
-        });
+        };
+        store.stall_next_preview(checkpoint, pause);
+    }
+
+    if late_cut {
+        // Hold the first range scan until the recorder plans the handoff.
+        // The producer then has to wait for the real, shorter floor.
+        db.execute_batch(
+            "CREATE TRIGGER wait_for_preview_rollover BEFORE INSERT ON live_preview_ranges
+             WHEN NOT EXISTS (
+                 SELECT 1 FROM recording_rollovers r JOIN media m ON m.id = r.parent
+                 JOIN owned_preview_requests p ON p.first_part = m.part
+                 WHERE p.incident = NEW.incident
+             )
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
     }
 
     let max_video = settings.delivery().video_max_bytes;
@@ -9024,8 +9156,28 @@ fn run_checked_live_preview(case: LivePreviewCase) {
     let startup = StartupCancellation::default();
     startup.claim().unwrap();
     let database = fixture.0.join("state/surveillance.db");
+    let bind = move |settings: &Settings, _: Control, store: &MediaStorage| {
+        let mut client = lookup_client(settings);
+        use_storage_policy(&mut client, store);
+        let (client, _) = with_mock_send(client, move |request| {
+            let database = database.clone();
+            let send_entered = send_entered.clone();
+            async move {
+                if let Some(send) = match_live_preview_send(request, &database).await? {
+                    let (release_send, gate) = tokio::sync::oneshot::channel();
+                    send_entered.send((send, release_send)).unwrap();
+                    gate.await.map_err(|_| crate::telegram::Failure::Exchange)?;
+                }
+                Ok(async_response(
+                    200,
+                    r#"{"ok":true,"result":{"message_id":63,"chat":{"id":2001}}}"#,
+                ))
+            }
+        });
+        Ok(HostedClient::default().bind(client, store))
+    };
     let runtime: ArchiveRuntime = ArchiveRuntime::start_replay(
-        settings,
+        settings_for(minimum),
         replay,
         startup,
         (),
@@ -9050,26 +9202,7 @@ fn run_checked_live_preview(case: LivePreviewCase) {
                 }))
             }
         },
-        move |settings, _, store| {
-            let mut client = lookup_client(settings);
-            use_storage_policy(&mut client, store);
-            let (client, _) = with_mock_send(client, move |request| {
-                let database = database.clone();
-                let send_entered = send_entered.clone();
-                async move {
-                    if let Some(send) = match_live_preview_send(request, &database).await? {
-                        let (release_send, gate) = tokio::sync::oneshot::channel();
-                        send_entered.send((send, release_send)).unwrap();
-                        gate.await.map_err(|_| crate::telegram::Failure::Exchange)?;
-                    }
-                    Ok(async_response(
-                        200,
-                        r#"{"ok":true,"result":{"message_id":63,"chat":{"id":2001}}}"#,
-                    ))
-                }
-            });
-            Ok(HostedClient::default().bind(client, store))
-        },
+        bind.clone(),
     )
     .unwrap();
     let (release_mux, release_preview) = (release_mux, release_preview);
@@ -9099,7 +9232,7 @@ fn run_checked_live_preview(case: LivePreviewCase) {
     }
     // Occupy the archive transfer lane and leave enough space for writer
     // allowances but too little for the joint source pair and producer grant.
-    let transfer = (pressure || competing).then(|| {
+    let transfer = (pressure || competing || restart || leased.is_some()).then(|| {
         let spool = store.lock().unwrap().checked_transfer_spool();
         eventually(|| {
             match spool.reserve_shared(
@@ -9112,9 +9245,11 @@ fn run_checked_live_preview(case: LivePreviewCase) {
             }
         })
     });
-    let filler = (pressure || competing).then(|| {
+    let filler = (pressure || competing || restart).then(|| {
         let withheld = if competing {
             2 * allowance
+        } else if restart {
+            allowance
         } else {
             preview_source
         };
@@ -9129,13 +9264,37 @@ fn run_checked_live_preview(case: LivePreviewCase) {
     });
     let (mut start, triggered) = start_motion();
     let brightness = std::cell::Cell::new(100);
+    let new_motion = std::cell::Cell::new(false);
+    let hold_stimulus = std::cell::Cell::new(false);
+    let duration_cut = std::cell::Cell::new(None);
     let feed = |start: Instant| {
+        if hold_stimulus.get() {
+            return;
+        }
         let ms = start.elapsed().as_millis() as u64;
         let last = detector.elapsed().as_millis() as u64;
         if ms >= last + 200 {
-            let level = if !quiet {
+            if detached_duration && duration_cut.get().is_none() {
+                duration_cut.set(
+                    db.query_row(
+                        "SELECT cut_ns FROM recording_rollovers WHERE successor IS NULL",
+                        [],
+                        |row| row.get::<_, u64>(0),
+                    )
+                    .ok(),
+                );
+            }
+            let level = if !quiet && leased.is_none() {
                 100
-            } else if ms >= if quiet_pressure { 3_700 } else { 2_500 } {
+            } else if !new_motion.get()
+                && quiet
+                && ms
+                    >= if quiet_pressure || detached {
+                        3_700
+                    } else {
+                        2_500
+                    }
+            {
                 0
             } else if brightness.get() == 180 {
                 60
@@ -9171,7 +9330,84 @@ fn run_checked_live_preview(case: LivePreviewCase) {
         );
         assert!(send_wait.try_recv().is_err());
     };
-    if quiet_pressure {
+    if interrupted {
+        let part = archive_query(|| {
+            db.query_row(
+                "SELECT first_part FROM owned_preview_requests WHERE incident = ?",
+                [first],
+                |row| row.get::<_, i64>(0),
+            )
+        });
+        eventually_within(ARCHIVE_WAIT, || {
+            feed(start);
+            let journal = archive_checkpoint_journal(&fixture, &db, part)?;
+            journal
+                .lines()
+                .filter(|line| line.contains("h264-idr"))
+                .any(|line| {
+                    let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                    fields[4].parse::<i64>().unwrap() + fields[6].parse::<i64>().unwrap()
+                        > 3_000_000_000
+                })
+                .then_some(())
+        });
+        control(Command::Disarm, DesiredState::Disarmed);
+        transport.wait_state(|status| status.camera == TrackState::Stopped);
+    }
+    if quiet_pressure || detached {
+        let mut mux_stalled = false;
+        let cut = eventually_within(ARCHIVE_WAIT, || {
+            feed(start);
+            mux_stalled |= mux_wait.try_recv().is_ok();
+            if !mux_stalled {
+                return None;
+            }
+            db.query_row(
+                "SELECT r.cut_ns FROM owned_preview_requests p JOIN media m ON m.part = p.first_part
+                 JOIN recording_rollovers r ON r.parent = m.id
+                 WHERE p.incident = ? AND r.successor IS NULL AND m.recording_stop_ns < p.closed_ns
+                   AND p.closed_ns = p.end_ns AND (NOT ?2 OR m.live_preview_tail = 1)
+                   AND NOT EXISTS (SELECT 1 FROM live_preview_reservations s WHERE s.incident = p.incident)",
+                (first, detached), |row| row.get::<_, u64>(0),
+            ).ok()
+        });
+        assert_ineligible(first);
+        if detached_duration {
+            assert_eq!(duration_cut.get(), Some(cut));
+            assert!(!store.lock().unwrap().exhaust_journal_after_detached_cut);
+        }
+        if retrigger {
+            let at = start.elapsed().as_millis() as u64;
+            detector.trigger(at, 1, 100);
+            new_motion.set(true);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            eventually_within(ARCHIVE_WAIT, || {
+                feed(start);
+                assert!(
+                    Instant::now() < deadline,
+                    "detached preview did not overlap a new writer: {:?}; {:?}; {:?}",
+                    transport.state(),
+                    transport.notices(),
+                    archive_rollover_state(&db)
+                );
+                db.query_row(
+                    "SELECT 1 FROM owned_preview_requests older JOIN owned_preview_requests newer
+                     ON older.epoch = newer.epoch AND older.incident < newer.incident
+                     JOIN media m ON m.part = newer.first_part
+                     WHERE older.incident = ? AND m.phase = 'writing' AND m.replay_source_bytes > 0",
+                    [first], |_| Ok(()),
+                ).ok()
+            });
+            // Keep the new window open while capture advances beyond the old
+            // cut's ordinary history lifetime and the older preview recovers.
+            hold_stimulus.set(true);
+            eventually_within(ARCHIVE_WAIT, || {
+                (start.elapsed().as_nanos() >= u128::from(cut) + 8_300_000_000).then_some(())
+            });
+        }
+        release_mux.send(()).unwrap();
+    }
+    if late_cut {
         let mut mux_stalled = false;
         eventually_within(ARCHIVE_WAIT, || {
             feed(start);
@@ -9182,9 +9418,9 @@ fn run_checked_live_preview(case: LivePreviewCase) {
             db.query_row(
                 "SELECT 1 FROM owned_preview_requests p JOIN media m ON m.part = p.first_part
                  JOIN recording_rollovers r ON r.parent = m.id
-                 WHERE p.incident = ? AND r.successor IS NULL AND m.recording_stop_ns < p.closed_ns
-                   AND p.closed_ns = p.end_ns
-                   AND NOT EXISTS (SELECT 1 FROM live_preview_reservations s WHERE s.incident = p.incident)",
+                 WHERE p.incident = ? AND r.floor_ns IS NULL AND r.cut_ns > p.end_ns
+                   AND p.closed_ns = p.end_ns AND p.retry_ms > 0
+                   AND NOT EXISTS (SELECT 1 FROM live_preview_ranges l WHERE l.incident = p.incident)",
                 [first], |_| Ok(()),
             ).ok()
         });
@@ -9201,7 +9437,7 @@ fn run_checked_live_preview(case: LivePreviewCase) {
                    AND (SELECT count(*) FROM live_preview_ranges l WHERE l.incident = r.incident) >= ?2
                    AND NOT EXISTS (SELECT 1 FROM live_preview_reservations s WHERE s.incident = r.incident)
                    AND NOT EXISTS (SELECT 1 FROM media m WHERE m.spool_incident = r.incident AND m.owned_preview = 1)",
-                (incident, if competing { 2 } else { 1 }), |_| Ok(()),
+                (incident, if competing || restart || leased.is_some() { 2 } else { 1 }), |_| Ok(()),
             ).ok()
         });
         assert_ineligible(incident);
@@ -9251,8 +9487,8 @@ fn run_checked_live_preview(case: LivePreviewCase) {
         }));
         expected.push(second);
     }
-    if let Some(filler) = filler {
-        let producer = crate::storage::MediaProducer::new(&store);
+    let release_capacity = |store: &Mutex<MediaStorage>, filler: MediaId| {
+        let producer = crate::storage::MediaProducer::new(store);
         eventually(|| match producer.retire_at(filler, clock_ms()) {
             Ok(()) => Some(()),
             Err(MediaError::Unavailable) => db
@@ -9266,21 +9502,89 @@ fn run_checked_live_preview(case: LivePreviewCase) {
             Err(MediaError::State(StorageError::Busy)) => None,
             Err(error) => panic!("fixture could not return spool capacity: {error}"),
         });
+    };
+    if let Some(filler) = filler.filter(|_| !restart) {
+        release_capacity(&store, filler);
     }
-    let readiness_deadline = triggered + Duration::from_secs(7);
-    eventually_within(
-        if stalled {
-            readiness_deadline.saturating_duration_since(Instant::now())
-        } else {
-            ARCHIVE_WAIT
-        },
-        || {
-            feed(start);
-            preview_wait.try_recv().ok()
-        },
-    );
-    let (paused_incident, paused_media, sources, pair, handoff): (i64, i64, u64, u64, Option<u64>) =
+    let reopen = |filler| {
+        let settings = settings_for(minimum);
+        let replay = MediaStorage::prepare(
+            &settings,
+            crate::storage::StoragePreflight::check(&settings).unwrap(),
+        )
+        .unwrap()
+        .startup_replay();
+        let startup = StartupCancellation::default();
+        startup.claim().unwrap();
+        let owner = replay.shared_storage();
+        let runtime = ArchiveRuntime::start_replay(
+            settings,
+            replay,
+            startup,
+            (),
+            |_, _, _| panic!("the disarmed runtime must only recover durable files"),
+            bind.clone(),
+        )
+        .unwrap();
+        if let Some(filler) = filler {
+            release_capacity(&owner, filler);
+        }
+        runtime
+    };
+    let saved_ranges = |incident| -> Vec<(i64, u64, u64, Vec<u8>)> {
         archive_query(|| {
+            let mut query = db.prepare(
+                "SELECT l.media, l.checkpoint_source_end, l.checkpoint_journal_end, l.digest
+                 FROM live_preview_ranges l JOIN media m ON m.id = l.media
+                 WHERE l.incident = ? AND m.replay_source_bytes >= l.checkpoint_source_end
+                   AND m.replay_journal_bytes >= l.checkpoint_journal_end ORDER BY l.media",
+            )?;
+            query
+                .query_map([incident], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect()
+        })
+    };
+    let mut resumed = None;
+    let mut converted = None;
+    let mut original_runtime = Some(runtime);
+    let mut original_owner = Some(store);
+    let mut transfer = transfer;
+    if restart {
+        let ranges = saved_ranges(first);
+        assert!(ranges.len() >= 2);
+        control(Command::Disarm, DesiredState::Disarmed);
+        drop(transfer.take());
+        original_runtime.take().unwrap().shutdown().unwrap();
+        drop(original_owner.take());
+        assert_eq!(saved_ranges(first), ranges);
+        assert_ineligible(first);
+        resumed = Some(reopen(filler));
+    }
+    let mut held_media = None;
+    if !restart {
+        let readiness_deadline = triggered + Duration::from_secs(7);
+        eventually_within(
+            if stalled {
+                readiness_deadline.saturating_duration_since(Instant::now())
+            } else {
+                ARCHIVE_WAIT
+            },
+            || {
+                if !interrupted {
+                    feed(start);
+                }
+                preview_wait.try_recv().ok()
+            },
+        );
+        let (paused_incident, paused_media, sources, pair, handoff): (
+            i64,
+            i64,
+            u64,
+            u64,
+            Option<u64>,
+        ) = archive_query(|| {
             db.query_row(
                 "SELECT s.incident, m.id,
                     (SELECT count(*) FROM live_preview_ranges l JOIN media a ON a.id = l.media
@@ -9301,64 +9605,167 @@ fn run_checked_live_preview(case: LivePreviewCase) {
                 },
             )
         });
-    assert!(expected.contains(&paused_incident));
-    assert_ineligible(paused_incident);
-    let min_sources = if short {
-        3
-    } else if quiet_pressure || competing {
-        2
-    } else {
-        1
-    };
-    assert!(
-        sources >= min_sources && pair > 0,
-        "{case:?}: {sources} contributors, {pair} bytes, {:?}",
-        archive_rollover_state(&db)
-    );
-    if competing || short {
-        assert_eq!(handoff, Some(allowance));
-        assert!(pair <= allowance);
-    }
-    if quiet {
-        assert!(archive_query(|| {
-            db.query_row(
-                "SELECT r.trigger_ns < m.recording_stop_ns
+        assert!(expected.contains(&paused_incident));
+        held_media = Some(paused_media);
+        assert_ineligible(paused_incident);
+        let min_sources = if short {
+            3
+        } else if quiet_pressure || competing || detached || late_cut || leased.is_some() {
+            2
+        } else {
+            1
+        };
+        assert!(
+            sources >= min_sources && pair > 0,
+            "{case:?}: {sources} contributors, {pair} bytes, {:?}",
+            archive_rollover_state(&db)
+        );
+        if competing || short {
+            assert_eq!(handoff, Some(allowance));
+            assert!(pair <= allowance);
+        }
+        if late_cut {
+            let (planned, floor, saved, parent, successor): (i64, i64, i64, Vec<u8>, Vec<u8>) =
+                archive_query(|| {
+                    db.query_row(
+                        "SELECT r.cut_ns, r.floor_ns, a.cut_ns, a.records, b.records
+                     FROM recording_rollovers r JOIN live_preview_ranges a ON a.media = r.parent
+                     JOIN live_preview_ranges b ON b.media = r.successor AND b.incident = a.incident
+                     WHERE a.incident = ?",
+                        [first],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
+                });
+            assert!(floor < PREVIEW_END_NS && PREVIEW_END_NS < planned);
+            assert_eq!(floor, saved);
+            let owns_straddling_aac = |records: &[u8]| {
+                records.as_chunks::<56>().0.iter().any(|record| {
+                    let start = i64::from_le_bytes(record[40..48].try_into().unwrap());
+                    let end = i64::from_le_bytes(record[48..56].try_into().unwrap());
+                    end - start == 64_000_000 && start < floor && floor < end
+                })
+            };
+            assert!(!owns_straddling_aac(&parent));
+            assert!(owns_straddling_aac(&successor));
+        }
+        if quiet {
+            assert!(archive_query(|| {
+                db.query_row(
+                    "SELECT r.trigger_ns < m.recording_stop_ns
                     AND m.recording_stop_ns < r.closed_ns AND r.closed_ns = r.end_ns
                     AND (m.live_preview_tail = 1 OR ?2)
              FROM owned_preview_requests r JOIN media m ON m.part = r.first_part
              WHERE r.incident = ?1",
-                (first, quiet_pressure),
-                |row| row.get::<_, bool>(0),
-            )
-        }));
-    }
-    release_preview.send(()).unwrap();
-    if let Some(previous) = previous {
-        assert_eq!(paused_incident, first);
-        eventually_within(
-            readiness_deadline.saturating_duration_since(Instant::now()),
-            || {
+                    (first, quiet_pressure || detached),
+                    |row| row.get::<_, bool>(0),
+                )
+            }));
+        }
+        if let LivePreviewCase::Delayed(point) = case {
+            let phase = if point == Checkpoint::Ready {
+                "publishing"
+            } else {
+                "writing"
+            };
+            let publish_after = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < publish_after {
                 feed(start);
-                db.query_row(
-                    "SELECT 1 FROM ready_media_jobs r JOIN media_jobs j ON j.id = r.id
+                assert_ineligible(first);
+                assert!(archive_query(|| db.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM media WHERE id = ? AND phase = ?)",
+                    (paused_media, phase),
+                    |row| row.get::<_, bool>(0),
+                )));
+                thread::sleep(POLL);
+            }
+        }
+        if copy_restart {
+            assert!(archive_query(|| db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM media WHERE id = ? AND phase = 'writing'
+             AND replay_source_bytes IS NULL AND replay_journal_bytes IS NULL)",
+                [paused_media],
+                |row| row.get::<_, bool>(0),
+            )));
+            control(Command::Disarm, DesiredState::Disarmed);
+            transport.0.request_shutdown();
+            original_runtime.take().unwrap().join().unwrap();
+            assert_ineligible(first);
+            drop(original_owner.take());
+            let spool = fixture.0.join("spool");
+            fs::remove_file(spool.join(format!("live-preview-{first}-0.journal"))).unwrap();
+            fs::write(
+                spool.join(format!("media-{paused_media}.stage-0")),
+                b"partial copy",
+            )
+            .unwrap();
+            converted = Some(paused_media);
+            resumed = Some(reopen(None));
+        } else {
+            release_preview.send(()).unwrap();
+        }
+        if let Some(previous) = previous {
+            assert_eq!(paused_incident, first);
+            eventually_within(
+                readiness_deadline.saturating_duration_since(Instant::now()),
+                || {
+                    feed(start);
+                    db.query_row(
+                        "SELECT 1 FROM ready_media_jobs r JOIN media_jobs j ON j.id = r.id
                      WHERE j.media = ?1 AND j.incident_key = ?2 AND j.route = 2001
                        AND j.kind = 'preview'
                        AND EXISTS (SELECT 1 FROM media WHERE id = ?3 AND phase != 'ready')",
-                    (paused_media, first, previous),
-                    |_| Ok(()),
-                )
-                .ok()
-            },
-        );
-        assert!(
-            Instant::now() <= readiness_deadline,
-            "preview readiness committed after the seven-second deadline"
-        );
+                        (paused_media, first, previous),
+                        |_| Ok(()),
+                    )
+                    .ok()
+                },
+            );
+            assert!(
+                Instant::now() <= readiness_deadline,
+                "preview readiness committed after the seven-second deadline"
+            );
+        }
     }
 
+    let assert_released = |incident| {
+        eventually(|| {
+            db.query_row(
+                "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM live_preview_ranges WHERE incident = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM live_preview_reservations WHERE incident = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM live_preview_handoffs WHERE incident = ?1)",
+                [incident],
+                |_| Ok(()),
+            )
+            .ok()
+        });
+    };
+    let settle = |sent: &CapturedAutomaticSend, budget| {
+        eventually_within(budget, || {
+            db.query_row(
+            "SELECT 1 FROM delivery_attempts a JOIN delivery_parts p ON p.job = a.job AND p.ordinal = a.part
+             JOIN media_jobs j ON j.id = a.job
+             WHERE a.id = ?1 AND j.id = ?2 AND j.media_key = ?3 AND j.incident_key = ?4
+               AND a.part = ?5 AND j.route = 2001 AND a.outcome = 'accepted'
+               AND j.confirmed = 1 AND p.receipt = '63'",
+            (sent.attempt, sent.job, sent.media, sent.incident, sent.part),
+            |_| Ok(()),
+        ).ok()
+        });
+    };
+    let mut competing_payloads = Vec::new();
     while !expected.is_empty() {
         let (sent, release_send) = eventually_within(ARCHIVE_WAIT, || {
-            feed(start);
+            if !interrupted && resumed.is_none() {
+                feed(start);
+            }
             send_wait.try_recv().ok()
         });
         let index = expected
@@ -9366,26 +9773,44 @@ fn run_checked_live_preview(case: LivePreviewCase) {
             .position(|&id| id == sent.incident)
             .expect("one send per expected incident");
         expected.remove(index);
-        let (trigger, end, published, dispatched) = archive_query(|| {
-            db.query_row(
-            "SELECT r.trigger_ns, r.end_ns, m.published_ms, a.dispatched_ms
+        let (trigger, end, published, dispatched, input_end, input_interrupted) = archive_query(
+            || {
+                db.query_row(
+            "SELECT r.trigger_ns, r.end_ns, m.published_ms, a.dispatched_ms, r.input_end_ns, r.input_interrupted
              FROM owned_preview_requests r JOIN media m ON m.spool_incident = r.incident
              JOIN media_jobs j ON j.media = m.id AND j.incident_key = r.incident
              JOIN delivery_attempts a ON a.job = j.id
              WHERE r.incident = ?1 AND m.id = ?2 AND j.id = ?3 AND a.id = ?4
-               AND j.route = 2001 AND m.phase = 'ready' AND r.custody_acquired = 1 AND r.closed_ns = r.end_ns
-               AND r.input_end_ns = r.end_ns AND r.input_interrupted = 0
+               AND j.route = 2001 AND m.phase = 'ready' AND r.custody_acquired = 1
+               AND r.input_end_ns <= r.closed_ns
                AND a.outcome IS NULL AND a.deadline_ms > ?5",
             (sent.incident, sent.media, sent.job, sent.attempt, clock_ms()),
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?)),
+                row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, bool>(5)?)),
         )
-        });
+            },
+        );
         assert_eq!((trigger, end), (PREVIEW_TRIGGER_NS, PREVIEW_END_NS));
-        assert!((0..=2_000).contains(&(dispatched - published)));
-        assert_preview_payload(&fixture, &sent.payload, PREVIEW_TRIGGER_NS, PREVIEW_END_NS);
+        assert!(
+            (0..=2_000).contains(&(dispatched - published)),
+            "{case:?}: incident {}, attempt {}, published at {published}, dispatched at {dispatched}",
+            sent.incident,
+            sent.attempt,
+        );
+        assert_eq!(input_interrupted, interrupted);
+        if interrupted {
+            assert!((2_500_000_000..PREVIEW_END_NS).contains(&input_end));
+        } else {
+            assert_eq!(input_end, PREVIEW_END_NS);
+        }
+        if let Some(media) = converted {
+            assert_eq!(sent.media, media);
+        }
+        if !competing {
+            assert_preview_payload(&fixture, &sent.payload, PREVIEW_TRIGGER_NS, input_end);
+        }
         if let Some(previous) = previous {
-            assert_eq!(sent.media, paused_media);
+            assert_eq!(Some(sent.media), held_media);
             let checkpoint = || {
                 archive_query(|| {
                     db.query_row(
@@ -9403,23 +9828,137 @@ fn run_checked_live_preview(case: LivePreviewCase) {
             });
             assert_eq!(transport.state().lifecycle.actual, ActualState::Recording);
         }
-        release_send.send(()).unwrap();
-        eventually(|| {
-            db.query_row(
-            "SELECT 1 FROM delivery_attempts a JOIN delivery_parts p ON p.job = a.job AND p.ordinal = a.part
-             JOIN media_jobs j ON j.id = a.job
-             WHERE a.id = ?1 AND j.id = ?2 AND j.media_key = ?3 AND j.incident_key = ?4
-               AND j.route = 2001 AND a.outcome = 'accepted' AND j.confirmed = 1 AND p.receipt = '63'",
-            (sent.attempt, sent.job, sent.media, sent.incident),
-            |_| Ok(()),
-        ).ok()
-        });
+        let mut release_send = Some(release_send);
+        let reader = if leased == Some(true) && sent.incident == first {
+            let owner = original_owner.as_ref().unwrap();
+            let id = eventually(|| owner.lock().unwrap().storage().recent_incidents().ok())
+                .into_iter()
+                .find(|incident| incident.id.get() == first)
+                .unwrap()
+                .id;
+            let reader = eventually(|| {
+                crate::storage::MediaProducer::new(owner)
+                    .open_event_playback(id, sent.media as u64, true, &AtomicBool::new(false))
+                    .ok()
+                    .flatten()
+            });
+            release_send.take().unwrap().send(()).unwrap();
+            settle(&sent, WAIT);
+            Some(reader)
+        } else {
+            None
+        };
+        if let Some(playback) = leased.filter(|_| sent.incident == first) {
+            control(Command::Disarm, DesiredState::Disarmed);
+            transport.wait_state(|status| status.camera == TrackState::Stopped);
+            eventually_within(ARCHIVE_WAIT, || {
+                db.query_row(
+                    "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM media
+                     WHERE part IS NOT NULL AND phase IN ('writing', 'publishing'))",
+                    [],
+                    |_| Ok(()),
+                )
+                .ok()
+            });
+            control(Command::Arm, DesiredState::Armed);
+            (start, _) = start_motion();
+            let second = incident_after(first);
+            wait_for_refusal(second, start);
+            assert!(
+                fixture
+                    .0
+                    .join("spool")
+                    .join(format!("preview-{}.mp4", sent.media))
+                    .is_file()
+            );
+            if !playback {
+                assert!(archive_query(|| db.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM delivery_attempts WHERE id = ?1 AND job = ?2
+                     AND outcome IS NULL AND dispatched_ms IS NOT NULL AND deadline_ms > ?3)",
+                    (sent.attempt, sent.job, clock_ms()),
+                    |row| row.get::<_, bool>(0),
+                )));
+            }
+            let ranges = saved_ranges(second);
+            control(Command::Disarm, DesiredState::Disarmed);
+            drop(transfer.take());
+            original_runtime.take().unwrap().shutdown().unwrap();
+            if let Some(release_send) = release_send.take() {
+                assert!(release_send.send(()).is_err());
+                assert!(archive_query(|| db.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM delivery_attempts a
+                     JOIN media_jobs j ON j.id = a.job
+                     JOIN delivery_parts p ON p.job = a.job AND p.ordinal = a.part
+                     WHERE a.id = ?1 AND j.id = ?2 AND j.incident_key = ?3 AND j.media_key = ?4
+                       AND a.outcome = 'ambiguous' AND j.possible_duplicate = 1
+                       AND p.receipt IS NULL)",
+                    (sent.attempt, sent.job, first, sent.media),
+                    |row| row.get::<_, bool>(0),
+                )));
+            }
+            assert_eq!(saved_ranges(second), ranges);
+            assert_ineligible(second);
+            drop(reader);
+            drop(original_owner.take());
+            let resumed = reopen(None);
+            let mut pending = vec![second];
+            if !playback {
+                pending.push(first);
+            }
+            let deadline = Instant::now() + ARCHIVE_WAIT;
+            while !pending.is_empty() {
+                let (offer, release) = send_wait
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| {
+                        panic!("waiting for preview incidents {pending:?}: {error}")
+                    });
+                let index = pending
+                    .iter()
+                    .position(|&incident| incident == offer.incident)
+                    .expect("one offer per pending incident");
+                if offer.incident == second {
+                    assert_preview_payload(
+                        &fixture,
+                        &offer.payload,
+                        PREVIEW_TRIGGER_NS,
+                        PREVIEW_END_NS,
+                    );
+                } else {
+                    assert_eq!(
+                        (offer.job, offer.part, offer.media),
+                        (sent.job, sent.part, sent.media)
+                    );
+                    assert_ne!(offer.attempt, sent.attempt);
+                    assert_eq!(offer.payload, sent.payload);
+                }
+                release.send(()).unwrap();
+                settle(
+                    &offer,
+                    WAIT.min(deadline.saturating_duration_since(Instant::now())),
+                );
+                assert!(Instant::now() <= deadline);
+                pending.remove(index);
+            }
+            assert_released(second);
+            resumed.shutdown().unwrap();
+            return;
+        }
+        release_send.unwrap().send(()).unwrap();
+        settle(&sent, WAIT);
         assert!((0..=15_000).contains(&(clock_ms() - published)));
+        assert_released(sent.incident);
+        if competing {
+            competing_payloads.push((sent.payload, input_end));
+        }
+    }
+    // Let both sends settle on the sole preview worker before running the decoders.
+    for (payload, input_end) in competing_payloads {
+        assert_preview_payload(&fixture, &payload, PREVIEW_TRIGGER_NS, input_end);
     }
     assert!(send_wait.try_recv().is_err());
     drop(release_mux);
     drop(transfer);
-    runtime.shutdown().unwrap();
+    resumed.or(original_runtime).unwrap().shutdown().unwrap();
 }
 
 fn assert_preview_payload(fixture: &Fixture, bytes: &[u8], trigger_ns: i64, end_ns: i64) {
@@ -9463,11 +10002,19 @@ fn assert_preview_payload(fixture: &Fixture, bytes: &[u8], trigger_ns: i64, end_
     let seconds: f64 = probe(&["-show_entries", "format=duration", "-of", "csv=p=0"])
         .parse()
         .unwrap();
-    assert!((seconds - 5.0).abs() <= 0.140, "preview duration {seconds}");
+    let span = end_ns - trigger_ns;
+    assert!(
+        (seconds - span as f64 / 1e9).abs() <= 0.140,
+        "preview duration {seconds}"
+    );
 
     let cadence = 15;
     let first_tick = (trigger_ns * cadence + 999_999_999) / 1_000_000_000;
     let first_ns = first_tick * 1_000_000_000 / cadence - trigger_ns;
+    let end_us = span / 1_000;
+    let frames =
+        ((trigger_ns + end_us * 1_000) * cadence + 999_999_999) / 1_000_000_000 - first_tick;
+    let expected_samples = end_us * 16_000 / 1_000_000;
     let timeline = |track| -> Probe {
         serde_json::from_str(&probe(&[
             "-select_streams",
@@ -9489,9 +10036,9 @@ fn assert_preview_payload(fixture: &Fixture, bytes: &[u8], trigger_ns: i64, end_
     assert_eq!(picture_stream.start_pts, first_ns / 1_000);
     assert_eq!(
         picture_stream.start_pts + picture_stream.duration_ts,
-        (end_ns - trigger_ns) / 1_000
+        end_us
     );
-    assert_eq!(pictures.frames.len(), 75);
+    assert_eq!(pictures.frames.len(), frames as usize);
     for (index, frame) in pictures.frames.iter().enumerate() {
         let expected = (first_ns * cadence + index as i64 * 1_000_000_000) / (cadence * 1_000);
         assert_eq!(frame.pts, expected, "video frame {index}");
@@ -9504,7 +10051,7 @@ fn assert_preview_payload(fixture: &Fixture, bytes: &[u8], trigger_ns: i64, end_
     assert_eq!(sound_stream.sample_rate.as_deref(), Some("16000"));
     assert_eq!(sound_stream.channels, Some(1));
     assert_eq!(sound_stream.start_pts, 0);
-    assert_eq!(sound_stream.duration_ts, 80_000);
+    assert_eq!(sound_stream.duration_ts, expected_samples);
     let mut samples = 0;
     for frame in sound.frames {
         assert_eq!(frame.pts, samples, "native audio sample position");
@@ -9512,7 +10059,7 @@ fn assert_preview_payload(fixture: &Fixture, bytes: &[u8], trigger_ns: i64, end_
         assert!(count > 0);
         samples += count;
     }
-    assert_eq!(samples, 80_000);
+    assert_eq!(samples, expected_samples);
     let decode = |args: &[&str]| {
         let output = std::process::Command::new("ffmpeg")
             .args(["-nostdin", "-v", "error", "-xerror", "-i"])
@@ -9539,8 +10086,8 @@ fn assert_preview_payload(fixture: &Fixture, bytes: &[u8], trigger_ns: i64, end_
         "-f",
         "rawvideo",
     ]);
-    assert_eq!(audio.len(), 80_000 * 2);
-    assert_eq!(video.len(), 75);
+    assert_eq!(audio.len(), expected_samples as usize * 2);
+    assert_eq!(video.len(), frames as usize);
 
     let amplitude = |at: usize| {
         audio[(at - 160) * 2..(at + 160) * 2]
@@ -9558,7 +10105,9 @@ fn assert_preview_payload(fixture: &Fixture, bytes: &[u8], trigger_ns: i64, end_
         4_120_000_000,
         5_500_000_000,
     ] {
-        assert!(marker_ns + 80_000_000 < end_ns);
+        if marker_ns + 80_000_000 >= end_ns {
+            break;
+        }
         let picture = ((marker_ns * cadence + 500_000_000) / 1_000_000_000 - first_tick) as usize;
         assert!(
             video[picture] > 200,
@@ -9574,4 +10123,177 @@ fn assert_preview_payload(fixture: &Fixture, bytes: &[u8], trigger_ns: i64, end_
             "tone leads marker at {marker_ns}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_preview_waits_for_interrupted_writer_reconciliation() {
+    use crate::service::runtime::{BoundInterface, CheckedArchiveRuntime, StartupCancellation};
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = || fixture.archive_settings_with_routes(true, "2001");
+    runtime::checked(&settings());
+    let (db, incident, media, part) = stage_interrupted_archive(
+        &fixture,
+        settings(),
+        MediaStorage::open(&settings()).unwrap(),
+        TestSource::new(Effects::default(), None),
+    );
+    Storage::open(&settings())
+        .unwrap()
+        .commit_intent(DesiredState::Disarmed)
+        .unwrap();
+    let journal = archive_checkpoint_journal(&fixture, &db, part).unwrap();
+    let start = journal
+        .lines()
+        .find(|line| line.contains("h264-idr"))
+        .unwrap()
+        .split_ascii_whitespace()
+        .nth(4)
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    let trigger = start + 100_000_000;
+    db.execute(
+        "INSERT INTO owned_preview_requests(incident, first_part, epoch, trigger_ns, end_ns,
+             clock_ns, clock_ms, source_limit, journal_limit, output_limit, custody,
+             capture_generation, capture_audio, grace_ms)
+         VALUES (?1, ?2, 1, ?3, ?3 + 5000000000, ?3, ?4, 7340032, 327680, 7340032, 1, 1, 1, 86400000)",
+        (incident.id.get(), part, trigger, clock_ms() - 10_000),
+    ).unwrap();
+    let prepare = || {
+        MediaStorage::prepare(
+            &settings(),
+            crate::storage::StoragePreflight::check(&settings()).unwrap(),
+        )
+        .unwrap()
+        .startup_replay()
+    };
+    let mut before = prepare();
+    assert_eq!(
+        before.advance_durable(|| true).unwrap(),
+        crate::storage::StartupProgress::Cancelled
+    );
+    drop(before);
+
+    let replay = prepare();
+    let owner = replay.shared_storage();
+    let (entered, wait) = mpsc::channel();
+    let (release, stalled) = mpsc::channel::<()>();
+    owner.lock().unwrap().stall_next_mux(move || {
+        entered.send(()).unwrap();
+        let _ = stalled.recv_timeout(ARCHIVE_WAIT);
+    });
+    let startup = StartupCancellation::default();
+    startup.claim().unwrap();
+    let runtime = CheckedArchiveRuntime::start_replay(
+        settings(),
+        replay,
+        startup,
+        (),
+        |_, _, _| panic!("the disarmed runtime must only recover durable files"),
+        |_, _, _| Ok(BoundInterface::default()),
+    )
+    .unwrap();
+    let release = release;
+    wait.recv_timeout(ARCHIVE_WAIT).unwrap();
+    eventually(|| {
+        db.query_row(
+            "SELECT 1 FROM owned_preview_requests WHERE incident = ? AND retry_ms > 0",
+            [incident.id.get()],
+            |_| Ok(()),
+        )
+        .ok()
+    });
+    assert_eq!(
+        db.query_row(
+            "SELECT (SELECT count(*) FROM live_preview_reservations),
+                (SELECT terminal FROM owned_preview_requests WHERE incident = ?1),
+                (SELECT phase FROM media WHERE id = ?2)",
+            (incident.id.get(), media),
+            |row| Ok((
+                row.get::<_, u64>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, String>(2)?
+            )),
+        )
+        .unwrap(),
+        (0, false, "writing".into())
+    );
+    release.send(()).unwrap();
+    let bytes = eventually_within(ARCHIVE_WAIT, || {
+        db.query_row(
+        "SELECT m.source_bytes FROM media m JOIN owned_preview_requests r ON m.spool_incident = r.incident
+         WHERE r.incident = ? AND m.phase = 'ready' AND r.custody_acquired = 1",
+        [incident.id.get()], |row| row.get::<_, u64>(0),
+    ).ok()
+    });
+    assert!(bytes > 0);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn checked_runtime_closes_preview_after_archive_writer_initialization_fails() {
+    use crate::service::runtime::{BoundInterface, CheckedArchiveRuntime, StartupCancellation};
+    let _capture = real_time_archive_fixture();
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings_with_routes(false, "2001");
+    let replay = MediaStorage::prepare(&settings, runtime::checked(&settings))
+        .unwrap()
+        .startup_replay();
+    replay
+        .shared_storage()
+        .lock()
+        .unwrap()
+        .fail_next_handoff_journal_sync(libc::EIO);
+    let startup = StartupCancellation::default();
+    startup.claim().unwrap();
+    let detector = TestSource::new(Effects::default(), None);
+    let runtime = CheckedArchiveRuntime::start_replay(
+        settings,
+        replay,
+        startup,
+        (),
+        {
+            let detector = detector.clone();
+            move |capture, _, cancelled| {
+                let capture = capture.start_synthetic_surveillance(
+                    SyntheticInput::default(),
+                    Arc::clone(cancelled),
+                )?;
+                Ok(Box::new(GeneratedSource {
+                    capture,
+                    detector: detector.clone(),
+                    use_capture_clock: false,
+                }))
+            }
+        },
+        |_, _, _| Ok(BoundInterface::default()),
+    )
+    .unwrap();
+    let transport = Transport(runtime.control());
+    transport.intent(Command::Arm, DesiredState::Armed);
+    transport.wait_state(|status| status.camera == TrackState::Running);
+    detector.gray(0, 1, 0, true);
+    transport.actual(ActualState::Armed);
+    detector.trigger(650, 1, 100);
+    let db = fixture.connect();
+    let endpoint = eventually(|| {
+        db.query_row(
+            "SELECT trigger_ns, closed_ns, expires_ms - clock_ms - grace_ms
+         FROM owned_preview_requests WHERE interrupted = 1 AND terminal = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .ok()
+    });
+    assert_eq!(endpoint, (850_000_000, 850_000_000, 0));
+    runtime.shutdown().unwrap();
 }

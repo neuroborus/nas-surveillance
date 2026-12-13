@@ -836,6 +836,15 @@ impl PartStager {
         Ok(self.loss)
     }
 
+    #[cfg(test)]
+    pub(crate) fn exhaust_journal(&mut self) {
+        self.archive
+            .as_mut()
+            .expect("archive stager")
+            .limits
+            .journal_fragments = self.journal_used;
+    }
+
     pub(crate) fn reservation_full(&self) -> bool {
         self.loss
             .is_some_and(|loss| loss.reason == StageLossReason::ReservationFull)

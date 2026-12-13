@@ -622,6 +622,14 @@ impl ArchiveRecorder {
                     }
                 }
                 if tail.marked {
+                    #[cfg(test)]
+                    if store.lock().is_ok_and(|mut store| {
+                        std::mem::take(&mut store.exhaust_journal_on_detach)
+                            || (tail.stage.pressure_cut(i64::MAX) > capture_ns(tail.cut)
+                                && std::mem::take(&mut store.exhaust_journal_after_detached_cut))
+                    }) {
+                        tail.stage.exhaust_journal();
+                    }
                     let target = window.interrupted_at.unwrap_or(now).min(window.end);
                     session
                         .history

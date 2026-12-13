@@ -224,6 +224,18 @@ fn check_cloexec(file: &File) -> Result<(), PrepareError> {
     Ok(())
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Checkpoint {
+    Copy,
+    Encode,
+    Probe,
+    Ready,
+}
+
+#[cfg(test)]
+pub(crate) type EncodingPause<'a> = (Checkpoint, Box<dyn FnOnce() + 'a>);
+
 /// Replay the checked fragment prefix and prepare one preview. The deadline
 /// can shorten the engine's maximum runtime. Cancellation kills and reaps any
 /// active writer before the grant can return to its owner.
@@ -233,7 +245,14 @@ pub fn prepare(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<PreparedPreview, PrepareError> {
-    prepare_with_cancellation(request, grant, deadline, &|| cancel.load(Ordering::Acquire))
+    prepare_with_cancellation(
+        request,
+        grant,
+        deadline,
+        &|| cancel.load(Ordering::Acquire),
+        #[cfg(test)]
+        None,
+    )
 }
 
 pub(crate) fn prepare_with_cancellation(
@@ -241,9 +260,12 @@ pub(crate) fn prepare_with_cancellation(
     grant: Grant<'_>,
     deadline: Instant,
     cancel: &dyn Fn() -> bool,
+    #[cfg(test)] pause: Option<EncodingPause<'_>>,
 ) -> Result<PreparedPreview, PrepareError> {
     request.validate()?;
     let control = JobControl::new(deadline, cancel);
+    #[cfg(test)]
+    control.pause.replace(pause);
     control.check()?;
     let spool_meta = grant.spool.metadata()?;
     if request != grant.request {

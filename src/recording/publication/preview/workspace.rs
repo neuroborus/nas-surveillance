@@ -54,6 +54,8 @@ pub(super) fn alias(file: &File) -> PathBuf {
 pub(super) struct JobControl<'a> {
     deadline: Instant,
     cancel: &'a dyn Fn() -> bool,
+    #[cfg(test)]
+    pub(super) pause: std::cell::RefCell<Option<super::descriptor::EncodingPause<'a>>>,
 }
 
 impl<'a> JobControl<'a> {
@@ -61,6 +63,8 @@ impl<'a> JobControl<'a> {
         Self {
             deadline: deadline.min(Instant::now() + JOB_TIME),
             cancel,
+            #[cfg(test)]
+            pause: std::cell::RefCell::new(None),
         }
     }
 
@@ -70,6 +74,23 @@ impl<'a> JobControl<'a> {
 
     pub(super) fn cancelled(&self) -> bool {
         (self.cancel)()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_at(
+        &self,
+        checkpoint: super::descriptor::Checkpoint,
+    ) -> Result<(), PrepareError> {
+        if self
+            .pause
+            .borrow()
+            .as_ref()
+            .is_some_and(|(point, _)| *point == checkpoint)
+        {
+            let (_, gate) = self.pause.take().expect("matching preview checkpoint");
+            gate();
+        }
+        self.check()
     }
 
     pub(super) fn check(&self) -> Result<(), PrepareError> {

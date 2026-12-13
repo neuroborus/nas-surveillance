@@ -376,10 +376,10 @@ releasing custody. Accepted writes settle and saved intent survives. Terminal
 polling loss marks transport unavailable and leaves capture and delivery active.
 [Startup replay evidence](TESTING.md#bounded-startup-replay)
 
-Storage can reclaim a committed automatic preview after every destination
-is terminal and all its leases have stopped. It saves a deletion intent,
-unlinks the claimed file, syncs the spool directory, and removes the media
-row. Replay protects foreign entries and preserves terminal job history.
+A committed preview remains charged while a dispatch or playback lease holds
+it. Once all destinations are terminal and leases close, storage saves a
+deletion intent, unlinks the claimed file, syncs the spool directory and
+removes the media row. Replay protects foreign entries and keeps terminal job history.
 The media accounting trigger releases committed spool bytes when the row
 is deleted. Runtime callers can retry reclamation after the last lease drops.
 
@@ -454,9 +454,9 @@ cancellation check before external I/O, independently of reconciliation.
 Policy withdrawal cancels affected operations. Adapter I/O runs outside
 storage locks. Work that stops before external I/O records an unstarted
 dispatch. Recovery treats an unsettled dispatch marker as uncertain.
-Settlement checks admission and bound proof before each SQLite commit attempt.
-The verifier releases its lock before synchronous commit I/O. SQLite lock
-contention triggers a fresh authorization decision.
+Settlement rechecks admission and bound proof on each SQLite retry. The
+verifier releases its lock before commit I/O. After the adapter returns,
+receipts and other classified outcomes share the bounded shutdown retry window.
 
 Schema v7 records job and incident ID cutoffs when a delivery route is
 revoked. Reauthorization extends the job cutoff to include archives

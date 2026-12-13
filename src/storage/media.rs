@@ -1697,7 +1697,7 @@ impl PreparedMediaStorage {
 }
 
 #[cfg(test)]
-type PreviewReadyGate = Box<dyn FnOnce(&AtomicBool) + Send>;
+type PreviewGate = Box<dyn FnOnce(&AtomicBool) + Send>;
 
 /// The synchronous owner issues file handles for workers outside SQLite.
 pub struct MediaStorage {
@@ -1753,7 +1753,7 @@ pub struct MediaStorage {
     #[cfg(test)]
     stall_mux: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
-    stall_preview_ready: Mutex<Option<PreviewReadyGate>>,
+    stall_preview: Mutex<Option<(crate::recording::preview_engine::Checkpoint, PreviewGate)>>,
     #[cfg(test)]
     stall_successor_init: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
@@ -1774,6 +1774,10 @@ pub struct MediaStorage {
     next_rollover_limits: Option<RecordingLimits>,
     #[cfg(test)]
     pub(crate) initial_archive_journal_limit: Option<u64>,
+    #[cfg(test)]
+    pub(crate) exhaust_journal_on_detach: bool,
+    #[cfg(test)]
+    pub(crate) exhaust_journal_after_detached_cut: bool,
     #[cfg(test)]
     unreadable_snapshot: Option<MediaId>,
 }
@@ -2134,7 +2138,7 @@ impl MediaStorage {
             #[cfg(test)]
             stall_mux: None,
             #[cfg(test)]
-            stall_preview_ready: Mutex::default(),
+            stall_preview: Mutex::default(),
             #[cfg(test)]
             stall_successor_init: None,
             #[cfg(test)]
@@ -2155,6 +2159,10 @@ impl MediaStorage {
             next_rollover_limits: None,
             #[cfg(test)]
             initial_archive_journal_limit: None,
+            #[cfg(test)]
+            exhaust_journal_on_detach: false,
+            #[cfg(test)]
+            exhaust_journal_after_detached_cut: false,
             #[cfg(test)]
             unreadable_snapshot: None,
             owner,
@@ -2502,7 +2510,16 @@ impl MediaStorage {
         &self,
         stall: impl FnOnce(&AtomicBool) + Send + 'static,
     ) {
-        *self.stall_preview_ready.lock().unwrap() = Some(Box::new(stall));
+        self.stall_next_preview(crate::recording::preview_engine::Checkpoint::Ready, stall);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_next_preview(
+        &self,
+        checkpoint: crate::recording::preview_engine::Checkpoint,
+        stall: impl FnOnce(&AtomicBool) + Send + 'static,
+    ) {
+        *self.stall_preview.lock().unwrap() = Some((checkpoint, Box::new(stall)));
     }
 
     pub(crate) fn startup_admission(&self) -> Option<StartupAdmission> {

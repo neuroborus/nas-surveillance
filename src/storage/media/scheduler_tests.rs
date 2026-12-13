@@ -2748,6 +2748,66 @@ fn scheduler_settles_an_on_time_receipt_during_shutdown() {
 }
 
 #[test]
+fn scheduler_settles_a_cancelled_dispatch_during_busy_shutdown() {
+    let fixture = Fixture::new();
+    let settings = fixture.settings("delivery_routes = [2001]");
+    let now = wall_time_ms().unwrap();
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let event = store.start_incident(now).unwrap();
+    let media = preview(&mut store, event, now);
+    let job = job_for(&store, media, ROUTE);
+    let (_keep_sending, send_gate) = mpsc::channel();
+    let mut harness = Harness::new(
+        store,
+        now,
+        HashMap::from([(job, VecDeque::from([Step::Block(send_gate)]))]),
+    );
+    let (seen, stages) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    harness.scheduler.set_checkpoint_hook(move |stage| {
+        if matches!(
+            stage,
+            Checkpoint::BeforeReceipt | Checkpoint::DispatchOutcomeBusy
+        ) {
+            seen.send(stage).unwrap();
+            let _ = gate.lock().unwrap().recv_timeout(WATCHDOG);
+        }
+    });
+    harness.scheduler.tick().unwrap();
+    let (part, route) = harness.next_send();
+    assert_eq!((part.job, route), (job, ROUTE));
+
+    let external = rusqlite::Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+    external.execute_batch("BEGIN IMMEDIATE").unwrap();
+    harness.scheduler.handle().stop();
+    let shutdown = thread::spawn(move || harness.scheduler.run());
+    assert_eq!(
+        stages.recv_timeout(WATCHDOG).unwrap(),
+        Checkpoint::BeforeReceipt
+    );
+    release.send(()).unwrap();
+    let retried = stages.recv_timeout(WATCHDOG);
+    external.execute_batch("ROLLBACK").unwrap();
+    if retried.is_ok() {
+        release.send(()).unwrap();
+    }
+    shutdown.join().unwrap().unwrap();
+    assert_eq!(retried.unwrap(), Checkpoint::DispatchOutcomeBusy);
+    assert!(harness.events.try_recv().is_err());
+    drop(harness.store);
+
+    let reopened = MediaStorage::open(&settings).unwrap();
+    assert_eq!(
+        attempt_outcome(&reopened, job).as_deref(),
+        Some("ambiguous")
+    );
+    assert!(reopened.delivery_receipt(part).unwrap().is_none());
+    let status = reopened.delivery_status(job).unwrap();
+    assert!(status.possible_duplicate && status.ambiguity_notice_pending);
+}
+
+#[test]
 fn stalled_archive_unlink_keeps_preview_and_live_receipt_progressing() {
     use std::{
         fs,

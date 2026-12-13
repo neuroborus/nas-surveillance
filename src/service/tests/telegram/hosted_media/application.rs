@@ -4,7 +4,7 @@ use crate::{
     orchestrator::AdapterAvailability,
     service::{
         runtime::{CheckedArchiveRuntime, RuntimeError, StartupCancellation},
-        tests::{real_time_archive_fixture, runtime::checked},
+        tests::{match_automatic_video, real_time_archive_fixture, runtime::checked},
     },
     storage::StoragePreflight,
     telegram::{
@@ -76,6 +76,7 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
     let (photo_releases, held_photos) = mpsc::channel();
     let (preview_releases, held_previews) = mpsc::channel();
     let preview = Arc::new(preview);
+    let database = fixture.0.join("state/surveillance.db");
     let (mut client, _) = with_hosted_send(lookup_client(&settings()), move |request| {
         let polls = polls.clone();
         let replies = replies.clone();
@@ -86,6 +87,7 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
         let photo_releases = photo_releases.clone();
         let preview_releases = preview_releases.clone();
         let preview = preview.clone();
+        let database = database.clone();
         async move {
             match request.url().path() {
                 "/botsynthetic/getUpdates" => {
@@ -134,22 +136,20 @@ fn hosted_application_routes_control_and_settles_media_after_poll_fault() {
                     Ok(held(&photo_releases).await)
                 }
                 "/botsynthetic/sendVideo" => {
-                    let boundary = request.headers()["content-type"]
-                        .to_str()
-                        .unwrap()
-                        .strip_prefix("multipart/form-data; boundary=")
-                        .unwrap()
-                        .to_owned();
-                    let bytes = request_bytes(request).await?;
-                    let fields = bytes
-                        .strip_suffix(format!("\r\n--{boundary}--\r\n").as_bytes())
-                        .unwrap()
-                        .strip_suffix(preview.as_slice())
-                        .unwrap();
-                    let fields = std::str::from_utf8(fields).unwrap();
-                    assert!(fields.contains("name=\"chat_id\"\r\n\r\n2002\r\n"));
-                    assert!(fields.contains(&format!("Recording part {part}\r\n")));
-                    Ok(held(&preview_releases).await)
+                    let (send, kind, preview_incident) =
+                        match_automatic_video(request, &database, 2002).await?;
+                    if send.job == part.job.number() {
+                        assert_eq!(kind, "preview");
+                        assert_eq!(send.part, i64::try_from(part.ordinal).unwrap());
+                        assert_eq!(send.payload.as_slice(), preview.as_slice());
+                        return Ok(held(&preview_releases).await);
+                    }
+                    match kind.as_str() {
+                        "preview" => assert_eq!(preview_incident, Some(send.incident)),
+                        "archive" => {}
+                        _ => panic!("unexpected automatic video kind: {kind}"),
+                    }
+                    Ok(async_response(200, PREVIEW_RECEIPT))
                 }
                 path => panic!("unexpected dispatch: {path}"),
             }

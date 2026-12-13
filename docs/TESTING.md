@@ -709,7 +709,7 @@ Portable fake HTTP covers private-route lookup, timed expiry and renewal, cancel
 durable receipts and rate-limited archive splits. Workspace fixtures verify rollback,
 spool custody and archive replay. The synthetic gate includes four canonical and three
 mixed automatic cases covering preview progress during original and manual stalls,
-verification withdrawal and stable ambiguous-part retry.
+verification withdrawal and stable ambiguous-part retry. The hosted poll-fault fixture passed a focused run with the seeded preview held separately and later video requests matched to their own durable dispatch and payload.
 
 ### Expiring hosted route verification
 
@@ -741,9 +741,9 @@ and twelve normal-launch cases on Rust 1.96 and FFmpeg 6.1.1.
 
 Focused development covered preflight, export custody, source markers, exact
 crops, held decode, playback leases, preview retries and rebuilds, signals and teardown.
-The v11 precursor decoded the original before timeout. On v12 the fixture holds preview readiness
-and verifies the same 45-second timeout after original decode, with zero acknowledgements and
-an empty output directory after joined cleanup (Rust 1.100.1, FFmpeg and FFprobe 6.1.1).
+The original-first v11 precursor remains in the diagnostic group of the synthetic media gate.
+Its v12 fixture withholds readiness and checks original decode, a 45-second timeout,
+zero acknowledgements and an empty output directory after joined cleanup. The earlier focused run used Rust 1.100.1 and FFmpeg and FFprobe 6.1.1.
 The operator owns v12 paired exports and receipts, repeat decoding against
 fixed HOST schedules, executable signals and reaping, and package/trace proofs.
 
@@ -766,13 +766,13 @@ The r500 fixture verified leases at 2, 4 and 5 seconds before and after deferred
 
 #### Checked interface lifecycle
 
-The typed substitute decodes generated A/V, denies unauthorized control, settles a receipt and skips revoked routes.
-Six focused `checked_runtime_live_preview_` cases passed on Rust 1.100.1 and FFmpeg and FFprobe 6.1.1. They covered short and competing parts at minimum spool capacity, quiet stops with and without journal pressure, and capacity refusal before creating the input pair.
-Each sent preview covered the five seconds from motion confirmation, with all 75 video presentation timestamps on the 15 fps grid, 80,000 contiguous native mono audio samples at 16 kHz, and the expected source-clock markers.
-Committed preview readiness was observed within seven seconds of the trigger while an older mux was stalled. Each dispatch started within two seconds of readiness and settled its matching receipt within 15 seconds. The open original advanced during the held preview send.
-Under SQLite lock contention, shutdown left both producer and maintenance retries in `publishing` until reopen.
-Startup covers rollback, notice proof withdrawal, polling loss, scratch rejection and spool revocation. Capture-only checks cover source protection, first writer and maintenance. Shutdown fixtures fence fresh admission and manual handoff.
-The initial import passed 36 focused development tests. Combined Native FINALIZE passed 389 workspace and 62 media tests on Rust 1.100.1 and FFmpeg 6.1.1-3ubuntu5.
+The typed substitute denies unauthorized control, skips revoked routes and verifies exact dispatch and receipt identity. Six timing and pressure cases exercised short and competing parts, quiet stops and admission at minimum spool capacity. A full preview covered five seconds from confirmation, with 75 video timestamps on the 15 fps grid, 80,000 contiguous native mono samples at 16 kHz and matching source markers.
+Committed readiness arrived within seven seconds while an older mux was stalled. Dispatch started within two seconds of readiness and settled within 15 seconds while the original advanced. The competing-rollovers fixture settles both sends before decoding the captured payloads, keeping the sole preview worker free of decoder delays.
+Recovery fixtures cover playable disarm, a pinned rollover with no grant, a converted copy interrupted before its checkpoint, and a detached preview overlapping a new recording. They verify reuse of the detached duration cut and AAC ownership at an earlier committed floor. Playback and dispatch leases hold capacity through refusal, shutdown and subsequent recovery. Encode, probe and ready holds check job eligibility and dispatch.
+Interrupted writer replay waits for the archive prefix. Initialization failure closes the preview at its trigger. Under SQLite contention, shutdown leaves producer and maintenance retries in `publishing` until reopen.
+Startup covers rollback, proof withdrawal, polling loss, scratch rejection and spool revocation. Capture-only checks cover source protection, first writer and maintenance. Shutdown fences fresh capture admission and manual handoff.
+The initial import passed 36 focused development tests and its Native finalization passed 389 workspace and 62 media tests. The recovery checkpoint passed 19 focused development tests on Rust 1.100.1 and FFmpeg and FFprobe 6.1.1.
+The Step 5 Ubuntu 26.04.1 result at r617 reproduced SQLite contention during dispatch-lease shutdown. The supervisor's r636 run with Cargo 1.100.1 and FFmpeg and FFprobe 8.0.1 passed all 15 preview tests and both companion cases on patch SHA-256 `4ef5a87ba93f8fed5d36e5ded8d43a696b57d99fbde7c727d146dcb7b658aaf2`. The r707 supervisor run passed the same group and companions with the stricter retry fixture. The later hosted poll-fault fixture repair requires a fresh exact-candidate supervisor receipt. The Native gates remain assigned to Runner FINALIZE.
 
 ### Accepted release source receipts
 
