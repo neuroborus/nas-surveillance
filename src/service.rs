@@ -422,6 +422,8 @@ pub enum Notice {
     RecordingWriteFailed(RecordingWriteError),
     RecordingWriteRecovered,
     TrackFailed(Source, SourceFailure),
+    CameraTimestampRejected,
+    CameraEncoderFallback,
     SourceOpenFailed(CaptureError),
     TrackRecovered(Source),
     IntentFailed(StorageError),
@@ -1349,6 +1351,8 @@ struct MediaSession {
     retry_stop: Option<Instant>,
     detector: Detector,
     tracks: Option<CaptureStatus>,
+    camera_loss_observed: bool,
+    camera_timestamp_loss: Option<(u64, Duration)>,
     calibration: Option<Duration>,
     ready: bool,
     observed_generation: Option<u64>,
@@ -1718,6 +1722,8 @@ impl Coordinator<'_> {
                     detector: Detector::new(self.settings.detector_config())
                         .expect("validated detector settings"),
                     tracks: None,
+                    camera_loss_observed: false,
+                    camera_timestamp_loss: None,
                     calibration: None,
                     ready: false,
                     observed_generation: None,
@@ -2229,21 +2235,46 @@ impl Coordinator<'_> {
             let Some(event) = source.take_event() else {
                 break;
             };
-            if event.source == Source::Camera && matches!(event.kind, EventKind::Lost(_)) {
-                media.selection.camera_lost(event.generation, event.at);
-            }
-            let notice = match event.kind {
-                EventKind::Started | EventKind::Reopening { .. } | EventKind::RetryExhausted => {
-                    continue;
+            let notice = match (event.source, event.kind) {
+                (Source::Camera, EventKind::Lost(failure)) => {
+                    media.selection.camera_lost(event.generation, event.at);
+                    media.camera_loss_observed = true;
+                    media.camera_timestamp_loss = (failure == SourceFailure::TimestampReset)
+                        .then_some((event.generation, event.at));
+                    Notice::TrackFailed(Source::Camera, failure)
                 }
-                EventKind::Lost(failure)
-                | EventKind::AudioDegraded(failure)
-                | EventKind::EncoderFallback(failure) => Notice::TrackFailed(event.source, failure),
-                EventKind::Recovered => Notice::TrackRecovered(event.source),
-                EventKind::Discontinuity(
-                    Gap::QueueFull | Gap::ScratchLimit | Gap::UnitLimit | Gap::ScratchIo,
+                (Source::Camera, EventKind::Discontinuity(Gap::TimestampReset)) => {
+                    // Capture queues the loss first. The companion may arrive in the next batch.
+                    if event.accompanies_camera_loss
+                        && media.camera_timestamp_loss == Some((event.generation, event.at))
+                    {
+                        media.camera_timestamp_loss = None;
+                        continue;
+                    }
+                    Notice::CameraTimestampRejected
+                }
+                (Source::Camera, EventKind::Recovered) => {
+                    media.camera_timestamp_loss = None;
+                    if !std::mem::take(&mut media.camera_loss_observed) {
+                        continue;
+                    }
+                    Notice::TrackRecovered(Source::Camera)
+                }
+                (Source::Camera, EventKind::EncoderFallback(_)) => Notice::CameraEncoderFallback,
+                (
+                    source,
+                    EventKind::Lost(failure)
+                    | EventKind::AudioDegraded(failure)
+                    | EventKind::EncoderFallback(failure),
+                ) => Notice::TrackFailed(source, failure),
+                (source, EventKind::Recovered) => Notice::TrackRecovered(source),
+                (
+                    _,
+                    EventKind::Discontinuity(
+                        Gap::QueueFull | Gap::ScratchLimit | Gap::UnitLimit | Gap::ScratchIo,
+                    ),
                 ) => Notice::Pressure(Pressure::Capture),
-                EventKind::Discontinuity(_) => continue,
+                _ => continue,
             };
             self.signals.notify(notice, event.occurrences);
         }

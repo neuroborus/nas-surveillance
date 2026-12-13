@@ -19,7 +19,7 @@ use std::{
 };
 
 use crate::{
-    camera::{Source, TrackState},
+    camera::{Source, SourceFailure, TrackState},
     delivery::Operation,
     orchestrator::{
         ActualState, Command, ControlOrigin, DesiredState, MediaFailure, RecordingWriteError,
@@ -860,7 +860,19 @@ fn notice_text(notice: Notice) -> &'static str {
         Notice::MediaRecovered => "Capture recovered",
         Notice::RecordingWriteFailed(failure) => recording_failure(failure),
         Notice::RecordingWriteRecovered => "Recording writes recovered",
-        Notice::TrackFailed(Source::Camera, _) => "Camera became unavailable",
+        Notice::TrackFailed(Source::Camera, failure) => match failure {
+            SourceFailure::Unavailable => "Camera interrupted: source unavailable",
+            SourceFailure::EncoderUnavailable => "Camera interrupted: encoder unavailable",
+            SourceFailure::EncoderFailed => "Camera interrupted: encoding failed",
+            SourceFailure::BoundaryTimeout => "Camera interrupted: video boundary timeout",
+            SourceFailure::EndOfInput => "Camera interrupted: end of input",
+            SourceFailure::ProcessExit => "Camera interrupted: capture process exited",
+            SourceFailure::Timeout => "Camera interrupted: capture timed out",
+            SourceFailure::TimestampReset => "Camera interrupted: timestamp rejected",
+            SourceFailure::InvalidOutput => "Camera interrupted: invalid capture output",
+        },
+        Notice::CameraTimestampRejected => "Camera timestamp rejected",
+        Notice::CameraEncoderFallback => "Camera switched to software encoding",
         Notice::TrackFailed(Source::Microphone, _) => "Microphone became unavailable",
         Notice::TrackRecovered(Source::Camera) => "Camera recovered",
         Notice::TrackRecovered(Source::Microphone) => "Microphone recovered",

@@ -607,8 +607,11 @@ with filter reinitialization disabled. Both paths preserve the timing anchor
 and reset latch until reopen. Rust verifies accepted timestamps against the
 monotonic session clock, checks decoded frames against the configured
 dimensions and updates ingress progress only on accepted frame records.
-A timestamp reset reports one camera loss and one timestamp discontinuity
-before bounded recovery.
+Capture keeps each loss and its timestamp discontinuity in separate event
+slots, with standalone rejections coalesced separately. The coordinator
+matches companions by source, generation and occurrence time across polls.
+Standalone rejections have their own notice. Camera recovery notices follow
+observed loss. Failure classes leave the physical cause and gap duration unspecified.
 [Device evidence](NAS_DISCOVERY.md#capture-component-probe-and-timing-correction)
 
 The GOP limit is the configured segment duration multiplied by output fps.

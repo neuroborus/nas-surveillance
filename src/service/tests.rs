@@ -242,6 +242,8 @@ struct SourceState {
     first_video_ns: Option<i64>,
     latest_video_end_ns: Option<i64>,
     captured_aac: Option<Vec<(i64, String)>>,
+    omit_second_video: bool,
+    omitted_video: Option<std::ops::Range<i64>>,
     stop_failures: usize,
 }
 
@@ -273,6 +275,8 @@ impl TestSource {
                 first_video_ns: None,
                 latest_video_end_ns: None,
                 captured_aac: None,
+                omit_second_video: false,
+                omitted_video: None,
                 stop_failures: 0,
             })),
             effects,
@@ -312,6 +316,7 @@ impl TestSource {
             at,
             kind,
             occurrences: 1,
+            accompanies_camera_loss: false,
         });
     }
 
@@ -620,7 +625,7 @@ fn ready_requires_a_valid_current_frame_and_recovers_after_device_loss() {
     source.event(
         Source::Camera,
         track(TrackState::Running, 2),
-        EventKind::Recovered,
+        EventKind::Started,
     );
     source.gray(200, 1, 0, true);
     assert_eq!(
@@ -658,7 +663,6 @@ fn ready_requires_a_valid_current_frame_and_recovers_after_device_loss() {
     for destination in [RouteId(2001), RouteId(2002)] {
         for notice in [
             Notice::Started,
-            Notice::TrackRecovered(Source::Camera),
             Notice::TrackFailed(Source::Microphone, SourceFailure::Unavailable),
             Notice::MediaFailed(MediaFailure::SourceLost),
             Notice::MediaRecovered,
@@ -1898,12 +1902,15 @@ impl SourceSession for GeneratedSource {
         let info = unit.info();
         if info.codec.source() == Source::Camera {
             let mut state = self.detector.state.lock().unwrap();
-            state
-                .first_video_ns
-                .get_or_insert(info.timing.presentation_ns);
-            state.latest_video_end_ns = Some(
-                info.timing.presentation_ns + recording::capture_ns(info.timing.playable_duration),
-            );
+            let start = info.timing.presentation_ns;
+            let end = start + recording::capture_ns(info.timing.playable_duration);
+            if state.omit_second_video && self.detector.effects.count("capture-video") == 1 {
+                state.omitted_video = Some(start..end);
+                self.detector.effects.add("capture-video");
+                return None;
+            }
+            state.first_video_ns.get_or_insert(start);
+            state.latest_video_end_ns = Some(end);
         }
         if let crate::camera::Codec::AacLc {
             priming: 0,
@@ -4387,6 +4394,140 @@ mod telegram {
         assert!(adapter.take_acknowledgement().is_none());
         service.shutdown().unwrap();
     }
+    #[test]
+    fn camera_notices_distinguish_rejection_interruption_and_recovery() {
+        let fixture = Fixture::new();
+        let settings = fixture.settings_with_routes("2001");
+        let (client, lookups) = scripted_lookup(&settings);
+        let source = TestSource::new(Effects::default(), None);
+        let fake = source.clone();
+        let service = Service::start_with(
+            settings,
+            TestRecorder::default(),
+            TestPublication::default(),
+            move |_, _, _| Ok(Box::new(fake.clone())),
+            |storage, write| storage.commit_intent(write.desired()),
+        )
+        .unwrap();
+        let control = service.control();
+        let transport = Transport(control.clone());
+        let client = Arc::new(client);
+        let verifier = start_test_verifier(&client);
+        let mut adapter = Adapter::new(control, client, 1, None).unwrap();
+        lookups.recv_timeout(WAIT).unwrap().accept();
+        wait_for_proof(&verifier, RouteId(2001));
+        assert!(
+            next_text(&mut adapter)
+                .text
+                .contains("Surveillance service started")
+        );
+
+        transport.intent(Command::Arm, DesiredState::Armed);
+        let running = track(TrackState::Running, 1);
+        source.event(Source::Camera, running, EventKind::Started);
+        source.gray(100, 1, 0, true);
+        transport.actual(ActualState::Armed);
+        assert!(adapter.take_outbound().is_none());
+
+        // A recovery event on its own does not establish a prior loss.
+        source.event(Source::Camera, running, EventKind::Recovered);
+        source.event(
+            Source::Camera,
+            running,
+            EventKind::Discontinuity(Gap::TimestampReset),
+        );
+        assert_eq!(
+            next_text(&mut adapter).text,
+            "⚠️ <b>Camera timestamp rejected</b> (1 occurrences)"
+        );
+
+        source.state.lock().unwrap().time = Duration::from_millis(200);
+        let reopening = track(TrackState::Reopening, 1);
+        source.event(
+            Source::Camera,
+            reopening,
+            EventKind::Lost(SourceFailure::TimestampReset),
+        );
+        // Receive the loss before giving the coordinator its companion.
+        assert_eq!(
+            next_text(&mut adapter).text,
+            "⚠️ <b>Camera interrupted: timestamp rejected</b> (1 occurrences)"
+        );
+        source.state.lock().unwrap().events.push_back(CaptureEvent {
+            source: Source::Camera,
+            generation: 1,
+            at: Duration::from_millis(200),
+            kind: EventKind::Discontinuity(Gap::TimestampReset),
+            occurrences: 1,
+            accompanies_camera_loss: true,
+        });
+        source.event(
+            Source::Camera,
+            track(TrackState::Running, 2),
+            EventKind::Recovered,
+        );
+        assert_eq!(
+            next_text(&mut adapter).text,
+            "✅ <b>Camera recovered</b> (1 occurrences)"
+        );
+        assert!(adapter.take_outbound().is_none());
+
+        // Queue each batch atomically so the production coalescer sees all events.
+        for (start, pairs, standalone) in [(3, 2, false), (6, 1, true)] {
+            {
+                let mut state = source.state.lock().unwrap();
+                for generation in start..start + pairs {
+                    for (kind, accompanies_camera_loss) in [
+                        (EventKind::Lost(SourceFailure::TimestampReset), false),
+                        (EventKind::Discontinuity(Gap::TimestampReset), true),
+                    ] {
+                        CaptureEvent {
+                            source: Source::Camera,
+                            generation,
+                            at: Duration::from_millis(generation * 100),
+                            kind,
+                            occurrences: 1,
+                            accompanies_camera_loss,
+                        }
+                        .enqueue(&mut state.events);
+                    }
+                }
+                if standalone {
+                    CaptureEvent {
+                        source: Source::Camera,
+                        generation: start,
+                        at: Duration::from_millis(start * 100 + 1),
+                        kind: EventKind::Discontinuity(Gap::TimestampReset),
+                        occurrences: 1,
+                        accompanies_camera_loss: false,
+                    }
+                    .enqueue(&mut state.events);
+                }
+            }
+            source.event(
+                Source::Camera,
+                track(TrackState::Running, start + pairs),
+                EventKind::Recovered,
+            );
+            assert_eq!(
+                next_text(&mut adapter).text,
+                format!("⚠️ <b>Camera interrupted: timestamp rejected</b> ({pairs} occurrences)")
+            );
+            if standalone {
+                assert_eq!(
+                    next_text(&mut adapter).text,
+                    "⚠️ <b>Camera timestamp rejected</b> (1 occurrences)"
+                );
+            }
+            assert_eq!(
+                next_text(&mut adapter).text,
+                "✅ <b>Camera recovered</b> (1 occurrences)"
+            );
+            assert!(adapter.take_outbound().is_none());
+        }
+        service.shutdown().unwrap();
+    }
+
     #[test]
     fn status_events_and_notices_use_typed_fields_and_private_delivery_routes() {
         let fixture = Fixture::new();
@@ -8820,6 +8961,13 @@ fn stage_interrupted_archive(
     transport.actual(ActualState::Armed);
     detector.trigger(200, 1, 100);
     transport.actual(ActualState::Recording);
+    let has_gap = detector.state.lock().unwrap().omit_second_video;
+    if has_gap {
+        for second in 1..=4 {
+            archive_activity(&detector, effects, second);
+        }
+    }
+    let minimum_gops = if has_gap { 2 } else { 1 };
     let db = fixture.connect();
     let (media, part) = eventually_within(ARCHIVE_WAIT, || {
         let (media, part) = db
@@ -8829,8 +8977,10 @@ fn stage_interrupted_archive(
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .ok()?;
-        archive_checkpoint_journal(fixture, &db, part)?
-            .contains("h264-idr")
+        (archive_checkpoint_journal(fixture, &db, part)?
+            .matches(" h264-idr ")
+            .count()
+            >= minimum_gops)
             .then_some((media, part))
     });
     let incident = eventually(|| {
@@ -8864,19 +9014,26 @@ fn stage_interrupted_archive(
 fn automatic_archive_recovers_interrupted_video_after_reopen() {
     let _capture = real_time_archive_fixture();
     let fixture = Fixture::new();
-    let settings = fixture.archive_settings(false);
+    let settings = fixture.archive_settings(true);
     let store = MediaStorage::open(&settings).unwrap();
     let effects = Effects::default();
     let detector = TestSource::new(effects.clone(), None);
+    {
+        let mut state = detector.state.lock().unwrap();
+        state.omit_second_video = true;
+        state.captured_aac = Some(Vec::new());
+    }
     let (db, incident, media, part) =
         stage_interrupted_archive(&fixture, settings, store, detector.clone());
-    Storage::open(&fixture.archive_settings(false))
+    Storage::open(&fixture.archive_settings(true))
         .unwrap()
         .commit_intent(DesiredState::Disarmed)
         .unwrap();
-    let settings = fixture.archive_settings(false);
+    let settings = fixture.archive_settings(true);
     let reopened = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
-    let service = archived_fixture_service(settings, reopened, detector);
+    let archive_id = reopened.lock().unwrap().writers_after(None).unwrap()[0];
+    assert_eq!(archive_id.revision(), media as u64);
+    let service = archived_fixture_service(settings, Arc::clone(&reopened), detector.clone());
     let transport = Transport(service.control());
     wait_for_archive(&transport, incident);
     assert_eq!(effects.count("archive-open"), 1);
@@ -8889,7 +9046,82 @@ fn automatic_archive_recovers_interrupted_video_after_reopen() {
         )
         .unwrap();
     assert_eq!(recovered, (media, part, 2));
-    archived_file(&fixture, part, false);
+    archived_file(&fixture, part, true);
+    let (origin, coverage): (i64, Vec<u8>) = db
+        .query_row(
+            "SELECT start_ns, capture_coverage FROM recording_outcomes WHERE media = ?",
+            [media],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let coverage: crate::recording::ArchiveCoverage = serde_json::from_slice(&coverage).unwrap();
+    let mut video = archive_packets(&fixture, part, "v:0");
+    video.sort_unstable_by_key(|packet| packet.start);
+    let omitted = detector
+        .state
+        .lock()
+        .unwrap()
+        .omitted_video
+        .clone()
+        .unwrap();
+    let gap = video
+        .windows(2)
+        .map(|pair| origin + pair[0].end..origin + pair[1].start)
+        .find(|gap| gap.contains(&(omitted.start + (omitted.end - omitted.start) / 2)))
+        .expect("recorded video on both sides of the omitted GOP");
+    // Match source timing to within one 10 fps output frame.
+    assert!(gap.start.abs_diff(omitted.start) <= 100_000_000);
+    assert!(gap.end.abs_diff(omitted.end) <= 100_000_000);
+    assert!(coverage.missing_video_ns.iter().any(|missing| {
+        missing.start.abs_diff(gap.start) <= 25_000 && missing.end.abs_diff(gap.end) <= 25_000
+    }));
+    assert!(
+        archive_packets(&fixture, part, "a:0")
+            .iter()
+            .any(|packet| { gap.contains(&(origin + packet.start)) })
+    );
+    let captured = detector.state.lock().unwrap().captured_aac.clone().unwrap();
+    check_archive_markers(&fixture, part, origin, &captured, &mut Default::default());
+
+    // Send the bounded original as a single part through durable preparation and dispatch.
+    use std::io::{Cursor, Read};
+    let now = clock_ms();
+    let archive = fs::read(fixture.0.join(format!("recordings/part-{part}.mp4"))).unwrap();
+    let mut store = reopened.lock().unwrap();
+    // This fixture interrupts the writer before a preview can be produced.
+    store.fail_preview(incident.id).unwrap();
+    let (job, route) = store
+        .automatic_jobs_after_at(archive_id, None, now)
+        .unwrap()[0];
+    let mut preparation = store.begin_delivery(job, now).unwrap();
+    let mut payload = Vec::new();
+    preparation
+        .source()
+        .unwrap()
+        .read_to_end(&mut payload)
+        .unwrap();
+    let span = crate::delivery::SourceSpan {
+        start: 0,
+        end: payload.len() as u64,
+    };
+    let mut payload = Cursor::new(payload);
+    let description = preparation.describe(span, true, &mut payload).unwrap();
+    store
+        .record_delivery_part(&mut preparation, description, now)
+        .unwrap();
+    let verified = preparation.verify(span, true, payload).unwrap();
+    let mut dispatch = store
+        .dispatch_delivery(&mut preparation, verified, now)
+        .unwrap();
+    assert_eq!(dispatch.route(), route);
+    let mut sent = Vec::new();
+    dispatch.read_to_end(&mut sent).unwrap();
+    assert_eq!(sent, archive);
+    let receipt = crate::delivery::Receipt::new("synthetic delivery".into()).unwrap();
+    let completion = dispatch.complete(crate::delivery::SendOutcome::Accepted(receipt), clock_ms());
+    store.finish_delivery(&completion).unwrap();
+    drop(completion);
+    drop(store);
     service.shutdown().unwrap();
 }
 

@@ -245,6 +245,23 @@ pub struct CaptureEvent {
     pub at: Duration,
     pub kind: EventKind,
     pub occurrences: u64,
+    /// This timestamp discontinuity was emitted with a camera loss.
+    pub accompanies_camera_loss: bool,
+}
+
+impl CaptureEvent {
+    pub(crate) fn enqueue(mut self, events: &mut VecDeque<Self>) {
+        // Keep separate bounded slots for standalone rejections and loss companions.
+        if let Some(index) = events.iter().position(|old| {
+            old.source == self.source
+                && old.kind == self.kind
+                && old.accompanies_camera_loss == self.accompanies_camera_loss
+        }) && let Some(old) = events.remove(index)
+        {
+            self.occurrences = self.occurrences.saturating_add(old.occurrences);
+        }
+        events.push_back(self);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1175,27 +1192,48 @@ impl State {
     }
 
     fn event(&mut self, source: Source, at: Duration, kind: EventKind) {
+        self.queue_event(source, at, kind, false);
+    }
+
+    fn source_failed(&mut self, source: Source, at: Duration, failure: SourceFailure) {
+        let kind = match source {
+            Source::Camera => EventKind::Lost(failure),
+            Source::Microphone => EventKind::AudioDegraded(failure),
+        };
+        self.event(source, at, kind);
+        let reset = failure == SourceFailure::TimestampReset;
+        self.queue_event(
+            source,
+            at,
+            EventKind::Discontinuity(if reset {
+                Gap::TimestampReset
+            } else {
+                Gap::SourceInterrupted
+            }),
+            reset && source == Source::Camera,
+        );
+    }
+
+    fn queue_event(
+        &mut self,
+        source: Source,
+        at: Duration,
+        kind: EventKind,
+        accompanies_camera_loss: bool,
+    ) {
         let track = &mut self.tracks[source.index()];
         if matches!(kind, EventKind::Discontinuity(_)) {
             track.discontinuities = track.discontinuities.saturating_add(1);
         }
-        let mut event = CaptureEvent {
+        CaptureEvent {
             source,
             generation: track.generation,
             at,
             kind,
             occurrences: 1,
-        };
-        // One slot per source and finite event value, including retry number.
-        if let Some(index) = self
-            .events
-            .iter()
-            .position(|old| old.kind == kind && old.source == source)
-            && let Some(old) = self.events.remove(index)
-        {
-            event.occurrences = old.occurrences.saturating_add(1);
+            accompanies_camera_loss,
         }
-        self.events.push_back(event);
+        .enqueue(&mut self.events);
     }
 }
 
@@ -1635,23 +1673,7 @@ impl Worker {
                 } else {
                     TrackState::Reopening
                 };
-                state.event(
-                    source,
-                    at,
-                    match source {
-                        Source::Camera => EventKind::Lost(failure),
-                        Source::Microphone => EventKind::AudioDegraded(failure),
-                    },
-                );
-                state.event(
-                    source,
-                    at,
-                    EventKind::Discontinuity(if failure == SourceFailure::TimestampReset {
-                        Gap::TimestampReset
-                    } else {
-                        Gap::SourceInterrupted
-                    }),
-                );
+                state.source_failed(source, at, failure);
                 if source == Source::Camera {
                     state.gray = None;
                     state.video_path = None;

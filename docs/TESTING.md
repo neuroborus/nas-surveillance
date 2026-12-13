@@ -202,14 +202,13 @@ stale reports. Rearm waits for release during source-loss teardown, and
 shutdown waits for recording finalization and confirmed release.
 
 Offline service tests use a fake transport, synthetic grayscale frames from
-a fake source, fake recorder and publication ports,
-and real SQLite in workspace fixtures. The cases exercise exact-pair
-denials and requester-bound replies, a running camera waiting for a valid
-current-generation detector seed, the calibration deadline across a reopen
-and before the coordinator observes readiness, degraded microphone health,
-and camera loss during monitoring and recording. They also exercise
-recording input, sealing, disarm/rearm, retrying failed
-source release and retrying an unchanged publication handoff after disarm.
+a fake source, fake recorder and publication ports, and real SQLite. Cases
+cover exact-pair authorization, requester-bound replies, current-generation
+detector seeding, calibration deadlines, degraded audio, and camera loss.
+Offline bot rendering covers clean start, standalone timestamp rejection,
+and paired timestamp losses split across polls or coalesced with separate
+rejections. Prior NAS exports showed video timestamp gaps of 1.867, 1.867 and 2.067 s. The physical cause remains unknown.
+Recording cases cover ingress, sealing, disarm/rearm, release and publication retries.
 
 The tests filled ingress, reply and recorder input capacity and observed
 busy admission, coalesced pressure notices, and progress on cancellation
@@ -755,7 +754,8 @@ admission floor, detached audio drain, saved cuts, claim changes and successor a
 #### Interrupted archive writers
 
 The v11 fixtures cover fixed cuts, link and seal faults, slot pressure, pinned expiry, busy stops, foreign installs and predecessor damage.
-Marked recovery checks journal and muxed A/V gaps and AAC during slot waits. Successor allowances survive retirement.
+Marked recovery checks journal and muxed A/V gaps during slot waits. Successor allowances survive retirement.
+The interrupted archive fixture checks a synthetic video gap against durable coverage, verifies A/V markers and decoding after reopen, and compares the dispatched original with the archive.
 Live batches reject edits during contention, report clean loss and seal at exact headroom without a prefix scan.
 Focused tests covered cut-limited collection, successor discard before confirmation and sealed-prefix verification under SQLite contention.
 Quiet tails preserve stop and closure through release, reopen, marking failure and cancelled intake. FFmpeg fixtures cover a stalled seal, IDR reopen and a busy stop.
