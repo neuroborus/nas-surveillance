@@ -537,7 +537,12 @@ impl Coordinator<'_> {
         let result = self
             .reauthorize(recipient)
             .and_then(|()| self.check_handle(recipient, handle))
-            .and_then(|()| result.map_err(|_| EventError::MediaRead))
+            .and_then(|()| {
+                result.map_err(|error| match error.kind() {
+                    io::ErrorKind::WouldBlock => EventError::Busy,
+                    _ => EventError::MediaRead,
+                })
+            })
             .and_then(|file| file.ok_or(EventError::Unavailable));
         let file = match result {
             Ok(file) => file,

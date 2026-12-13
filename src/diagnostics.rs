@@ -12,12 +12,14 @@ use std::{
     fmt,
     fs::File,
     io::{Read, Write},
-    os::fd::AsFd,
+    os::{fd::AsFd, unix::fs::FileExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, TryLockError, Weak, mpsc},
     thread,
     time::{Duration, Instant},
 };
+
+use sha2::{Digest, Sha256};
 
 use crate::{
     cli::{SignalError, Termination},
@@ -30,8 +32,8 @@ use crate::{
         runtime::{CheckedArchiveRuntime, RuntimeError, StartupCancellation},
     },
     storage::{
-        IncidentId, MediaError, MediaStorage, PreflightError, StorageError, StoragePreflight,
-        StorageRole,
+        FileVersion, IncidentId, MediaError, MediaStorage, PreflightError, StorageError,
+        StoragePreflight, StorageRole,
     },
 };
 
@@ -41,6 +43,7 @@ use self::output::{OutputError, OutputWorkspace};
 #[cfg(test)]
 static SIGNAL_TEST: Mutex<()> = Mutex::new(());
 
+const EXPORT_LIMIT: u64 = 2_000_000;
 const WORK_TIME: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(10);
 const ROUTE: RouteId = RouteId(2001);
@@ -147,12 +150,22 @@ fn run(
     // Keep signal handling active during disposal and honor any stop
     // caught through the end of the bridge handoff.
     let result = match result {
-        Ok(Some((path, [original, preview]))) => {
-            let retained = workspace.finish_diagnostic([original.as_fd(), preview.as_fd()], || {
-                !cancelled() && !bridge.as_ref().is_some_and(Termination::stop_requested)
+        Ok(Some((path, files, copies))) => {
+            let stop = || cancelled() || bridge.as_ref().is_some_and(Termination::stop_requested);
+            let mut custody = Ok(());
+            let retained = workspace.finish_diagnostic(files.each_ref().map(AsFd::as_fd), || {
+                if stop() {
+                    return false;
+                }
+                custody = workspace.check_copies(&files, &copies);
+                custody.is_ok() && !stop()
             });
             let signal = bridge.map_or(Ok(false), Termination::finish);
-            return finish_exports(&workspace, path, retained, signal);
+            let result = finish_exports(&workspace, path, retained, signal);
+            return match custody {
+                Ok(()) => result,
+                Err(error) => combine(Err(error), result.map(|_| ())),
+            };
         }
         result => (
             result.map(|_| None),
@@ -211,6 +224,8 @@ fn combine<T>(
     }
 }
 
+type CompletedExports = (PathBuf, [File; 2], [ExportCopy; 2]);
+
 fn run_workspace(
     workspace: &mut OutputWorkspace,
     deadline: Instant,
@@ -218,7 +233,7 @@ fn run_workspace(
     bridge: Option<&Termination>,
     trace: &Arc<Trace>,
     cancelled: &dyn Fn() -> bool,
-) -> Result<Option<(PathBuf, [File; 2])>, DiagnosticError> {
+) -> Result<Option<CompletedExports>, DiagnosticError> {
     if cancelled() {
         return Ok(None);
     }
@@ -252,22 +267,28 @@ fn run_workspace(
     if let Some(bridge) = bridge {
         bridge.publish(control.clone());
     }
+    let stop = || cancelled() || bridge.is_some_and(Termination::stop_requested);
     let work = Work {
         deadline,
         control: &control,
-        storage: runtime.diagnostic_storage(),
-        cancelled,
+        storage: &runtime.diagnostic_storage(),
+        cancelled: &stop,
         #[cfg(test)]
         trace,
     };
-    let result = work.exercise(trace, &offers, &mut files);
-    let completed = result.is_ok() && !work.cancelled();
-    if let Err(WorkError::Failed(error)) = result {
-        control.record_runtime_failure(RuntimeError::Interface(Box::new(error)));
-    }
+    let completed = match work.exercise(trace, &offers, workspace, &mut files) {
+        Ok(copies) if !work.cancelled() => Some(copies),
+        Err(WorkError::Failed(error)) => {
+            control.record_runtime_failure(RuntimeError::Interface(Box::new(error)));
+            None
+        }
+        Ok(_) | Err(WorkError::Cancelled) => None,
+    };
     drop(offers);
     runtime.shutdown().map_err(DiagnosticError::Runtime)?;
-    Ok((completed && !cancelled()).then_some((path, files)))
+    Ok(completed
+        .filter(|_| !stop())
+        .map(|copies| (path, files, copies)))
 }
 
 fn settings_path(path: &Path) -> Result<&str, DiagnosticError> {
@@ -349,10 +370,55 @@ impl From<DiagnosticError> for WorkError {
 
 type WorkResult<T> = Result<T, WorkError>;
 
+struct ExportCopy {
+    version: FileVersion,
+    bytes: u64,
+    digest: [u8; 32],
+}
+
+impl ExportCopy {
+    fn matches(&self, file: &File) -> std::io::Result<bool> {
+        if FileVersion::read(file)? != self.version {
+            return Ok(false);
+        }
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 32 * 1024];
+        let mut offset = 0;
+        while offset < self.bytes {
+            let count = (self.bytes - offset).min(buffer.len() as u64) as usize;
+            file.read_exact_at(&mut buffer[..count], offset)?;
+            hash.update(&buffer[..count]);
+            offset += count as u64;
+        }
+        Ok(hash.finalize()[..] == self.digest && FileVersion::read(file)? == self.version)
+    }
+}
+
+impl OutputWorkspace {
+    fn check_copies(
+        &self,
+        files: &[File; 2],
+        copies: &[ExportCopy; 2],
+    ) -> Result<(), DiagnosticError> {
+        self.verify_exports(files.each_ref().map(AsFd::as_fd))
+            .map_err(DiagnosticError::Output)?;
+        for (file, copy) in files.iter().zip(copies) {
+            if !copy
+                .matches(file)
+                .map_err(|_| phase("export custody", "export read failed"))?
+            {
+                return Err(phase("export custody", "export content changed"));
+            }
+        }
+        self.verify_exports(files.each_ref().map(AsFd::as_fd))
+            .map_err(DiagnosticError::Output)
+    }
+}
+
 struct Work<'a> {
     deadline: Instant,
     control: &'a Control,
-    storage: Weak<Mutex<MediaStorage>>,
+    storage: &'a Weak<Mutex<MediaStorage>>,
     cancelled: &'a dyn Fn() -> bool,
     #[cfg(test)]
     trace: &'a Trace,
@@ -363,31 +429,62 @@ impl Work<'_> {
         &self,
         trace: &Trace,
         offers: &mpsc::Receiver<Offer>,
+        workspace: &OutputWorkspace,
         files: &mut [File; 2],
-    ) -> WorkResult<()> {
+    ) -> WorkResult<[ExportCopy; 2]> {
         self.command(Command::Arm, DesiredState::Armed, "arm")?;
-        let recording = self.wait("committed A/V", || Ok(trace.recording()?))?;
-        self.command(Command::Disarm, DesiredState::Disarmed, "disarm")?;
+        let recording = self.wait("detector confirmation", || Ok(trace.recording()?))?;
 
-        let stage = "original readiness";
-        let (original, schedule) = self.wait(stage, || Ok(trace.original_schedule(&recording)?))?;
-        let source = self.open_revision(original, stage)?;
-        self.export(source, &mut files[0], &schedule, "original decode")?;
-        #[cfg(test)]
-        trace.original_decoded();
-
-        let preview = self.wait("preview readiness", || {
+        let stage = "preview readiness";
+        let preview = self.wait(stage, || {
             Ok(self
-                .recent(recording.incident, "preview readiness")?
+                .recent(recording.incident, stage)?
                 .and_then(|event| event.preview)
                 .map(MediaHandle::media))
         })?;
-        let source = self.open_revision(preview, "preview readiness")?;
-        let schedule = trace.preview_schedule(&recording, preview, source.output_generation())?;
-        self.export(source, &mut files[1], &schedule, "preview decode")?;
-        self.settle(offers, preview)?;
-        self.settle(offers, original)?;
-        self.check("durable receipts")
+        let pending_preview = self.receive_offer(offers, preview)?;
+        let held = Self {
+            deadline: self.deadline.min(pending_preview.deadline),
+            ..*self
+        };
+        let mut source = held.open_revision(preview, stage)?;
+        let preview_schedule =
+            trace.preview_schedule(&recording, preview, source.output_generation())?;
+        held.require_open_original(&recording)?;
+        let preview_copy = held.copy_export(&mut source, &mut files[1], "preview export")?;
+        held.require_open_original(&recording)?;
+        drop(source);
+
+        held.wait("committed A/V", || {
+            Ok(trace.covered(&recording).then_some(()))
+        })?;
+        held.command(Command::Disarm, DesiredState::Disarmed, "disarm")?;
+        let stage = "original readiness";
+        let (original, original_schedule) =
+            held.wait(stage, || Ok(trace.original_schedule(&recording)?))?;
+        #[cfg(test)]
+        trace.original_export_started();
+        let mut source = held.open_revision(original, stage)?;
+        let original_copy = held.copy_export(&mut source, &mut files[0], "original export")?;
+        let copies = [original_copy, preview_copy];
+        drop(source);
+
+        held.verify_export(&files[1], &preview_schedule, "preview decode", true)?;
+        #[cfg(test)]
+        trace.original_decode_started();
+        held.verify_export(&files[0], &original_schedule, "original decode", false)?;
+        #[cfg(test)]
+        trace.decoded_pair(original_schedule.flashes, preview_schedule.flashes);
+
+        held.check("durable receipts")?;
+        let verify_copies = || workspace.check_copies(files, &copies);
+        let identity = held.accept_offer(preview, pending_preview, verify_copies)?;
+        self.settle_receipt(preview, identity)?;
+        let pending_original = self.receive_offer(offers, original)?;
+        let identity = self.accept_offer(original, pending_original, verify_copies)?;
+        self.settle_receipt(original, identity)?;
+        self.check("durable receipts")?;
+        Ok(copies)
     }
 
     fn cancelled(&self) -> bool {
@@ -496,13 +593,14 @@ impl Work<'_> {
         })
     }
 
-    fn export(
+    fn copy_export(
         &self,
-        mut source: EventReader,
+        source: &mut EventReader,
         file: &mut File,
-        schedule: &[Duration],
         stage: &'static str,
-    ) -> WorkResult<()> {
+    ) -> WorkResult<ExportCopy> {
+        let mut hash = Sha256::new();
+        let mut bytes = 0;
         let mut buffer = [0; 32 * 1024];
         loop {
             self.check(stage)?;
@@ -512,23 +610,69 @@ impl Work<'_> {
             if count == 0 {
                 break;
             }
+            bytes += count as u64;
+            if bytes > EXPORT_LIMIT {
+                return self.failed(stage, "export exceeds byte limit");
+            }
+            hash.update(&buffer[..count]);
             file.write_all(&buffer[..count])
                 .map_err(|_| phase(stage, "export write failed"))?;
         }
-        drop(source);
         file.sync_all()
             .map_err(|_| phase(stage, "export sync failed"))?;
+        let version = FileVersion::read(file).map_err(|_| phase(stage, "export stat failed"))?;
+        if file
+            .metadata()
+            .map_err(|_| phase(stage, "export stat failed"))?
+            .len()
+            != bytes
+        {
+            return self.failed(stage, "export length changed");
+        }
+        Ok(ExportCopy {
+            version,
+            bytes,
+            digest: hash.finalize().into(),
+        })
+    }
+
+    fn verify_export(
+        &self,
+        file: &File,
+        schedule: &timeline::Schedule,
+        stage: &'static str,
+        preview: bool,
+    ) -> WorkResult<()> {
         let held = file
             .try_clone()
             .map_err(|_| phase(stage, "export descriptor duplication failed"))?;
-        match diagnostic_media::verify(held, schedule, self.deadline, || self.cancelled()) {
-            Ok(_) => Ok(()),
-            Err(VerifyError::Cancelled) if self.cancelled() => Err(WorkError::Cancelled),
-            Err(error) => Err(DiagnosticError::Decode { stage, error }.into()),
-        }
+        let error = match diagnostic_media::verify_export(
+            held,
+            &schedule.flashes,
+            &schedule.crop,
+            preview,
+            self.deadline,
+            || self.cancelled(),
+        ) {
+            Ok(markers) => {
+                if markers.iter().zip(&schedule.tones).all(|(marker, tone)| {
+                    marker.tone.abs_diff(*tone) <= diagnostic_media::MARKER_TOLERANCE
+                }) {
+                    return Ok(());
+                }
+                VerifyError::Alignment
+            }
+            Err(VerifyError::Cancelled) if self.cancelled() => return Err(WorkError::Cancelled),
+            Err(error) => error,
+        };
+        Err(DiagnosticError::Decode { stage, error }.into())
     }
 
-    fn settle(&self, offers: &mpsc::Receiver<Offer>, media: EventMedia) -> WorkResult<()> {
+    fn receive_offer(
+        &self,
+        offers: &mpsc::Receiver<Offer>,
+        media: EventMedia,
+    ) -> WorkResult<Offer> {
         let stage = "durable receipts";
         let offer = self.wait(stage, || match offers.try_recv() {
             Ok(offer) => Ok(Some(offer)),
@@ -544,12 +688,33 @@ impl Work<'_> {
         {
             return Err(phase(stage, "dispatch identity mismatch").into());
         }
+        Ok(offer)
+    }
+
+    fn accept_offer(
+        &self,
+        media: EventMedia,
+        offer: Offer,
+        verify_copies: impl FnOnce() -> Result<(), DiagnosticError>,
+    ) -> WorkResult<adapter::Identity> {
+        let stage = "durable receipts";
+        let identity = offer.identity;
+        if !self.dispatch_matches(media, identity, None)? {
+            return self.failed(stage, "dispatch identity mismatch");
+        }
         self.check(stage)?;
-        offer
-            .accept()
-            .map_err(|_| phase(stage, "delivery attempt expired"))?;
+        verify_copies()?;
+        self.check(stage)?;
+        if !offer.accept() {
+            return self.failed(stage, "delivery attempt expired");
+        }
         #[cfg(test)]
         self.trace.acknowledged();
+        Ok(identity)
+    }
+
+    fn settle_receipt(&self, media: EventMedia, identity: adapter::Identity) -> WorkResult<()> {
+        let stage = "durable receipts";
         let receipt = identity.receipt();
         self.wait(stage, || {
             Ok(self
@@ -564,7 +729,32 @@ impl Work<'_> {
         identity: adapter::Identity,
         receipt: Option<&str>,
     ) -> WorkResult<bool> {
-        let stage = "durable receipts";
+        self.storage_lookup("durable receipts", |store| {
+            store.diagnostic_dispatch(
+                media,
+                identity.route,
+                identity.part,
+                identity.attempt,
+                receipt,
+            )
+        })
+    }
+
+    fn require_open_original(&self, recording: &timeline::Recording) -> WorkResult<()> {
+        let stage = "preview export";
+        if !self.storage_lookup(stage, |store| {
+            store.diagnostic_archive_open(recording.incident, recording.media)
+        })? {
+            return self.failed(stage, "matching original is no longer open");
+        }
+        Ok(())
+    }
+
+    fn storage_lookup<T>(
+        &self,
+        stage: &'static str,
+        lookup: impl Fn(&MediaStorage) -> Result<T, MediaError>,
+    ) -> WorkResult<T> {
         self.wait(stage, || {
             let storage = self
                 .storage
@@ -577,16 +767,10 @@ impl Work<'_> {
                     return Err(phase(stage, "storage owner failed").into());
                 }
             };
-            match store.diagnostic_dispatch(
-                media,
-                identity.route,
-                identity.part,
-                identity.attempt,
-                receipt,
-            ) {
-                Ok(matches) => Ok(Some(matches)),
+            match lookup(&store) {
+                Ok(value) => Ok(Some(value)),
                 Err(MediaError::State(StorageError::Busy)) => Ok(None),
-                Err(_) => Err(phase(stage, "receipt lookup failed").into()),
+                Err(_) => Err(phase(stage, "checked storage lookup failed").into()),
             }
         })
     }
@@ -594,7 +778,8 @@ impl Work<'_> {
 
 // Fixed synthetic settings are parsed through the ordinary configuration
 // validator. The one-second pre-roll keeps the stable detector prelude out
-// of the original's shared A/V marker interval.
+// of the original's shared A/V marker interval. The recording cap leaves
+// time to open and copy the live preview before a natural rollover.
 const SETTINGS: &str = r#"
 [camera]
 device = "/dev/synthetic-diagnostic"
@@ -626,7 +811,7 @@ encoder = "software"
 bitrate_kbps = 256
 pre_roll_seconds = 1
 quiet_seconds = 10
-max_recording_seconds = 8
+max_recording_seconds = 12
 segment_seconds = 1
 max_segment_bytes = 262144
 pre_roll_bytes = 1048576

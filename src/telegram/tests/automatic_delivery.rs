@@ -668,6 +668,78 @@ fn shared_workspace_revalidates_expiry_route_and_shutdown_after_reserving() {
 
 #[test]
 #[ignore = "requires local FFmpeg and FFprobe"]
+fn direct_preview_retries_busy_admission_without_repreparing() {
+    let fixture = Fixture::new();
+    let settings = fixture.delivery_settings(1);
+    let bytes = fs::read(fixture.generate("direct-preview.mp4", "160x90", "1.2")).unwrap();
+    assert!(bytes.len() < CEILING as usize);
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let incident = store.start_incident(NOW).unwrap().incident;
+    let media = publish_preview(&mut store, incident, &bytes);
+    let job = store.automatic_jobs_after_at(media, None, NOW).unwrap()[0].0;
+
+    let (client, _) = mock_with_settings(&settings, private_lookup);
+    let (mut client, calls) = with_mock_send(client, move |request| {
+        let bytes = bytes.clone();
+        async move {
+            assert_eq!(Upload::capture(request).await?.video, bytes);
+            Ok(async_response(200, ACK))
+        }
+    });
+    use_storage_policy(&mut client, &store);
+    let client = Arc::new(client);
+    let adapter = HostedDelivery::new(Arc::clone(&client), store.transfer_spool());
+    let store = Arc::new(Mutex::new(store));
+    let mut delivery = DeliveryLoop::with_clock(Arc::clone(&store), adapter, || Ok(NOW)).unwrap();
+    let verifier = DeliveryVerifier::start(client, delivery.handle()).unwrap();
+    wait_for_proof(&verifier, LOOKUP_ROUTE);
+    let (stage, reached) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    delivery.set_checkpoint_hook(move |checkpoint| {
+        if matches!(
+            checkpoint,
+            Checkpoint::BeforeDirectAdmission | Checkpoint::DirectAdmissionBusy
+        ) {
+            stage.send(checkpoint).unwrap();
+            gate.lock().unwrap().recv_timeout(WATCHDOG).unwrap();
+        }
+    });
+
+    delivery.tick().unwrap();
+    assert_eq!(
+        reached.recv_timeout(WATCHDOG).unwrap(),
+        Checkpoint::BeforeDirectAdmission
+    );
+    let db = rusqlite::Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(
+        reached.recv_timeout(WATCHDOG).unwrap(),
+        Checkpoint::DirectAdmissionBusy
+    );
+    assert_eq!(fixture.attempts(job), 0);
+    assert_eq!(fixture.workspaces(), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    db.execute_batch("ROLLBACK").unwrap();
+    resume.send(()).unwrap();
+
+    drive_until(&mut delivery, || {
+        store
+            .lock()
+            .unwrap()
+            .delivery_status(job)
+            .unwrap()
+            .confirmed
+    });
+    assert!(reached.try_recv().is_err());
+    assert_eq!(fixture.attempts(job), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.workspaces(), 0);
+}
+
+#[test]
+#[ignore = "requires local FFmpeg and FFprobe"]
 fn shared_workspace_wait_preserves_preview_progress_and_receipt_charge() {
     let fixture = Fixture::new();
     let settings = fixture.delivery_settings(1);

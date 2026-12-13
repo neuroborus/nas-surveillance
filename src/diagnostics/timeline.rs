@@ -2,8 +2,9 @@ use std::{ops::Range, sync::Mutex, time::Duration};
 
 use crate::{
     camera::{
-        DIAGNOSTIC_FIRST_FLASH_NS as FIRST_FLASH, DIAGNOSTIC_FLASH_PERIOD_NS as FLASH_PERIOD,
-        DIAGNOSTIC_FLASH_WIDTH_NS as FLASH_WIDTH, Source, UnitInfo,
+        DIAGNOSTIC_FIRST_FLASH_NS as FIRST_FLASH, DIAGNOSTIC_FLASH_COUNT as FLASH_COUNT,
+        DIAGNOSTIC_FLASH_PERIOD_NS as FLASH_PERIOD, DIAGNOSTIC_FLASH_WIDTH_NS as FLASH_WIDTH,
+        Source, UnitInfo,
     },
     config::PREVIEW_SECONDS,
     encoding::nanos,
@@ -45,12 +46,17 @@ struct Trigger {
 
 pub(super) struct Recording {
     pub incident: IncidentId,
-    media: MediaId,
+    pub media: MediaId,
     trigger: Trigger,
-    cut: i64,
+    minimum_end: i64,
 }
 
-type Schedule = (EventMedia, Vec<Duration>);
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Schedule {
+    pub flashes: Vec<Duration>,
+    pub tones: Vec<Duration>,
+    pub crop: Crop,
+}
 
 #[derive(Default)]
 pub(crate) struct Trace(Mutex<Observations>);
@@ -71,7 +77,11 @@ struct Observations {
     original: Option<(MediaId, Crop)>,
     preview: Option<PreviewObservation>,
     #[cfg(test)]
-    original_decoded: bool,
+    original_export_started: bool,
+    #[cfg(test)]
+    original_decode_started: bool,
+    #[cfg(test)]
+    schedules: Option<[Vec<Duration>; 2]>,
     #[cfg(test)]
     withhold_preview: bool,
     #[cfg(test)]
@@ -197,45 +207,42 @@ impl Trace {
             ));
         }
 
-        // The original extends past the preview so the last flash clears
-        // both tracks' interior guard. Leave a whole AAC packet for muxing.
-        let cut = trigger.at + PREVIEW + 3 * AUDIO_PACKET;
-        let covered = [Source::Camera, Source::Microphone]
-            .into_iter()
-            .all(|track| {
-                let mut end = trigger.at;
-                for (media, generation, source, span) in &observed.prefix {
-                    if *media == allocation.media
-                        && *generation == trigger.generation
-                        && *source == track
-                        && span.start <= end
-                    {
-                        end = end.max(span.end);
-                    }
-                }
-                end >= cut + AUDIO_PACKET
-            });
-        Ok(covered.then_some(Recording {
+        // Leave whole AAC packets after the five-second trigger window.
+        let minimum_end = trigger.at + PREVIEW + 3 * AUDIO_PACKET;
+        Ok(Some(Recording {
             incident: allocation.part.incident,
             media: allocation.media,
             trigger,
-            cut,
+            minimum_end,
         }))
+    }
+
+    pub(super) fn covered(&self, recording: &Recording) -> bool {
+        let observed = self.0.lock().unwrap();
+        [Source::Camera, Source::Microphone]
+            .into_iter()
+            .all(|track| {
+                observed.coverage_end(recording, track) >= recording.minimum_end + AUDIO_PACKET
+            })
     }
 
     pub(super) fn original_schedule(
         &self,
         recording: &Recording,
-    ) -> Result<Option<Schedule>, DiagnosticError> {
+    ) -> Result<Option<(EventMedia, Schedule)>, DiagnosticError> {
         let observed = self.0.lock().unwrap();
         let Some((id, crop)) = &observed.original else {
             return Ok(None);
         };
         let trigger = recording.trigger.at;
+        // The publish request is an upper bound. Each MP4 track ends at
+        // its last playable unit, which is the cut checked here.
         if *id != recording.media
             || crop.video.start > trigger
             || crop.audio.start > trigger
-            || crop.video.end.min(crop.audio.end) < recording.cut
+            || crop.video.end.min(crop.audio.end) < recording.minimum_end
+            || observed.coverage_end(recording, Source::Camera) < crop.video.end
+            || observed.coverage_end(recording, Source::Microphone) < crop.audio.end
         {
             return Err(phase(
                 "original crop",
@@ -273,7 +280,7 @@ impl Trace {
         recording: &Recording,
         media: EventMedia,
         output_generation: Option<u64>,
-    ) -> Result<Vec<Duration>, DiagnosticError> {
+    ) -> Result<Schedule, DiagnosticError> {
         let (request, crop) = self
             .observed_preview(media.revision, output_generation)
             .ok_or_else(|| {
@@ -323,8 +330,23 @@ impl Trace {
     }
 
     #[cfg(test)]
-    pub(super) fn original_decoded(&self) {
-        self.0.lock().unwrap().original_decoded = true;
+    pub(super) fn original_export_started(&self) {
+        self.0.lock().unwrap().original_export_started = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn original_decode_started(&self) {
+        self.0.lock().unwrap().original_decode_started = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn decoding_original(&self) -> bool {
+        self.0.lock().unwrap().original_decode_started
+    }
+
+    #[cfg(test)]
+    pub(super) fn decoded_pair(&self, original: Vec<Duration>, preview: Vec<Duration>) {
+        self.0.lock().unwrap().schedules = Some([original, preview]);
     }
 
     #[cfg(test)]
@@ -344,7 +366,33 @@ impl Trace {
 
     #[cfg(test)]
     pub(super) fn decoded(&self) -> bool {
-        self.0.lock().unwrap().original_decoded
+        self.0.lock().unwrap().schedules.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn schedules(&self) -> Option<[Vec<Duration>; 2]> {
+        self.0.lock().unwrap().schedules.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn original_exported(&self) -> bool {
+        self.0.lock().unwrap().original_export_started
+    }
+}
+
+impl Observations {
+    fn coverage_end(&self, recording: &Recording, track: Source) -> i64 {
+        let mut end = recording.trigger.at;
+        for (media, generation, source, span) in &self.prefix {
+            if *media == recording.media
+                && *generation == recording.trigger.generation
+                && *source == track
+                && span.start <= end
+            {
+                end = end.max(span.end);
+            }
+        }
+        end
     }
 }
 
@@ -376,7 +424,7 @@ fn frame_at_or_after(at: i64) -> i64 {
     nanos(frame + i64::from(nanos(frame, FPS) < at), FPS)
 }
 
-fn marker_schedule(crop: &Crop, stage: &'static str) -> Result<Vec<Duration>, DiagnosticError> {
+fn marker_schedule(crop: &Crop, stage: &'static str) -> Result<Schedule, DiagnosticError> {
     if crop.video.is_empty()
         || crop.audio.is_empty()
         || crop.video.start < 0
@@ -393,7 +441,8 @@ fn marker_schedule(crop: &Crop, stage: &'static str) -> Result<Vec<Duration>, Di
     let interior_start = crop.video.start.max(crop.audio.start) + HOST_GUARD;
     let latest_end = last_video.min(crop.audio.end) - HOST_GUARD;
     let earliest_end = last_video.min(crop.audio.end - AUDIO_PACKET) - HOST_GUARD;
-    let mut schedule = Vec::new();
+    let mut flashes = Vec::new();
+    let mut tones = Vec::new();
     let first_output_flash = frame_at_or_after(FIRST_FLASH);
     if first_output_flash - FLASH_PERIOD + FRAME >= interior_start {
         return Err(phase(stage, "crop includes the stable detector prelude"));
@@ -403,7 +452,10 @@ fn marker_schedule(crop: &Crop, stage: &'static str) -> Result<Vec<Duration>, Di
     // or remove a tick at the decode verifier's tolerance boundary.
     let frame_index = |time| (time * FPS + SECOND / 2) / SECOND;
     let first_frame = frame_index(crop.video.start);
-    for flash in (first_output_flash..crop.video.end).step_by(FLASH_PERIOD as usize) {
+    for flash in (first_output_flash..crop.video.end)
+        .step_by(FLASH_PERIOD as usize)
+        .take(FLASH_COUNT)
+    {
         if flash + FRAME < interior_start || flash > latest_end {
             continue;
         }
@@ -411,12 +463,21 @@ fn marker_schedule(crop: &Crop, stage: &'static str) -> Result<Vec<Duration>, Di
             return Err(phase(stage, "marker lacks clearance at an interior guard"));
         }
         let relative = nanos(frame_index(flash) - first_frame, FPS);
-        schedule.push(Duration::from_nanos(relative as u64));
+        flashes.push(Duration::from_nanos(relative as u64));
+        let tone = FIRST_FLASH + flash - first_output_flash;
+        let first_sample = (tone * AUDIO_RATE + SECOND - 1) / SECOND;
+        tones.push(Duration::from_nanos(
+            (nanos(first_sample, AUDIO_RATE) - crop.video.start) as u64,
+        ));
     }
-    if schedule.len() < 2 {
+    if flashes.len() < 2 {
         return Err(phase(stage, "fewer than two interior source markers"));
     }
-    Ok(schedule)
+    Ok(Schedule {
+        flashes,
+        tones,
+        crop: crop.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -439,8 +500,12 @@ mod tests {
         let (trigger, crop) = exact_preview();
         verify_preview_crop(trigger, &crop).unwrap();
         assert_eq!(
-            marker_schedule(&crop, "preview").unwrap(),
+            marker_schedule(&crop, "preview").unwrap().flashes,
             [866_666_666, 1_866_666_666, 2_866_666_666, 3_866_666_666].map(Duration::from_nanos),
+        );
+        assert_eq!(
+            marker_schedule(&crop, "preview").unwrap().tones,
+            [820, 1820, 2820, 3820].map(Duration::from_millis),
         );
     }
 
@@ -474,7 +539,10 @@ mod tests {
                 audio: exact.audio.start + 9_000_000..exact.audio.end + 9_000_000,
             },
         ] {
-            assert_eq!(marker_schedule(&bad, "preview").unwrap(), markers);
+            assert_eq!(
+                marker_schedule(&bad, "preview").unwrap().flashes,
+                markers.flashes
+            );
             assert!(verify_preview_crop(trigger, &bad).is_err());
         }
     }

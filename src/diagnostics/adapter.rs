@@ -13,7 +13,7 @@ use crate::{
     orchestrator::RouteId,
 };
 
-use super::{POLL, ROUTE};
+use super::{EXPORT_LIMIT, POLL, ROUTE};
 
 pub(super) struct Adapter {
     deadline: Instant,
@@ -46,12 +46,13 @@ impl Identity {
 
 pub(super) struct Offer {
     pub identity: Identity,
+    pub deadline: Instant,
     reply: mpsc::SyncSender<()>,
 }
 
 impl Offer {
-    pub(super) fn accept(self) -> Result<(), mpsc::TrySendError<()>> {
-        self.reply.try_send(())
+    pub(super) fn accept(self) -> bool {
+        Instant::now() < self.deadline && self.reply.try_send(()).is_ok()
     }
 }
 
@@ -106,7 +107,7 @@ impl DeliveryAdapter for Adapter {
         operation: &Operation,
     ) -> Result<PreparedPart<Self::Payload>, PayloadError> {
         let end = source.byte_len();
-        if end == 0 || end > limit.min(2_000_000) {
+        if end == 0 || end > limit.min(EXPORT_LIMIT) {
             return Err(PayloadError::Size);
         }
         let source_span = SourceSpan { start: 0, end };
@@ -175,7 +176,14 @@ impl DeliveryAdapter for Adapter {
         if !self.verify_attempt(identity.route, operation)
             || operation.is_cancelled()
             || Instant::now() >= deadline
-            || self.offers.try_send(Offer { identity, reply }).is_err()
+            || self
+                .offers
+                .try_send(Offer {
+                    identity,
+                    deadline,
+                    reply,
+                })
+                .is_err()
         {
             return SendOutcome::NotStarted;
         }

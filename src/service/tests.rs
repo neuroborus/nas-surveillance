@@ -7892,6 +7892,61 @@ fn automatic_rollover_keeps_video_only_layout_during_microphone_outage() {
 }
 
 #[test]
+fn exact_preview_playback_can_retry_after_sqlite_contention() {
+    use std::io::{Read, Write};
+
+    let fixture = Fixture::new();
+    let settings = fixture.archive_settings(false);
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let now = clock_ms();
+    let part = store.start_incident(now).unwrap();
+    let id = store.begin_preview(part.incident).unwrap();
+    store
+        .grow(id, 4, 0)
+        .unwrap()
+        .source
+        .write_all(b"clip")
+        .unwrap();
+    store.publish(id, now, &[]).unwrap();
+    let revision = EventMedia {
+        event: part.incident,
+        kind: EventMediaKind::Preview,
+        revision: id.revision(),
+    };
+    let store = Arc::new(Mutex::new(store));
+    let service = archived_fixture_service(
+        settings,
+        Arc::clone(&store),
+        TestSource::new(Effects::default(), None),
+    );
+    let control = service.control();
+    let db = fixture.connect();
+    let open = || {
+        control
+            .open_diagnostic_revision(ALICE, revision)
+            .unwrap()
+            .wait(WAIT)
+            .unwrap()
+            .result
+    };
+
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let busy = open();
+    db.execute_batch("ROLLBACK").unwrap();
+    assert!(matches!(busy, Err(EventError::Busy)));
+    let Ok(EventReply::Opened(mut source)) = open() else {
+        panic!("same revision should open after the lock is released");
+    };
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"clip");
+    drop(source);
+    store.lock().unwrap().mark_snapshot_unreadable(id);
+    assert!(matches!(open(), Err(EventError::MediaRead)));
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn archive_snapshot_pages_sparse_history_and_busy_delivery_queue() {
     use std::io::Write;
 

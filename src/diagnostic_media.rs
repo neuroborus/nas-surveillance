@@ -22,6 +22,7 @@ const FPS: i64 = 15;
 const SAMPLE_RATE: usize = 16_000;
 const AUDIO_BLOCK_SAMPLES: usize = SAMPLE_RATE / 100;
 const TOLERANCE: i64 = 140_000_000;
+pub(crate) const MARKER_TOLERANCE: Duration = Duration::from_nanos(TOLERANCE as u64);
 const MAX_SPREAD: i64 = 100_000_000;
 const MAX_VIDEO_FRAMES: usize = (MAX_SECONDS * FPS) as usize;
 const MAX_AUDIO_SAMPLES: usize = MAX_SECONDS as usize * SAMPLE_RATE;
@@ -91,17 +92,47 @@ impl fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
-/// Decode a finalized export and verify its source-recorded crop schedule.
-///
-/// Pass the source onsets for the interior flashes, in order and relative
-/// to the first video frame. A source onset can precede the overlap guard
-/// if its first visible frame lands inside it. The returned pairs describe
-/// that schedule. The held file can share an offset with another reader.
-/// Each tool opens its own cursor. The caller supplies the diagnostic's common
-/// deadline and a nonblocking cancellation predicate.
-pub fn verify(
+#[cfg(test)]
+fn verify(
     file: File,
     expected: &[Duration],
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<Marker>, VerifyError> {
+    verify_media(file, expected, Policy::PeriodicFixture, deadline, cancelled)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy<'a> {
+    Archive(&'a crate::diagnostics::Crop),
+    Preview(&'a crate::diagnostics::Crop),
+    #[cfg(test)]
+    PeriodicFixture,
+}
+
+/// Verify each source-scheduled interior flash and its distinct tone rise.
+/// The onsets are relative to the first video frame. Each tool opens its
+/// own cursor on the held file, bounded by the common deadline.
+pub(crate) fn verify_export(
+    file: File,
+    expected: &[Duration],
+    crop: &crate::diagnostics::Crop,
+    preview: bool,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<Marker>, VerifyError> {
+    let policy = if preview {
+        Policy::Preview(crop)
+    } else {
+        Policy::Archive(crop)
+    };
+    verify_media(file, expected, policy, deadline, cancelled)
+}
+
+fn verify_media(
+    file: File,
+    expected: &[Duration],
+    policy: Policy<'_>,
     deadline: Instant,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Marker>, VerifyError> {
@@ -115,6 +146,12 @@ pub fn verify(
     }
     let expected = expected_schedule(expected)?;
     let timeline = probe(&file, &control)?;
+    match policy {
+        Policy::Preview(crop) => timeline.verify_crop(crop, true)?,
+        Policy::Archive(crop) => timeline.verify_crop(crop, false)?,
+        #[cfg(test)]
+        Policy::PeriodicFixture => {}
+    }
     let gray = decode(&file, &control, Phase::Video, timeline.video.len())?;
     let pcm = decode(&file, &control, Phase::Audio, timeline.samples * 2)?;
     let flashes = rises(
@@ -125,7 +162,11 @@ pub fn verify(
             .zip(gray.into_iter().map(|pixel| pixel > 180)),
     );
     let tones = timeline.tones(&pcm);
-    let result = timeline.verify_markers(&expected, &flashes, &tones);
+    #[cfg(test)]
+    let periodic = policy == Policy::PeriodicFixture;
+    #[cfg(not(test))]
+    let periodic = false;
+    let result = timeline.verify_markers(&expected, &flashes, &tones, periodic);
     control.check()?;
     result
 }
@@ -345,6 +386,8 @@ impl TimeBase {
 
 struct Timeline {
     video: Vec<i64>,
+    video_duration: i64,
+    audio_duration: i64,
     audio: Vec<(i64, usize)>,
     samples: usize,
     flash_advance: i64,
@@ -448,6 +491,8 @@ impl Timeline {
         let flash_delay = video_base.nanos(frame_ticks as i64)? + 1;
         let mut timeline = Self {
             video: Vec::new(),
+            video_duration: video_base.nanos(video.duration_ts.ok_or(VerifyError::Timeline)?)?,
+            audio_duration: audio_base.nanos(audio.duration_ts.ok_or(VerifyError::Timeline)?)?,
             audio: Vec::new(),
             samples: 0,
             // A decoded frame and its video origin can round to different ticks.
@@ -499,6 +544,51 @@ impl Timeline {
         }
         timeline.normalize()?;
         Ok(timeline)
+    }
+
+    fn verify_crop(
+        &self,
+        crop: &crate::diagnostics::Crop,
+        preview: bool,
+    ) -> Result<(), VerifyError> {
+        let video_span = crop.video.end - crop.video.start;
+        let audio_span = crop.audio.end - crop.audio.start;
+        let sample = SECOND / SAMPLE_RATE as i64;
+        // Archive frame cuts are on the source frame grid. The preview edit
+        // shortens the final picture and rounds its endpoints to microseconds.
+        let expected_frames = if preview {
+            (video_span * FPS + SECOND - 1_000 * FPS) / SECOND
+        } else {
+            (video_span * FPS + SECOND / 2) / SECOND
+        };
+        let expected_samples = (audio_span + sample / 2) / sample;
+        // AAC priming and the fractional lead frame are removed by the
+        // preview edit. The preview's decoded audio clock starts at zero.
+        let audio_start = crop.audio.start - crop.video.start;
+        let first = self.audio[0].0;
+        let mut next = first;
+        for &(stamp, count) in &self.audio {
+            if (stamp - next).abs() > 1 {
+                return Err(VerifyError::Timeline);
+            }
+            next += count as i64 * sample;
+        }
+        // The archive mux rounds its two leading edits independently to
+        // the video tick and audio sample clocks.
+        let edit_rounding = sample + 12_000;
+        if self.video.len() as i64 != expected_frames
+            || (self.video_duration - video_span).abs() > 12_000
+            || self.samples as i64 != expected_samples
+            || (self.audio_duration - audio_span).abs() > sample
+            || (first - audio_start).abs() > edit_rounding
+            || (next - (crop.audio.end - crop.video.start)).abs() > edit_rounding
+            || (preview
+                && (self.video_duration - crate::config::PREVIEW_SECONDS as i64 * SECOND).abs()
+                    > TOLERANCE)
+        {
+            return Err(VerifyError::Timeline);
+        }
+        Ok(())
     }
 
     fn normalize(&mut self) -> Result<(), VerifyError> {
@@ -577,6 +667,7 @@ impl Timeline {
         expected: &[i64],
         flashes: &[i64],
         tones: &[i64],
+        periodic: bool,
     ) -> Result<Vec<Marker>, VerifyError> {
         let start = self.audio[0].0.max(0) + TOLERANCE;
         let end = self
@@ -606,7 +697,11 @@ impl Timeline {
                 continue;
             }
             let window = earliest..=latest;
-            let required = interior(earliest) && interior(latest);
+            // The diagnostic supplies all interior source markers for the cut.
+            // The finite stimulus may go quiet before recording closes.
+            let scheduled = (expected[0] - TOLERANCE..=expected[expected.len() - 1] + TOLERANCE)
+                .contains(&nominal);
+            let required = (periodic || scheduled) && interior(earliest) && interior(latest);
             match (expectations.peek(), decoded.peek()) {
                 (Some(&source), Some(&flash))
                     if (source - nominal).abs() <= TOLERANCE && window.contains(&flash) =>
@@ -869,6 +964,55 @@ mod tests {
             } else {
                 assert_eq!(result, Err(VerifyError::Timeline));
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and FFprobe"]
+    fn export_rejects_audio_gap_or_shortened_tail_with_unchanged_markers() {
+        let fixture = Fixture::new();
+        let times = [200, 1200, 2200, 3200];
+        let path = fixture.encode(&times, Some(&times), 3968);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let control = Control {
+            deadline,
+            cancelled: &|| false,
+        };
+        let clean = probe(&File::open(&path).unwrap(), &control).unwrap();
+        let start = clean.audio[0].0;
+        let crop = crate::diagnostics::Crop {
+            video: 0..clean.video_duration,
+            audio: start..start + clean.samples as i64 * (SECOND / SAMPLE_RATE as i64),
+        };
+        let expected = times.map(Duration::from_millis);
+        let check = |path| {
+            verify_export(
+                File::open(path).unwrap(),
+                &expected,
+                &crop,
+                false,
+                deadline,
+                || false,
+            )
+        };
+        assert!(check(&path).is_ok());
+        let gapped = fixture.0.join("gapped.mp4");
+        let shift = "setts=pts=PTS+320*gte(PTS\\,16384):dts=DTS+320*gte(DTS\\,16384)";
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&path)
+                .args(["-map", "0", "-c", "copy", "-bsf:a", shift])
+                .arg(&gapped)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let shorter = fixture.encode(&times, Some(&times), 3760);
+        for changed in [&gapped, &shorter] {
+            let markers = verify_fixture(File::open(changed).unwrap(), &times);
+            assert!(markers.is_ok(), "{changed:?}: {markers:?}");
+            assert_eq!(check(changed), Err(VerifyError::Timeline));
         }
     }
 

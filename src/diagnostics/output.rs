@@ -269,6 +269,15 @@ impl OutputWorkspace {
         self.dispose(Some(exports), &mut |_, _| {}, retain)
     }
 
+    pub(super) fn verify_exports(&self, handles: [BorrowedFd<'_>; 2]) -> Result<(), OutputError> {
+        self.path()?;
+        let mut issues = Vec::new();
+        for ((scope, name), handle) in EXPORTS.into_iter().zip(handles) {
+            Export::check(&self.run, name, scope, handle, &mut issues);
+        }
+        outcome(issues)
+    }
+
     /// Roll back a verified pair after a stop or signal-bridge failure.
     pub(super) fn discard_retained(&self) -> Result<(), OutputError> {
         let parent = self.parent.fd.as_fd();

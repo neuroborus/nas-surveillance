@@ -340,6 +340,7 @@ pub trait Publication: Send + 'static {
     }
 
     /// Open the exact revision with any lifetime guard required by its storage.
+    /// Return `WouldBlock` when transient contention prevents opening it.
     fn open_event_reader(
         &mut self,
         media: EventMedia,

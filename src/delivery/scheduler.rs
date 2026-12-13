@@ -550,6 +550,8 @@ pub(crate) enum Checkpoint {
     BeforeWorkspace,
     AfterWorkspace,
     WorkspaceAdmissionBusy,
+    BeforeDirectAdmission,
+    DirectAdmissionBusy,
     AfterMarker,
     BeforeNoticeBind,
     BeforeNotice,
@@ -1375,28 +1377,41 @@ impl<A: DeliveryAdapter> DeliveryWorker<'_, A> {
         } else {
             None
         };
-        let pending = {
-            let mut store = self.lock_storage()?;
-            if self.stopping(operation) || !self.route_current(route, operation) {
-                return Ok(());
-            }
-            store.admit_selected_delivery(selection, (self.clock)()?, |tx| {
-                if self.stopping(operation) {
-                    return Err(MediaError::Unavailable);
+        if direct.is_some() {
+            self.checkpoint_hook(Checkpoint::BeforeDirectAdmission);
+        }
+        let (attempt, deadline_ms) = loop {
+            let admitted = {
+                let mut store = self.lock_storage()?;
+                if self.stopping(operation) || !self.route_current(route, operation) {
+                    return Ok(());
                 }
-                self.commit_verified(route, operation, tx)
-            })
-        };
-        let pending = match pending {
-            Ok(pending) => pending,
-            Err(MediaError::Unavailable) => return Ok(()),
-            Err(MediaError::State(StorageError::Busy)) => {
-                drop(reservation);
-                self.checkpoint_hook(Checkpoint::WorkspaceAdmissionBusy);
-                return Err(MediaError::Pressure);
+                store.admit_selected_delivery(&selection, (self.clock)()?, |tx| {
+                    if self.stopping(operation) {
+                        return Err(MediaError::Unavailable);
+                    }
+                    self.commit_verified(route, operation, tx)
+                })
+            };
+            match admitted {
+                Ok(charged) => break charged,
+                Err(MediaError::Unavailable) => return Ok(()),
+                Err(MediaError::State(StorageError::Busy)) if direct.is_some() => {
+                    // There is no workspace charge to release. Keep the
+                    // checked payload and retry within the selection deadline.
+                    self.checkpoint_hook(Checkpoint::DirectAdmissionBusy);
+                    thread::sleep(SETTLE_RETRY);
+                }
+                Err(MediaError::State(StorageError::Busy)) => {
+                    drop(selection);
+                    drop(reservation);
+                    self.checkpoint_hook(Checkpoint::WorkspaceAdmissionBusy);
+                    return Err(MediaError::Pressure);
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
+        let pending = selection.into_pending(attempt, deadline_ms);
         let result = self.deliver(pending, operation, reservation.as_ref(), direct);
         if let Some(reservation) = reservation {
             drop(reservation);

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs::{self, DirBuilder},
     os::unix::{fs::DirBuilderExt, fs::symlink},
     sync::atomic::{AtomicU64, Ordering},
@@ -112,8 +113,9 @@ fn symlink_destination_is_rejected_without_writing() {
 
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
-fn precursor_decodes_the_closed_original_before_preview_readiness_times_out() {
+fn preview_readiness_times_out_before_original_export() {
     let fixture = Fixture::new();
+    fs::write(fixture.0.join("sentinel"), b"prior").unwrap();
     let trace = Arc::new(Trace::with_preview_withheld());
     let result = run(
         &fixture.0,
@@ -127,10 +129,114 @@ fn precursor_decodes_the_closed_original_before_preview_readiness_times_out() {
         error.contains("diagnostic preview readiness: work deadline reached"),
         "{error}"
     );
-    assert!(trace.decoded());
+    assert!(!trace.original_exported());
+    assert!(!trace.decoding_original());
     assert!(trace.preview_withheld());
     assert_eq!(trace.acknowledgements(), 0);
-    fixture.assert_empty();
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    assert_eq!(fs::read(fixture.0.join("sentinel")).unwrap(), b"prior");
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn verified_pair_settles_and_retains_only_the_exports() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("sentinel"), b"prior").unwrap();
+    let trace = Arc::<Trace>::default();
+    let path = run(&fixture.0, Instant::now() + WORK_TIME, None, &trace, || {
+        false
+    })
+    .unwrap()
+    .unwrap();
+    assert!(trace.decoded());
+    assert_eq!(trace.acknowledgements(), 2);
+    let mut entries = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            entry.file_name()
+        })
+        .collect::<Vec<_>>();
+    entries.sort();
+    assert_eq!(entries, ["original.mp4", "preview.mp4"]);
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
+    assert_eq!(fs::read(fixture.0.join("sentinel")).unwrap(), b"prior");
+    eprintln!("Source flash schedules: {:?}", trace.schedules().unwrap());
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn cancellation_after_both_decodes_drops_unsettled_offer_and_exports() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("sentinel"), b"prior").unwrap();
+    let trace = Arc::<Trace>::default();
+    assert_eq!(
+        run(&fixture.0, Instant::now() + WORK_TIME, None, &trace, || {
+            trace.decoded()
+        })
+        .unwrap(),
+        None
+    );
+    assert!(trace.original_exported());
+    assert!(trace.decoded());
+    assert_eq!(trace.acknowledgements(), 0);
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    assert_eq!(fs::read(fixture.0.join("sentinel")).unwrap(), b"prior");
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn changed_exports_block_the_pending_acknowledgement() {
+    for original_pending in [false, true] {
+        let fixture = Fixture::new();
+        let prior = fixture.0.join("sentinel");
+        fs::write(&prior, b"prior").unwrap();
+        let trace = Arc::<Trace>::default();
+        let changed = Cell::new(false);
+        let result = run(&fixture.0, Instant::now() + WORK_TIME, None, &trace, || {
+            if trace.decoded()
+                && trace.acknowledgements() == usize::from(original_pending)
+                && !changed.replace(true)
+            {
+                let run = diagnostic_run(&fixture, &prior);
+                if original_pending {
+                    fs::remove_file(run.join("original.mp4")).unwrap();
+                    fs::write(run.join("original.mp4"), b"replacement").unwrap();
+                } else {
+                    // Rewrite bytes without replacing the inode or changing its length.
+                    File::options()
+                        .write(true)
+                        .open(run.join("preview.mp4"))
+                        .unwrap()
+                        .write_all(b"changed")
+                        .unwrap();
+                }
+            }
+            false
+        });
+        assert!(changed.get());
+        let error = result.unwrap_err().to_string();
+        assert_eq!(trace.acknowledgements(), usize::from(original_pending));
+        assert_eq!(fs::read(&prior).unwrap(), b"prior");
+        if original_pending {
+            assert!(error.contains("Original: BindingChanged"), "{error}");
+            let run = diagnostic_run(&fixture, &prior);
+            assert_eq!(fs::read_dir(&run).unwrap().count(), 1);
+            assert_eq!(fs::read(run.join("original.mp4")).unwrap(), b"replacement");
+        } else {
+            assert!(error.contains("export content changed"), "{error}");
+            assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+        }
+    }
+}
+
+fn diagnostic_run(fixture: &Fixture, prior: &Path) -> PathBuf {
+    fs::read_dir(&fixture.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path != prior)
+        .unwrap()
 }
 
 #[test]
@@ -172,7 +278,7 @@ fn checked_scheduler_receipt_requires_the_matching_committed_attempt() {
     let work = Work {
         deadline,
         control: &control,
-        storage: runtime.diagnostic_storage(),
+        storage: &runtime.diagnostic_storage(),
         cancelled: &|| false,
         trace: &Trace::default(),
     };
@@ -220,7 +326,7 @@ fn checked_scheduler_receipt_requires_the_matching_committed_attempt() {
     assert!(matches(media, identity, None));
     assert!(!matches(media, stale, None));
     assert!(!matches(media, identity, Some(&receipt)));
-    offer.accept().unwrap();
+    assert!(offer.accept());
     assert!(
         work.wait("receipt fixture", || Ok(matches(
             media,

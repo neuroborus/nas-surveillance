@@ -22,7 +22,7 @@ const POLL: Duration = Duration::from_millis(20);
 const SUBREAPER_CASE: &str = "NAS_SURVEILLANCE_TEST_CLI_SUBREAPER";
 const WORKSPACE: &str = "NAS_SURVEILLANCE_TEST_CLI_WORKSPACE";
 
-fn isolated(test: &str, media: bool, run: impl FnOnce(&Path)) {
+fn isolated(test: &str, media: bool, timeout: Duration, run: impl FnOnce(&Path)) {
     match std::env::var(SUBREAPER_CASE).as_deref() {
         Ok("helper") => {
             become_subreaper();
@@ -33,6 +33,7 @@ fn isolated(test: &str, media: bool, run: impl FnOnce(&Path)) {
             supervise(
                 test,
                 media,
+                timeout,
                 Path::new(&std::env::var_os(WORKSPACE).unwrap()),
             );
         }
@@ -65,7 +66,7 @@ fn test_command(test: &str, media: bool, role: &str, workspace: &Path) -> Comman
     command
 }
 
-fn supervise(test: &str, media: bool, workspace: &Path) {
+fn supervise(test: &str, media: bool, timeout: Duration, workspace: &Path) {
     let stdout = workspace.join("helper-stdout");
     let stderr = workspace.join("helper-stderr");
     // Files let the outer test report a timeout even when descendants still
@@ -76,7 +77,7 @@ fn supervise(test: &str, media: bool, workspace: &Path) {
         .stderr(File::create(&stderr).unwrap())
         .spawn()
         .unwrap();
-    let status = wait_until(&mut helper, HELPER_TIMEOUT);
+    let status = wait_until(&mut helper, timeout);
     if status.is_none() {
         let _ = helper.kill();
     }
@@ -84,7 +85,7 @@ fn supervise(test: &str, media: bool, workspace: &Path) {
     // including descendants that started a new process group or session.
     let cleaned = cleanup_children();
     let status = status.unwrap_or_else(|| {
-        panic!("isolated {test} exceeded {HELPER_TIMEOUT:?} (cleanup complete: {cleaned})")
+        panic!("isolated {test} exceeded {timeout:?} (cleanup complete: {cleaned})")
     });
     assert!(cleaned, "isolated {test} descendants exceeded {CLEANUP:?}");
     let stdout = fs::read_to_string(stdout).unwrap();
@@ -93,6 +94,12 @@ fn supervise(test: &str, media: bool, workspace: &Path) {
         "isolated {test}: {status}\n{stdout}\n{}",
         fs::read_to_string(stderr).unwrap()
     );
+    for measurement in stdout
+        .lines()
+        .filter(|line| line.starts_with("shutdown_seconds = "))
+    {
+        println!("{measurement}");
+    }
 }
 
 fn wait_until(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
@@ -158,8 +165,15 @@ impl App {
         }
     }
 
-    fn ready<T>(&self, mut observe: impl FnMut(libc::pid_t) -> Option<T>) -> T {
-        let deadline = Instant::now() + STARTUP;
+    fn ready<T>(&self, observe: impl FnMut(libc::pid_t) -> Option<T>) -> T {
+        self.ready_before(Instant::now() + STARTUP, observe)
+    }
+
+    fn ready_before<T>(
+        &self,
+        deadline: Instant,
+        mut observe: impl FnMut(libc::pid_t) -> Option<T>,
+    ) -> T {
         loop {
             assert!(
                 !self.exited(),
@@ -178,15 +192,21 @@ impl App {
         }
     }
 
-    fn finish(&self, signal: libc::c_int) {
-        let deadline = Instant::now() + SHUTDOWN;
+    fn finish(&self, signal: libc::c_int) -> Duration {
+        let started = Instant::now();
         // The direct child is still owned and has not been waited on.
         assert_eq!(unsafe { libc::kill(self.pid(), signal) }, 0);
+        self.await_exit(SHUTDOWN);
+        started.elapsed()
+    }
+
+    fn await_exit(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
         loop {
             let exited = self.exited();
             assert!(
                 Instant::now() < deadline,
-                "signal {signal} exceeded {SHUTDOWN:?}: {}",
+                "application exit exceeded {timeout:?}: {}",
                 self.stderr()
             );
             if exited {
@@ -197,6 +217,10 @@ impl App {
     }
 
     fn assert_clean_exit(&mut self) {
+        self.assert_exit(0, b"", b"");
+    }
+
+    fn assert_exit(&mut self, code: i32, stdout: &[u8], stderr: &[u8]) {
         let group = self.pid();
         let subreaper = libc::pid_t::try_from(std::process::id()).unwrap();
         assert!(
@@ -207,9 +231,9 @@ impl App {
         );
         let status = self.child.wait().unwrap();
         self.cleanup_group = false;
-        assert_eq!(status.code(), Some(0), "{}", self.stderr());
-        assert_eq!(fs::read(&self.logs[0]).unwrap(), b"");
-        assert_eq!(fs::read(&self.logs[1]).unwrap(), b"");
+        assert_eq!(status.code(), Some(code), "{}", self.stderr());
+        assert_eq!(fs::read(&self.logs[0]).unwrap(), stdout);
+        assert_eq!(fs::read(&self.logs[1]).unwrap(), stderr);
     }
 
     fn stderr(&self) -> String {
@@ -264,6 +288,7 @@ fn binary_normal_startup_admits_state_and_stops_cleanly() {
     isolated(
         "binary_normal_startup_admits_state_and_stops_cleanly",
         false,
+        HELPER_TIMEOUT,
         normal_startup,
     );
 }
@@ -461,13 +486,184 @@ fn signal_live_diagnostic(workspace: &Path, signal: libc::c_int) {
             "source disappeared before signal: {source:?}"
         );
     }
-    app.finish(signal);
+    let shutdown = app.finish(signal);
     for source in [video, audio] {
         assert!(
             process_stat(source.pid).is_none_or(|stat| stat.start != source.start),
             "application left an unreaped source: {source:?}"
         );
     }
+    app.assert_clean_exit();
+    assert_eq!(inventory(&output), before);
+    if signal == libc::SIGTERM {
+        println!("shutdown_seconds = {:.6}", shutdown.as_secs_f64());
+    }
+}
+
+#[test]
+#[ignore = "requires FFmpeg and FFprobe"]
+fn binary_diagnostic_retains_only_the_verified_pair() {
+    isolated(
+        "binary_diagnostic_retains_only_the_verified_pair",
+        true,
+        Duration::from_secs(70),
+        |workspace| {
+            let fixture = Fixture::in_directory(workspace);
+            let output = fixture.0.join("exports");
+            DirBuilder::new().mode(0o700).create(&output).unwrap();
+            let prior = output.join("prior");
+            fs::write(&prior, b"preserve").unwrap();
+            let before = inventory(&output);
+            let mut command = fixture.command(
+                &[
+                    OsStr::new(DIAGNOSE),
+                    OsStr::new(OUTPUT_DIR),
+                    output.as_os_str(),
+                ],
+                None,
+            );
+            command.env("PATH", std::env::var_os("PATH").unwrap());
+            let mut app = App::spawn(command, &fixture.0);
+            app.await_exit(Duration::from_secs(65));
+            app.assert_exit(0, b"synthetic diagnostic complete\n", b"");
+
+            assert_eq!(inventory(&output).get(&prior), before.get(&prior));
+            let [run] = fs::read_dir(&output)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| *path != prior)
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("one new run directory");
+            let [original, preview] = ["original.mp4", "preview.mp4"].map(|name| run.join(name));
+            assert_eq!(fs::read_dir(run).unwrap().count(), 2);
+            for path in [original, preview] {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                assert!(metadata.is_file() && metadata.len() > 0);
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires FFmpeg, FFprobe and a C compiler"]
+fn binary_diagnostic_sigterm_after_decode_before_receipts() {
+    isolated(
+        "binary_diagnostic_sigterm_after_decode_before_receipts",
+        true,
+        Duration::from_secs(75),
+        signal_before_receipts,
+    );
+}
+
+fn signal_before_receipts(workspace: &Path) {
+    let fixture = Fixture::in_directory(workspace);
+    let output = fixture.0.join("exports");
+    DirBuilder::new().mode(0o700).create(&output).unwrap();
+    fs::write(output.join("prior"), b"preserve").unwrap();
+    let before = inventory(&output);
+    let hook = fixture.0.join("checkpoint.so");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/diagnostic_settlement_checkpoint.c");
+    assert!(
+        Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(source)
+            .arg("-o")
+            .arg(&hook)
+            .arg("-ldl")
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut command = fixture.command(
+        &[
+            OsStr::new(DIAGNOSE),
+            OsStr::new(OUTPUT_DIR),
+            output.as_os_str(),
+        ],
+        None,
+    );
+    let receipts = fixture.0.join("before-receipts");
+    let disposal = fixture.0.join("before-db-removal");
+    command
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("LD_PRELOAD", hook)
+        .env("DIAGNOSTIC_BEFORE_RECEIPTS", &receipts)
+        .env("DIAGNOSTIC_BEFORE_DB_REMOVAL", &disposal);
+    let mut app = App::spawn(command, &fixture.0);
+    let stopped_at = |path: &Path, pid| {
+        (path.is_file() && process_stat(pid).is_some_and(|stat| stat.state == b'T')).then_some(())
+    };
+    // This is the first content recheck on the copied original descriptor.
+    // The executable has joined both decoders and holds the preview offer.
+    app.ready_before(Instant::now() + Duration::from_secs(60), |pid| {
+        stopped_at(&receipts, pid)
+    });
+    let state = fs::read_dir(&output)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| !before.contains_key(path))
+        .unwrap()
+        .join("state");
+    let connect = || {
+        Connection::open_with_flags(
+            state.join("surveillance.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+    };
+    let count = |db: &Connection, sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    let db = connect();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM delivery_attempts a JOIN media_jobs j ON j.id = a.job WHERE j.kind = 'preview' AND a.dispatched_ms IS NOT NULL AND a.outcome IS NULL"
+        ),
+        1
+    );
+    drop(db);
+
+    let signal = |kind| assert_eq!(unsafe { libc::kill(app.pid(), kind) }, 0);
+    let deadline = Instant::now() + SHUTDOWN;
+    signal(libc::SIGTERM);
+    signal(libc::SIGCONT);
+    app.ready_before(deadline, |pid| stopped_at(&disposal, pid));
+    // Disposal follows joined runtime shutdown. The former state owner is
+    // unlocked and durable storage remains readable until the unlink resumes.
+    let directory = File::open(&state).unwrap();
+    directory.try_lock().unwrap();
+    let run = state.parent().unwrap();
+    let media_roles = [run.join("archive"), run.join("spool"), run.join("scratch")];
+    let descriptors = fs::read_dir(format!("/proc/{}/fd", app.pid())).unwrap();
+    for entry in descriptors {
+        let target = fs::read_link(entry.unwrap().path()).unwrap();
+        assert!(
+            !media_roles
+                .iter()
+                .any(|role| target != *role && target.starts_with(role)),
+            "runtime held media during disposal: {target:?}"
+        );
+    }
+    let db = connect();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM delivery_parts WHERE receipt IS NOT NULL"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM delivery_attempts WHERE outcome = 'accepted'"
+        ),
+        0
+    );
+    drop((db, directory));
+    signal(libc::SIGCONT);
+    app.await_exit(deadline.saturating_duration_since(Instant::now()));
     app.assert_clean_exit();
     assert_eq!(inventory(&output), before);
 }
@@ -478,6 +674,7 @@ fn binary_diagnostic_sigint_reaps_live_sources() {
     isolated(
         "binary_diagnostic_sigint_reaps_live_sources",
         true,
+        HELPER_TIMEOUT,
         |workspace| {
             signal_live_diagnostic(workspace, libc::SIGINT);
         },
@@ -490,6 +687,7 @@ fn binary_diagnostic_sigterm_reaps_live_sources() {
     isolated(
         "binary_diagnostic_sigterm_reaps_live_sources",
         true,
+        HELPER_TIMEOUT,
         |workspace| {
             signal_live_diagnostic(workspace, libc::SIGTERM);
         },

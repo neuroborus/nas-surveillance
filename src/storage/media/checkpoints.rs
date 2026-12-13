@@ -1,5 +1,6 @@
 use super::{
-    DispatchSource, Media, MediaError, MediaJobId, MediaStorage, SourceClaim, UploadLease,
+    DispatchSource, IncidentId, Media, MediaError, MediaId, MediaJobId, MediaStorage, SourceClaim,
+    UploadLease,
 };
 use crate::{
     config::DeliverySettings,
@@ -155,6 +156,24 @@ pub(crate) struct DeliverySelection {
 }
 
 impl DeliverySelection {
+    pub(crate) fn into_pending(self, attempt: AttemptId, deadline_ms: i64) -> PendingSource {
+        PendingSource {
+            claim: self.input.claim,
+            preparation: Preparation {
+                lease: Some(self.lease),
+                attempt,
+                deadline_ms,
+                route: self.input.source.route,
+                video_max_bytes: self.video_max_bytes,
+                target: self.input.target,
+                kind: self.input.kind,
+                expected: self.input.expected,
+                manifest_next: 0,
+                manifest_previous: None,
+            },
+        }
+    }
+
     pub(crate) fn route(&self) -> RouteId {
         self.input.source.route
     }
@@ -266,10 +285,10 @@ impl MediaStorage {
         let binding =
             bind_route(route, deadline, selection.expires_ms()).ok_or(MediaError::Unavailable)?;
         let deadline_ms = now_ms.saturating_add(self.lease_time.as_millis() as i64);
-        let pending = self.charge_delivery(selection, now_ms, deadline_ms, |tx| {
+        let attempt = self.charge_delivery(&selection, now_ms, deadline_ms, |tx| {
             commit(route, &binding, tx)
         })?;
-        Ok((pending, binding))
+        Ok((selection.into_pending(attempt, deadline_ms), binding))
     }
 
     fn delivery_input(&self, job: MediaJobId, now_ms: i64) -> Result<DeliveryInput, MediaError> {
@@ -316,10 +335,10 @@ impl MediaStorage {
 
     pub(crate) fn admit_selected_delivery(
         &mut self,
-        selection: DeliverySelection,
+        selection: &DeliverySelection,
         now_ms: i64,
         commit: impl FnOnce(Transaction<'_>) -> Result<(), MediaError>,
-    ) -> Result<PendingSource, MediaError> {
+    ) -> Result<(AttemptId, i64), MediaError> {
         if !Arc::ptr_eq(&self.owner, &selection.lease.owner) {
             return Err(MediaError::Unavailable);
         }
@@ -341,30 +360,18 @@ impl MediaStorage {
             .deadline()
             .saturating_duration_since(Instant::now());
         let deadline_ms = now_ms.saturating_add(remaining.as_nanos().div_ceil(1_000_000) as i64);
-        self.charge_delivery(selection, now_ms, deadline_ms, commit)
+        let attempt = self.charge_delivery(selection, now_ms, deadline_ms, commit)?;
+        Ok((attempt, deadline_ms))
     }
 
     fn charge_delivery(
         &mut self,
-        selection: DeliverySelection,
+        selection: &DeliverySelection,
         now_ms: i64,
         deadline_ms: i64,
         commit: impl FnOnce(Transaction<'_>) -> Result<(), MediaError>,
-    ) -> Result<PendingSource, MediaError> {
-        let DeliverySelection {
-            input,
-            lease,
-            video_max_bytes,
-        } = selection;
-        let DeliveryInput {
-            source,
-            claim,
-            target,
-            kind,
-            expected,
-            ..
-        } = input;
-        let job = target.job;
+    ) -> Result<AttemptId, MediaError> {
+        let job = selection.input.target.job;
         let tx = self.storage.db.transaction()?;
         require_update(tx.execute(
             "UPDATE media_jobs SET attempt_count = attempt_count + 1
@@ -381,21 +388,7 @@ impl MediaStorage {
         let attempt = AttemptId(tx.last_insert_rowid());
         commit(tx)?;
 
-        Ok(PendingSource {
-            claim,
-            preparation: Preparation {
-                lease: Some(lease),
-                attempt,
-                deadline_ms,
-                route: source.route,
-                video_max_bytes,
-                target,
-                kind,
-                expected,
-                manifest_next: 0,
-                manifest_previous: None,
-            },
-        })
+        Ok(attempt)
     }
 
     pub(crate) fn check_open_delivery(
@@ -650,6 +643,23 @@ impl MediaStorage {
             .optional()?
             .flatten();
         Ok(receipt.and_then(Receipt::new))
+    }
+
+    pub(crate) fn diagnostic_archive_open(
+        &self,
+        incident: IncidentId,
+        media: MediaId,
+    ) -> Result<bool, MediaError> {
+        Ok(self.storage.db.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM media m JOIN event_parts p ON p.id = m.part
+                 WHERE m.id = ?1 AND p.incident_id = ?2 AND m.phase = 'writing'
+                   AND m.handoff = 1 AND m.closed_ms IS NULL AND m.handoff_closed_ms IS NULL
+                   AND m.recording_stop_ns IS NULL AND m.seal_bytes = 0
+             )",
+            (media.0, incident.0),
+            |row| row.get(0),
+        )?)
     }
 
     /// Match a diagnostic offer against the checked job, source revision and attempt.

@@ -524,6 +524,7 @@ pub struct SyntheticInput {
 pub(crate) const DIAGNOSTIC_FIRST_FLASH_NS: i64 = 2_420_000_000;
 pub(crate) const DIAGNOSTIC_FLASH_PERIOD_NS: i64 = 1_000_000_000;
 pub(crate) const DIAGNOSTIC_FLASH_WIDTH_NS: i64 = 240_000_000;
+pub(crate) const DIAGNOSTIC_FLASH_COUNT: usize = 6;
 
 fn marker_gate(input: SyntheticInput, clock: &str) -> String {
     if input.diagnostic_markers {
@@ -531,7 +532,10 @@ fn marker_gate(input: SyntheticInput, clock: &str) -> String {
         let phase = seconds(DIAGNOSTIC_FIRST_FLASH_NS);
         let period = seconds(DIAGNOSTIC_FLASH_PERIOD_NS);
         let width = seconds(DIAGNOSTIC_FLASH_WIDTH_NS);
-        return format!("gte({clock},{phase})*lt(mod({clock}-{phase},{period}),{width})");
+        let end = phase + DIAGNOSTIC_FLASH_COUNT as f64 * period;
+        return format!(
+            "gte({clock},{phase})*lt({clock},{end})*lt(mod({clock}-{phase},{period}),{width})"
+        );
     }
     #[cfg(test)]
     if input.staggered_markers {

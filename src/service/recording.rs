@@ -1784,7 +1784,12 @@ impl Publication for ArchivePublisher {
                 requested.kind == EventMediaKind::Preview,
                 shutdown,
             )
-            .map_err(io::Error::other)
+            .map_err(|error| match error {
+                MediaError::State(crate::storage::StorageError::Busy) => {
+                    io::Error::new(io::ErrorKind::WouldBlock, error)
+                }
+                _ => io::Error::other(error),
+            })
     }
 }
 

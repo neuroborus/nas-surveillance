@@ -739,11 +739,11 @@ checks schema initialization, clean SIGTERM exit and released state ownership.
 
 ### Synthetic diagnostic fixtures
 
-Focused development covered preflight, export custody, source markers, exact
-crops, held decode, playback leases, preview retries and rebuilds, signals and teardown.
-The original-first v11 precursor remains in the diagnostic group of the synthetic media gate.
-Its v12 fixture withholds readiness and checks original decode, a 45-second timeout,
-zero acknowledgements and an empty output directory after joined cleanup. The earlier focused run used Rust 1.100.1 and FFmpeg and FFprobe 6.1.1.
+Earlier release commitments 3 and 5 passed the original-first precursor with preview withheld, original decode,
+a 45-second readiness timeout, zero acknowledgements and joined cleanup. The replacement fixture requires the
+deadline to expire before original export or decode, with zero acknowledgements and the prior inventory restored.
+The paired driver fixtures verify committed receipts, reject changed exports and check decoded track coverage through the crop endpoints.
+The binary fixtures check exact MP4 inventory on success and clean SIGTERM after both decodes with zero receipts and joined resource release.
 The executable SIGINT and SIGTERM cases observe active FFmpeg video and audio children on Linux and require exit 0 within ten seconds,
 both sources reaped before exit (an isolated subreaper retains any orphans), empty logs and unchanged prior output inventory. The r264 sandbox returned `EPERM` from `PTRACE_TRACEME`.
 The v11 missing-preview tracer exceeded its 90-second deadline with the tracee stopped. The [supervisor HOST gate](#supervisor-container-gate) owns syscall proof, alias-mount rejection, PID 1 tracing, and revision-bound package and paired-media acceptance against fixed HOST schedules.
@@ -813,8 +813,8 @@ the exact cap with a producer, playback lease and stalled archive. One unit shor
 defers preview without an attempt while an older original expires. Playback retains
 the charge after delivery until its reader closes. Checked reopen above cap retains
 v10 input, prior receipt and per-route hold while a saved writer frees capacity.
-Hosted cases cover slot-open failure, SQLite contention, cancellation and exact
-regeneration after a direct mismatch with an earlier receipt.
+Hosted cases cover slot-open failure, cancellation, and regeneration after a direct mismatch with an earlier receipt.
+A forced SQLite write lock checks that direct preview admission retries without repreparing or charging an attempt early.
 
 Shared-workspace release `9b8b851911e22703b42de102c484eb189eb864e1` passed 377 Native
 tests with Rust 1.100.1 and 60 media cases with FFmpeg 6.1.1-3ubuntu5, including

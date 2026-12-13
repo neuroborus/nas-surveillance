@@ -87,13 +87,13 @@ successful shutdown or bare startup cancellation, followed by successful bridge 
 restore.
 [Normal startup fixtures](TESTING.md#normal-startup-fixtures)
 
-The synthetic diagnostic uses the checked owner and signal bridge. It binds four held storage roles
-before admission and copies exact revisions under playback leases into exclusive descriptor-relative
-exports. Typed disarm follows detector confirmation and a committed A/V prefix in the trigger's capture
-generation. Original decode can precede preview readiness. A preview crop survives retries for its
-accepted generation and becomes visible on the ready commit. Paired decode and durable preview
-settlement release the archive job. Both receipts must match within 60 seconds. A stop caught during workspace
-cleanup or the final signal handoff rolls back exports. Exit status is 2 for usage, 1 for
+The synthetic diagnostic binds four held storage roles and copies exact revisions under playback leases into
+exclusive descriptor-relative exports. It copies the durable preview while the original is open and retries
+transient playback contention within the existing deadline. Typed disarm follows detector confirmation and
+committed A/V coverage in the trigger's capture generation. It verifies both source cuts and rechecks the export
+bytes before settlement and retention. The preview receipt must commit before it accepts the original offer,
+and the original receipt must commit before joined shutdown. Work shares one 60-second deadline and each offer has its own dispatch deadline.
+A stop during cleanup or the final signal handoff rolls back exports. Exit status is 2 for usage, 1 for
 failure and 0 for validation, completed diagnostics or clean shutdown. Only completed diagnostics print success.
 [Diagnostic fixtures](TESTING.md#synthetic-diagnostic-fixtures)
 
@@ -442,9 +442,9 @@ Storage requires live eligibility when charging an attempt and reserving its
 lease. Outside the mutex, the worker uses one deadline for source verification,
 preparation and send. One cancellation signal covers source and payload I/O
 and transport waits. The adapter stops its I/O and joins its work before return.
-The worker keeps its slot and source lease through that unwind. A busy
-manifest or dispatch write is retried against the same attempt within its
-deadline.
+The worker keeps its slot and source lease through that unwind. Busy manifest or dispatch writes retry within
+the same attempt deadline. Admission retries for direct sends keep the verified payload and selection deadline.
+Workspace admission still releases the workspace before backing off.
 Cancellation brackets synchronous file I/O. A stalled worker keeps its slot
 and lease until the kernel returns, then discards the late result.
 

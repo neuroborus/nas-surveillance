@@ -7858,6 +7858,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn diagnostic_archive_open_excludes_closed_and_sealed_writers() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let allocation = Owner::Local(&mut store)
+            .reserve_recording(FIRST, LIMITS, 1, true)
+            .unwrap();
+        let id = allocation.media;
+        let incident = allocation.part.incident;
+        assert!(store.diagnostic_archive_open(incident, id).unwrap());
+        for set in [
+            "handoff_closed_ms = 1",
+            "recording_stop_ns = 1",
+            "seal_bytes = 1",
+        ] {
+            store
+                .storage
+                .db
+                .execute(&format!("UPDATE media SET {set} WHERE id = ?"), [id.0])
+                .unwrap();
+            assert!(!store.diagnostic_archive_open(incident, id).unwrap());
+            store.storage.db.execute(
+                "UPDATE media SET handoff_closed_ms = NULL, recording_stop_ns = NULL, seal_bytes = 0 WHERE id = ?",
+                [id.0],
+            ).unwrap();
+        }
+    }
+
+    #[test]
     fn owned_grants_checkpoint_prefixes_and_invalidate_partial_output_rewrite() {
         let fixture = Fixture::new();
         let mut store = fixture.open();
