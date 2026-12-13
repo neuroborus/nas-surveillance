@@ -216,6 +216,147 @@ fn archive_without_preview(
     (event, media, job)
 }
 
+fn ready_recorder_archive(
+    fixture: &Fixture,
+    store: &mut MediaStorage,
+    bytes: &[u8],
+) -> (PathBuf, MediaJobId) {
+    let (event, media, job) = archive_without_preview(store, bytes);
+    let db = rusqlite::Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+    // Model the durable proof left by a completed recorder publication.
+    db.execute(
+        "UPDATE media SET handoff = 1, output_generation = 1 WHERE id = ?",
+        [media.revision()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO recording_outcomes(media, claim, generation, bytes, digest,
+                                         start_ns, end_ns, selection_limit, closed_ms)
+         SELECT id, output_identity, output_generation, source_bytes, ?, 0, 1, 1, closed_ms
+         FROM media WHERE id = ?",
+        (Sha256::digest(bytes).as_slice(), media.revision()),
+    )
+    .unwrap();
+    (fixture.0.join("recordings").join(event.archive_name()), job)
+}
+
+fn begin_delivery_with_write_contention(
+    fixture: &Fixture,
+    store: &mut MediaStorage,
+    job: MediaJobId,
+    now_ms: i64,
+    while_waiting: impl FnOnce() + 'static,
+) -> Option<MediaError> {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static ON_BUSY: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    let writer = rusqlite::Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    ON_BUSY.with(|callback| {
+        callback.replace(Some(Box::new(move || {
+            while_waiting();
+            writer.execute_batch("ROLLBACK").unwrap();
+        })));
+    });
+    store.set_test_busy_handler(|_| {
+        let callback = ON_BUSY.with(|callback| callback.take());
+        if let Some(callback) = callback {
+            callback();
+            true
+        } else {
+            false
+        }
+    });
+
+    let error = store.begin_delivery(job, now_ms).err();
+    assert!(ON_BUSY.with(|callback| callback.take().is_none()));
+    error
+}
+
+fn assert_no_attempt(fixture: &Fixture, job: MediaJobId) {
+    assert_eq!(fixture.attempts(job), 0);
+    let db = rusqlite::Connection::open(fixture.0.join("state/surveillance.db")).unwrap();
+    let count: u32 = db
+        .query_row(
+            "SELECT attempt_count FROM media_jobs WHERE id = ?",
+            [job.number()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn recorder_archive_mutation_while_waiting_for_write_lock_does_not_charge() {
+    let fixture = Fixture::new();
+    let mut store = MediaStorage::open(&fixture.delivery_settings(1)).unwrap();
+    let (path, job) = ready_recorder_archive(&fixture, &mut store, b"recorded");
+    assert_eq!(
+        begin_delivery_with_write_contention(&fixture, &mut store, job, NOW, move || {
+            let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            let modified = file.metadata().unwrap().modified().unwrap();
+            file.write_all(b"modified").unwrap();
+            file.set_modified(modified - Duration::from_secs(2))
+                .unwrap();
+        }),
+        Some(MediaError::Unavailable)
+    );
+    assert_no_attempt(&fixture, job);
+}
+
+#[test]
+fn recorder_archive_expiry_while_waiting_for_write_lock_leaves_job_pending() {
+    const REMAINING_MS: u64 = 250;
+    for missing in [false, true] {
+        let fixture = Fixture::new();
+        let mut store = MediaStorage::open(&fixture.delivery_settings(1)).unwrap();
+        let (path, job) = ready_recorder_archive(&fixture, &mut store, b"recorded");
+        if missing {
+            fs::remove_file(path).unwrap();
+        }
+        let error = begin_delivery_with_write_contention(
+            &fixture,
+            &mut store,
+            job,
+            EXPIRY - REMAINING_MS as i64,
+            || thread::sleep(Duration::from_millis(REMAINING_MS)),
+        );
+        assert_eq!(error, Some(MediaError::Unavailable));
+        assert_no_attempt(&fixture, job);
+        let status = store.delivery_status(job).unwrap();
+        assert_eq!(status.failure, None);
+        assert!(!status.failure_notice_pending);
+    }
+}
+
+#[test]
+fn missing_recorder_archive_settles_with_occupied_workspace() {
+    let fixture = Fixture::new();
+    let settings = fixture.delivery_settings(1);
+    let mut store = MediaStorage::open(&settings).unwrap();
+    let (path, job) = ready_recorder_archive(&fixture, &mut store, b"recorded");
+    fs::write(path, b"modified").unwrap();
+    let spool = store.transfer_spool();
+    let _occupied = spool
+        .reserve_shared(TransferLane::Archive, Instant::now() + WATCHDOG)
+        .unwrap();
+    let (client, _) = mock_with_settings(&settings, private_lookup);
+    let (client, _) = with_mock_send(client, |request| async move {
+        assert!(request.url().path().ends_with("/sendMessage"));
+        Ok(async_response(200, ACK))
+    });
+    let store = deliver_until(store, client, NOW, |store| {
+        store.delivery_status(job).unwrap().failure == Some(DeliveryFailure::Missing)
+    });
+    assert_eq!(fixture.attempts(job), 0);
+    assert!(fixture.manifest(job).is_empty());
+    assert_eq!(fixture.workspaces(), 1);
+    drop(store);
+}
+
 fn drive_until(delivery: &mut DeliveryLoop<HostedDelivery>, finished: impl Fn() -> bool) {
     let deadline = Instant::now() + WATCHDOG;
     while !finished() {

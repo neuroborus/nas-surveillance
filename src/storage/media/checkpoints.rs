@@ -1,6 +1,6 @@
 use super::{
-    DispatchSource, IncidentId, Media, MediaError, MediaId, MediaJobId, MediaStorage, SourceClaim,
-    UploadLease,
+    DispatchSource, FileVersion, IncidentId, Media, MediaError, MediaId, MediaJobId, MediaStorage,
+    SourceClaim, UploadLease,
 };
 use crate::{
     config::DeliverySettings,
@@ -11,7 +11,7 @@ use crate::{
     },
     orchestrator::RouteId,
 };
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::{
     io::Read,
     sync::Arc,
@@ -144,6 +144,7 @@ struct DeliveryInput {
     media: Media,
     claim: SourceClaim,
     kind: SourceKind,
+    archive_digest: Option<[u8; 32]>,
     target: TransferPartId,
     expected: Option<PartDescription>,
 }
@@ -207,18 +208,53 @@ impl DeliverySelection {
         {
             return None;
         }
-        let opened = self.input.claim.open(&mut self.lease, || {
-            operation.check().map_err(|_| MediaError::Unavailable)
-        });
-        (opened == Ok(true)).then_some(SourceReader::from_lease(
+        let opened = if self.is_recorder_archive() {
+            self.lease.recorder_archive_current()
+        } else {
+            self.input.claim.open(&mut self.lease, || {
+                operation.check().map_err(|_| MediaError::Unavailable)
+            }) == Ok(true)
+        };
+        opened.then_some(SourceReader::from_lease(
             &mut self.lease,
             self.input.target.job,
             self.input.kind,
         ))
     }
 
-    pub(crate) fn close_source(&mut self) {
-        self.lease.file = None;
+    pub(crate) fn close_unverified_source(&mut self) {
+        if !self.is_recorder_archive() {
+            self.lease.file = None;
+        }
+    }
+
+    pub(crate) fn is_recorder_archive(&self) -> bool {
+        self.input.archive_digest.is_some()
+    }
+
+    /// Verify the selected publication against the descriptor that will
+    /// remain in the lease through preparation and settlement.
+    pub(crate) fn open_recorder_archive(
+        &mut self,
+        operation: &Operation,
+    ) -> Result<bool, MediaError> {
+        let Some(digest) = self.input.archive_digest else {
+            return Ok(true);
+        };
+        let check = || operation.check().map_err(|_| MediaError::Unavailable);
+        let bytes = self.lease.byte_len();
+        let Some(file) = self.input.claim.verified_file(bytes, check)? else {
+            return Ok(false);
+        };
+        let version = FileVersion::read(&file)?;
+        if !super::owned_preview::matches_digest_checked(&file, bytes, &digest, &check)?
+            || FileVersion::read(&file)? != version
+        {
+            return Ok(false);
+        }
+        self.lease.file = Some(file.take(bytes));
+        self.lease.recorder_archive = Some(version);
+        Ok(true)
     }
 
     pub(crate) fn video_max_bytes(&self) -> u64 {
@@ -259,36 +295,46 @@ impl PendingSource {
 
 impl MediaStorage {
     /// Start a preparation using the coordinator's current UTC Unix milliseconds.
-    /// The charge is durable before the verified source descriptor is opened.
+    /// Recorder publications are verified before charging the attempt.
     pub fn begin_delivery(
         &mut self,
         job: MediaJobId,
         now_ms: i64,
     ) -> Result<Preparation, MediaError> {
-        let (pending, ()) =
-            self.reserve_delivery(job, now_ms, |_, _, _| Some(()), |_, _, tx| Ok(tx.commit()?))?;
+        let started = Instant::now();
+        let mut selection = self.select_delivery_input(job, now_ms, started + self.lease_time)?;
+        let deadline_ms = now_ms.saturating_add(self.lease_time.as_millis() as i64);
+        let operation = selection.is_recorder_archive().then(|| {
+            // Account for elapsed time during publication verification and
+            // SQLite admission using the caller's clock origin.
+            let until_expiry = Duration::from_millis(selection.expires_ms().abs_diff(now_ms));
+            Operation::new(started + self.lease_time.min(until_expiry), None)
+        });
+        let commit = |tx: Transaction<'_>| {
+            let Some(operation) = &operation else {
+                return Ok(tx.commit()?);
+            };
+            // A busy commit must return so a retry can recheck media age.
+            tx.busy_timeout(Duration::ZERO)?;
+            let result = if operation.is_cancelled() {
+                Err(MediaError::Unavailable)
+            } else {
+                tx.execute_batch("COMMIT").map_err(MediaError::from)
+            };
+            tx.busy_timeout(super::super::LOCK_WAIT)?;
+            result
+        };
+        if let Some(operation) = &operation
+            && !selection.open_recorder_archive(operation)?
+        {
+            self.expire_selected_source(&selection, now_ms, commit)?;
+            return Err(MediaError::File);
+        }
+        let attempt = self.charge_delivery(&selection, now_ms, deadline_ms, commit)?;
+        let pending = selection.into_pending(attempt, deadline_ms);
         let (prep, result) = pending.open(None);
         self.check_open_delivery(&prep, result, now_ms)?;
         Ok(prep)
-    }
-
-    pub(crate) fn reserve_delivery<T>(
-        &mut self,
-        job: MediaJobId,
-        now_ms: i64,
-        bind_route: impl FnOnce(RouteId, Instant, i64) -> Option<T>,
-        commit: impl FnOnce(RouteId, &T, Transaction<'_>) -> Result<(), MediaError>,
-    ) -> Result<(PendingSource, T), MediaError> {
-        let deadline = Instant::now() + self.lease_time;
-        let selection = self.select_delivery_input(job, now_ms, deadline)?;
-        let route = selection.route();
-        let binding =
-            bind_route(route, deadline, selection.expires_ms()).ok_or(MediaError::Unavailable)?;
-        let deadline_ms = now_ms.saturating_add(self.lease_time.as_millis() as i64);
-        let attempt = self.charge_delivery(&selection, now_ms, deadline_ms, |tx| {
-            commit(route, &binding, tx)
-        })?;
-        Ok((selection.into_pending(attempt, deadline_ms), binding))
     }
 
     fn delivery_input(&self, job: MediaJobId, now_ms: i64) -> Result<DeliveryInput, MediaError> {
@@ -307,11 +353,34 @@ impl MediaStorage {
         };
         let media = self.get(source.media, "ready")?;
         let claim = self.source_claim(&media);
+        let archive_digest = if kind == SourceKind::Archive && media.handoff {
+            let digest: Vec<u8> = self
+                .storage
+                .db
+                .query_row(
+                    "SELECT digest FROM recording_outcomes
+                 WHERE media = ? AND claim = ? AND generation = ? AND closed_ms = ? AND bytes = ?",
+                    (
+                        media.id.0,
+                        &claim.identity,
+                        media.output_generation,
+                        media.closed_ms,
+                        media.source_bytes,
+                    ),
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(MediaError::Unavailable)?;
+            Some(digest.try_into().map_err(|_| MediaError::File)?)
+        } else {
+            None
+        };
         Ok(DeliveryInput {
             source,
             media,
             claim,
             kind,
+            archive_digest,
             target,
             expected,
         })
@@ -339,6 +408,38 @@ impl MediaStorage {
         now_ms: i64,
         commit: impl FnOnce(Transaction<'_>) -> Result<(), MediaError>,
     ) -> Result<(AttemptId, i64), MediaError> {
+        let remaining = selection
+            .lease
+            .deadline()
+            .saturating_duration_since(Instant::now());
+        let deadline_ms = now_ms.saturating_add(remaining.as_nanos().div_ceil(1_000_000) as i64);
+        let attempt = self.charge_delivery(selection, now_ms, deadline_ms, commit)?;
+        Ok((attempt, deadline_ms))
+    }
+
+    pub(crate) fn expire_selected_source(
+        &mut self,
+        selection: &DeliverySelection,
+        now_ms: i64,
+        commit: impl FnOnce(Transaction<'_>) -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        let tx = Transaction::new_unchecked(&self.storage.db, TransactionBehavior::Immediate)?;
+        self.recheck_selection(selection, now_ms)?;
+        require_update(tx.execute(
+            "UPDATE media_jobs SET expiry = 'missing', retry_at_ms = 0, notice_pending = 1
+             WHERE id = ? AND EXISTS (SELECT 1 FROM pending_media_jobs p WHERE p.id = media_jobs.id)",
+            [selection.input.target.job.0],
+        )?)?;
+        commit(tx)?;
+        self.wake_delivery();
+        Ok(())
+    }
+
+    fn recheck_selection(
+        &self,
+        selection: &DeliverySelection,
+        now_ms: i64,
+    ) -> Result<(), MediaError> {
         if !Arc::ptr_eq(&self.owner, &selection.lease.owner) {
             return Err(MediaError::Unavailable);
         }
@@ -348,6 +449,9 @@ impl MediaStorage {
             || current.target != saved.target
             || current.expected != saved.expected
             || current.media.source_bytes != saved.media.source_bytes
+            || current.media.output_generation != saved.media.output_generation
+            || current.media.closed_ms != saved.media.closed_ms
+            || current.archive_digest != saved.archive_digest
             || current.claim.path != saved.claim.path
             || current.claim.identity != saved.claim.identity
             || current.claim.digest != saved.claim.digest
@@ -355,13 +459,7 @@ impl MediaStorage {
         {
             return Err(MediaError::Unavailable);
         }
-        let remaining = selection
-            .lease
-            .deadline()
-            .saturating_duration_since(Instant::now());
-        let deadline_ms = now_ms.saturating_add(remaining.as_nanos().div_ceil(1_000_000) as i64);
-        let attempt = self.charge_delivery(selection, now_ms, deadline_ms, commit)?;
-        Ok((attempt, deadline_ms))
+        Ok(())
     }
 
     fn charge_delivery(
@@ -372,7 +470,10 @@ impl MediaStorage {
         commit: impl FnOnce(Transaction<'_>) -> Result<(), MediaError>,
     ) -> Result<AttemptId, MediaError> {
         let job = selection.input.target.job;
-        let tx = self.storage.db.transaction()?;
+        // Take the write lock before rechecking the publication on this
+        // connection. Lock contention can outlast the file verification.
+        let tx = Transaction::new_unchecked(&self.storage.db, TransactionBehavior::Immediate)?;
+        self.recheck_selection(selection, now_ms)?;
         require_update(tx.execute(
             "UPDATE media_jobs SET attempt_count = attempt_count + 1
              WHERE id = ? AND retry_at_ms <= ? AND attempt_count < ?
@@ -386,6 +487,9 @@ impl MediaStorage {
             (job.0, now_ms, deadline_ms),
         )?;
         let attempt = AttemptId(tx.last_insert_rowid());
+        if selection.is_recorder_archive() && !selection.lease.recorder_archive_current() {
+            return Err(MediaError::Unavailable);
+        }
         commit(tx)?;
 
         Ok(attempt)
@@ -491,6 +595,9 @@ impl MediaStorage {
         if !payload.lease_identity.ptr_eq(&lease.identity()) {
             return Err(MediaError::Unavailable);
         }
+        if lease.recorder_archive().is_some() && !lease.recorder_archive_current() {
+            return Err(MediaError::Unavailable);
+        }
         let denial = if expired(lease, prep.deadline_ms, now_ms) {
             Some(Failed::PreparationTimeout)
         } else {
@@ -526,7 +633,10 @@ impl MediaStorage {
         dispatch: &Dispatch<P>,
         now_ms: i64,
     ) -> Result<bool, MediaError> {
-        if expired(&dispatch.lease, dispatch.deadline_ms, now_ms) {
+        if expired(&dispatch.lease, dispatch.deadline_ms, now_ms)
+            || (dispatch.lease.recorder_archive().is_some()
+                && !dispatch.lease.recorder_archive_current())
+        {
             return Ok(false);
         }
         match self.dispatch_source(dispatch.part.job, now_ms) {

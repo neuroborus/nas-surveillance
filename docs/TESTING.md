@@ -85,12 +85,8 @@ generation-scoped path reporting. The video-only fixture covers an open-pipe
 decode rejection and verifies that a source fault or timestamp reset observed
 during the short diagnostic drain still wins.
 
-The transfer suite and the FFmpeg-backed fake hosted delivery cases run
-serially after capture and recording. Transfer preparation requires
-FFmpeg and FFprobe 6.1 or later with the `fd` protocol, libx264 and AAC, a
-Linux workspace filesystem that supports `O_TMPFILE`, and `sha256sum` for
-original-byte comparisons.
-
+The serial transfer and hosted tests require FFmpeg and FFprobe 6.1 or later with the `fd` protocol,
+libx264, AAC, an `O_TMPFILE` workspace and `sha256sum` for original-byte comparisons.
 The media suite drives the public synthetic capture session, probes the exact
 leased streams and decodes each tested video fragment independently. It
 compares frame cadence and closed keyframe spacing with the fragment duration
@@ -831,21 +827,25 @@ both audible sections, silence inside the gap, exact clip timestamps and the
 640–1,280 ms video-only archive interval.
 
 On Ubuntu 26.04 with FFmpeg 8.0.1, the supervisor reran component `fa95f6c`. All 12
-transfer cases passed in 47.32 seconds in a non-root, read-only, network-disabled
-container with private writable scratch. Native FINALIZE's `just check-media` covers
-the historical `just check-transfer` recipe.
+transfer cases passed in 47.32 seconds in a non-root, read-only, network-disabled container with
+private writable scratch. Runner FINALIZE's media gate covers the historical transfer recipe.
 
-A synthetic five-second clip with an AAC lead and a 178 μs final video sample
-checks direct reuse, all 75 video frames and retained audio. It asserts the
-missing decoded tail on FFprobe 6.1.1 and the positive 178 μs tail on 8.0.1.
-Parser cases reject missing or invalid interior durations, nonmonotone
-timestamps and missing-duration tails with invalid edit or raw packet proof.
-In earlier fixture observations, Native FFprobe 6.1.1 reported `N/A` for the
-last decoded duration. The isolated terminal guard accepted the preview with
-75 frames and audio and rejected both fragmented samples. Ubuntu FFprobe
-8.0.1 reported a positive 178 μs decoded tail. Candidate Native checks remain
-with Runner FINALIZE, and the committed-candidate Ubuntu regression remains
-with the supervisor.
+The five-second clip checks byte reuse, 75 decoded frames, AAC lead and a 178 μs tail
+(missing on FFprobe 6.1.1, positive on 8.0.1). Negatives cover invalid interior timing,
+edit or raw tail proof, fragment sequences, offsets, tracks, sample flags, counts, sizes and references.
+
+The v9 replay fixture verifies ordinary recorder bytes upload unchanged without a workspace.
+Offline cases check that mutation or expiry under SQLite write-lock contention leaves attempts unchanged,
+including expiry with a missing source. Delayed verification preserves the persisted deadline. Digest
+mismatch settles with the workspace occupied, and mutation after fingerprinting stops borrowed reads.
+
+The hosted rollover uses generated capture, detector observations every 200 ms and mocked HTTP.
+It checks authorized receipts, preview byte reuse, decoded A/V timing, ordinary MP4 payloads, unchanged
+originals, sealed retry bytes and cleanup. The same fragments fail before dispatch as a generic source.
+Native FFprobe 6.1.1 exercises the missing tail. With pinned FFprobe 8.0.1, a generated leading-edit
+fixture models a positive-shortened observation. Both verify the raw packet endpoint within 2 μs.
+Earlier delivery failed preparation for all three videos. Prior Native and Ubuntu FFmpeg 8 probes saw
+the preview, both archives and identical retry bytes. The supervisor owns the exact-candidate Ubuntu check.
 [Preparation contract](ARCHITECTURE.md#hosted-video-preparation)
 
 ## Release package gates
@@ -853,7 +853,7 @@ with the supervisor.
 Runner FINALIZE owns the frozen Native workspace and media checks, offline HOST
 regressions, whitespace and release identity checks. Run the workspace gate with
 Rust and Cargo 1.100.1 and `RUST_TEST_THREADS` unset, then the timed media gate
-with one test thread. The two Cargo gates run serially.
+with one test thread. Run these gates serially.
 
 The package checkpoint `c1876d08ec468dddbe37923b4c36cf261607d53d` passed
 fresh no-cache `builder-deps` and `runtime-deps` builds and all four normalized

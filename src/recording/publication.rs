@@ -2597,14 +2597,15 @@ fn probe_file(
                 if file.metadata()?.len() != bytes {
                     return Err(PublicationError::Conflict);
                 }
-                let tables = mp4::sample_tables(ReplayInput(file, cancelled), bytes, deadline)
-                    .map_err(|error| {
-                        if error.kind() == io::ErrorKind::TimedOut {
-                            PublicationError::Timeout
-                        } else {
-                            PublicationError::Probe
-                        }
-                    })?;
+                let tables =
+                    mp4::sample_tables(ReplayInput(file, cancelled), bytes, deadline, cancelled)
+                        .map_err(|error| {
+                            if error.kind() == io::ErrorKind::TimedOut {
+                                PublicationError::Timeout
+                            } else {
+                                PublicationError::Probe
+                            }
+                        })?;
                 return report.verify(selection, cap, &tables);
             }
             if Instant::now() >= deadline {

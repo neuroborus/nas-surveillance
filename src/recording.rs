@@ -12,7 +12,7 @@ use crate::{
     orchestrator::SessionId,
 };
 
-mod mp4;
+pub(crate) mod mp4;
 mod publication;
 pub(crate) use publication::resolve_archive;
 pub use publication::{

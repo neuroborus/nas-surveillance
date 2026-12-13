@@ -29,9 +29,10 @@ use crate::{
         Operation, PartDescription, PartRequest, PayloadError, PayloadIo, PreparedPart, SourceKind,
         SourceReader, SourceSpan,
     },
+    recording::mp4,
     storage::{
-        MediaError, TransferCharge, TransferLane, TransferPlacement, TransferReservation,
-        TransferSpool,
+        FileVersion, MediaError, TransferCharge, TransferLane, TransferPlacement,
+        TransferReservation, TransferSpool,
     },
 };
 
@@ -46,15 +47,30 @@ const QUALITY: [&str; 5] = ["23", "30", "37", "44", "51"];
 pub struct AuthorizedSource<'a> {
     file: &'a File,
     byte_len: Option<u64>,
+    recorder_archive: Option<FileVersion>,
 }
 
 impl<'a> AuthorizedSource<'a> {
+    fn check_version(&self, file: &File) -> Result<(), TransferError> {
+        check_source_version(file, self.recorder_archive).map_err(|_| TransferError::SourceFile)
+    }
+
     pub fn from_caller_lease(file: &'a File) -> Self {
         Self {
             file,
             byte_len: None,
+            recorder_archive: None,
         }
     }
+}
+
+fn check_source_version(file: &File, version: Option<FileVersion>) -> io::Result<()> {
+    if let Some(expected) = version
+        && FileVersion::read(file)? != expected
+    {
+        return Err(io::Error::other("recorder source changed"));
+    }
+    Ok(())
 }
 
 /// A caller-reserved, service-owned directory and its available spool budget.
@@ -355,6 +371,8 @@ pub(crate) fn direct_delivery(
     let control = Control::Delivery(source.operation()?);
     control.check().ok()?;
     let file = reopen(source.file()?).ok()?;
+    let version = source.recorder_archive();
+    check_source_version(&file, version).ok()?;
     let media = probe(&file, None, &control).ok()?;
     if !media.deliverable(source.byte_len(), ceiling) {
         return None;
@@ -370,6 +388,7 @@ pub(crate) fn direct_delivery(
         source.byte_len(),
         PayloadKind::Original,
     );
+    check_source_version(&file, version).ok()?;
     Some(delivery_part(
         OpenPayload {
             candidate: Candidate {
@@ -380,6 +399,7 @@ pub(crate) fn direct_delivery(
             _charge: None,
         },
         info,
+        version,
     ))
 }
 
@@ -395,6 +415,7 @@ fn prepare_hosted(
     let verified = AuthorizedSource {
         file: source.file().ok_or(PayloadError::Io)?,
         byte_len: Some(source.byte_len()),
+        recorder_archive: source.recorder_archive(),
     };
     let (open, info) = prepare_open(
         &verified,
@@ -417,10 +438,14 @@ fn prepare_hosted(
         _ => PayloadError::Io,
     })?
     .ok_or(PayloadError::Changed)?;
-    Ok(delivery_part(open, info))
+    Ok(delivery_part(open, info, verified.recorder_archive))
 }
 
-fn delivery_part(open: OpenPayload, info: PayloadInfo) -> PreparedPart<DeliveryPayload> {
+fn delivery_part(
+    open: OpenPayload,
+    info: PayloadInfo,
+    version: Option<FileVersion>,
+) -> PreparedPart<DeliveryPayload> {
     let interval = info.part.interval;
     PreparedPart {
         source: SourceSpan {
@@ -431,6 +456,7 @@ fn delivery_part(open: OpenPayload, info: PayloadInfo) -> PreparedPart<DeliveryP
         payload: DeliveryPayload {
             open,
             info,
+            version: version.filter(|_| info.kind == PayloadKind::Original),
             offset: 0,
         },
     }
@@ -510,9 +536,23 @@ fn prepare_open(
     let source_file = reopen(source.file).map_err(|_| TransferError::SourceFile)?;
     control.check()?;
 
+    source.check_version(&source_file)?;
     progress(Progress::Inspecting);
-    let media = probe(&source_file, Some(&directory), control)?;
-    let can_borrow = matches!(source_use, SourceUse::AllowOriginal)
+    let fragmented = match inspect_container(&source_file, control) {
+        Ok(()) => false,
+        Err(TransferError::MalformedMedia | TransferError::UnsupportedMedia)
+            if source.recorder_archive.is_some() =>
+        {
+            control.check()?;
+            inspect_recorder_archive(&source_file, metadata.len(), control)?;
+            source.check_version(&source_file)?;
+            true
+        }
+        Err(error) => return Err(error),
+    };
+    let media = probe_media(&source_file, Some(&directory), control)?;
+    let can_borrow = !fragmented
+        && matches!(source_use, SourceUse::AllowOriginal)
         && media.deliverable(metadata.len(), ceiling);
     let expected = match source_use {
         SourceUse::AllowOriginal => None,
@@ -566,6 +606,7 @@ fn prepare_open(
         }
     };
     control.check()?;
+    source.check_version(source.file)?;
     Ok(Some((
         OpenPayload {
             candidate,
@@ -626,6 +667,7 @@ struct OpenPayload {
 pub struct DeliveryPayload {
     open: OpenPayload,
     info: PayloadInfo,
+    version: Option<FileVersion>,
     offset: u64,
 }
 
@@ -638,6 +680,7 @@ impl DeliveryPayload {
 impl PayloadIo for DeliveryPayload {
     fn read(&mut self, buf: &mut [u8], operation: &Operation) -> io::Result<usize> {
         operation.check()?;
+        check_source_version(&self.open.candidate.file, self.version)?;
         let len = (buf.len() as u64).min(self.info.bytes - self.offset) as usize;
         if len == 0 {
             return Ok(0);
@@ -648,6 +691,7 @@ impl PayloadIo for DeliveryPayload {
             .file
             .read_at(&mut buf[..len], self.offset);
         operation.check()?;
+        check_source_version(&self.open.candidate.file, self.version)?;
         let count = result?;
         if count == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -658,6 +702,7 @@ impl PayloadIo for DeliveryPayload {
 
     fn seek(&mut self, position: SeekFrom, operation: &Operation) -> io::Result<u64> {
         operation.check()?;
+        check_source_version(&self.open.candidate.file, self.version)?;
         let offset = match position {
             SeekFrom::Start(offset) => Some(offset),
             SeekFrom::Current(delta) => self.offset.checked_add_signed(delta),
@@ -1552,6 +1597,14 @@ fn read_pipe(pipe: &mut impl Read, buffer: &mut [u8]) -> Result<Option<usize>, T
 
 fn probe(file: &File, directory: Option<&File>, control: &Control) -> Result<Media, TransferError> {
     inspect_container(file, control)?;
+    probe_media(file, directory, control)
+}
+
+fn probe_media(
+    file: &File,
+    directory: Option<&File>,
+    control: &Control,
+) -> Result<Media, TransferError> {
     let mut command = media_command("ffprobe", file, directory)?;
     command.args([
         "-show_entries",
@@ -1973,11 +2026,426 @@ fn inspect_container(file: &File, control: &Control) -> Result<(), TransferError
     Ok(())
 }
 
+fn inspect_recorder_archive(file: &File, len: u64, control: &Control) -> Result<(), TransferError> {
+    let malformed = TransferError::MalformedMedia;
+    let mut header = [0; 32];
+    if len < header.len() as u64 {
+        return Err(malformed);
+    }
+    file.read_exact_at(&mut header, 0)
+        .map_err(|_| TransferError::ToolIo)?;
+    if &header[..8] != b"\0\0\0\x18ftyp"
+        || &header[8..24] != mp4::ARCHIVE_FILE_TYPE
+        || &header[28..] != b"moov"
+    {
+        return Err(malformed);
+    }
+    let movie_end = 24 + u64::from(u32::from_be_bytes(header[24..28].try_into().unwrap()));
+    // Two codec descriptions, including the writer's bounded SPS and PPS.
+    if !(32..len).contains(&movie_end) || movie_end > 256 * 1024 {
+        return Err(malformed);
+    }
+    let mut tracks = 0;
+    let mut timing = [None; 2];
+    let mut movie_duration = None;
+    let mut extensions = None;
+    visit_boxes(file, 32..movie_end, control, |kind, range| {
+        match &kind {
+            b"mvhd" if movie_duration.is_none() => {
+                require_box_len(&range, 100)?;
+                let mut header = [0; 20];
+                file.read_exact_at(&mut header, range.start)
+                    .map_err(|_| TransferError::ToolIo)?;
+                if header[..12] != [0; 12]
+                    || u32::from_be_bytes(header[12..16].try_into().unwrap()) != mp4::MOVIE_CLOCK
+                    || header[16..] == [0; 4]
+                {
+                    return Err(malformed);
+                }
+                movie_duration = Some(u32::from_be_bytes(header[16..20].try_into().unwrap()));
+            }
+            b"trak" if tracks < 2 => {
+                tracks += 1;
+                timing[usize::from(tracks - 1)] =
+                    Some(inspect_recorder_track(file, control, range, tracks)?);
+            }
+            b"mvex" if extensions.is_none() => extensions = Some(range),
+            _ => return Err(malformed),
+        }
+        Ok(())
+    })?;
+    let mut defaults = 0;
+    let mut fragment_duration = None;
+    visit_boxes(
+        file,
+        extensions.ok_or(malformed)?,
+        control,
+        |kind, range| {
+            match &kind {
+                b"mehd" if fragment_duration.is_none() => {
+                    require_box_len(&range, 8)?;
+                    let mut header = [0; 8];
+                    file.read_exact_at(&mut header, range.start)
+                        .map_err(|_| TransferError::ToolIo)?;
+                    if header[..4] != [0; 4] || header[4..] == [0; 4] {
+                        return Err(malformed);
+                    }
+                    fragment_duration = Some(u32::from_be_bytes(header[4..8].try_into().unwrap()));
+                }
+                b"trex" if defaults < tracks => {
+                    defaults += 1;
+                    let mut expected = [0; 24];
+                    expected[7] = defaults;
+                    expected[11] = 1;
+                    require_box_bytes(file, range, &expected)?;
+                }
+                _ => return Err(malformed),
+            }
+            Ok(())
+        },
+    )?;
+    let movie_duration = movie_duration.ok_or(malformed)?;
+    if fragment_duration != Some(movie_duration) || tracks == 0 || tracks != defaults {
+        return Err(malformed);
+    }
+    let Control::Delivery(operation) = control else {
+        return Err(malformed);
+    };
+    let tables = mp4::sample_tables(file, len, operation.deadline(), || operation.is_cancelled());
+    control.check()?;
+    let tables = tables.map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => malformed,
+        io::ErrorKind::TimedOut => TransferError::TimedOut,
+        _ => TransferError::ToolIo,
+    })?;
+    let mut longest_track = 0;
+    for (track, samples) in timing.into_iter().zip(tables) {
+        match track {
+            Some(track) if samples.count > 0 && track.matches_endpoint(samples.end) => {
+                longest_track = longest_track.max(track.movie_duration);
+            }
+            None if samples.count == 0 => {}
+            _ => return Err(malformed),
+        }
+    }
+    // The writer rounds each endpoint up to nanoseconds before choosing
+    // the longest track. Rounding again to whole microseconds gives the
+    // same result as rounding that track directly to movie ticks.
+    if longest_track != i64::from(movie_duration) {
+        return Err(malformed);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecorderTrackTiming {
+    rate: i64,
+    media_duration: i64,
+    movie_duration: i64,
+    edit_delay: i64,
+}
+
+impl RecorderTrackTiming {
+    fn matches_endpoint(self, end: i64) -> bool {
+        if end != self.media_duration {
+            return false;
+        }
+        let movie_clock = i64::from(mp4::MOVIE_CLOCK);
+        // The movie clock is finer than the track clock, so the rounded
+        // edit delay identifies exactly one track tick.
+        let lead = mp4::scale(self.edit_delay, self.rate, movie_clock);
+        mp4::scale(lead, movie_clock, self.rate) == self.edit_delay
+            && mp4::ceil_scale(end + lead, movie_clock, self.rate) == self.movie_duration
+    }
+}
+
+fn inspect_recorder_track(
+    file: &File,
+    control: &Control,
+    track: Range<u64>,
+    id: u8,
+) -> Result<RecorderTrackTiming, TransferError> {
+    let malformed = TransferError::MalformedMedia;
+    let mut children = [None, None, None];
+    let mut next = 0;
+    visit_boxes(file, track, control, |kind, range| {
+        let slot = match &kind {
+            b"tkhd" if next == 0 => 0,
+            b"edts" if next == 1 => 1,
+            b"mdia" if matches!(next, 1 | 2) => 2,
+            _ => return Err(malformed),
+        };
+        children[slot] = Some(range);
+        next = slot + 1;
+        Ok(())
+    })?;
+    let [Some(track_header), edit, Some(media)] = children else {
+        return Err(malformed);
+    };
+    require_box_len(&track_header, 84)?;
+    let mut prefix = [0; 24];
+    file.read_exact_at(&mut prefix, track_header.start)
+        .map_err(|_| TransferError::ToolIo)?;
+    let duration = u32::from_be_bytes(prefix[20..24].try_into().unwrap());
+    if prefix[..16] != [0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, id]
+        || prefix[16..20] != [0; 4]
+        || duration == 0
+    {
+        return Err(malformed);
+    }
+    let edit_delay = if let Some(edit) = edit {
+        let [list] = recorder_children(file, control, edit, [b"elst"])?;
+        require_box_len(&list, 32)?;
+        let mut bytes = [0; 32];
+        file.read_exact_at(&mut bytes, list.start)
+            .map_err(|_| TransferError::ToolIo)?;
+        let delay = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+        let playback = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        if bytes[..8] != [0, 0, 0, 0, 0, 0, 0, 2]
+            || bytes[12..20] != [255, 255, 255, 255, 0, 1, 0, 0]
+            || bytes[24..] != [0, 0, 0, 0, 0, 1, 0, 0]
+            || delay == 0
+            || playback == 0
+            || delay.checked_add(playback) != Some(duration)
+        {
+            return Err(malformed);
+        }
+        i64::from(delay)
+    } else {
+        0
+    };
+    let [mdhd, handler, info] =
+        recorder_children(file, control, media, [b"mdhd", b"hdlr", b"minf"])?;
+    let mut header = [0; 24];
+    require_box_len(&mdhd, header.len())?;
+    file.read_exact_at(&mut header, mdhd.start)
+        .map_err(|_| TransferError::ToolIo)?;
+    let rate = u32::from_be_bytes(header[12..16].try_into().unwrap());
+    if header[..12] != [0; 12]
+        || header[16..20] == [0; 4]
+        || header[20..] != [0x55, 0xc4, 0, 0]
+        || if id == 1 {
+            rate != 90_000
+        } else {
+            !matches!(rate, 16_000 | 32_000 | 44_100 | 48_000)
+        }
+    {
+        return Err(malformed);
+    }
+    let (info_kind, info_bytes): (&[u8; 4], &[u8]) = if id == 1 {
+        (b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+    } else {
+        (b"smhd", &[0; 8])
+    };
+    let [info_header, references, samples] =
+        recorder_children(file, control, info, [info_kind, b"dinf", b"stbl"])?;
+    require_box_bytes(file, info_header, info_bytes)?;
+    let [reference] = recorder_children(file, control, references, [b"dref"])?;
+    require_local_reference(file, reference)?;
+
+    let mut prefix = [0; 25];
+    require_box_len(&handler, prefix.len())?;
+    file.read_exact_at(&mut prefix, handler.start)
+        .map_err(|_| TransferError::ToolIo)?;
+    let kind = if id == 1 { b"vide" } else { b"soun" };
+    if prefix[..8] != [0; 8] || &prefix[8..12] != kind || prefix[12..] != [0; 13] {
+        return Err(malformed);
+    }
+    let mut seen = 0;
+    visit_boxes(file, samples, control, |kind, range| {
+        let slot = match &kind {
+            b"stsd" => {
+                let (entries, count) = sample_table(file, range.clone())?;
+                if count != 1 {
+                    return Err(malformed);
+                }
+                let entry = find_box(
+                    file,
+                    entries.clone(),
+                    control,
+                    if id == 1 {
+                        mp4::VIDEO_SAMPLE_ENTRY
+                    } else {
+                        mp4::AUDIO_SAMPLE_ENTRY
+                    },
+                )?;
+                if entry.start != entries.start + 8 || entry.end != entries.end {
+                    return Err(malformed);
+                }
+                inspect_sample_descriptions(file, control, range)?;
+                inspect_recorder_codec(file, control, entry, id, rate)?;
+                0
+            }
+            b"stts" => {
+                require_box_bytes(file, range, &[0; 8])?;
+                1
+            }
+            b"stsc" => {
+                require_box_bytes(file, range, &[0; 8])?;
+                2
+            }
+            b"stco" => {
+                require_box_bytes(file, range, &[0; 8])?;
+                3
+            }
+            b"stsz" => {
+                require_box_bytes(file, range, &[0; 12])?;
+                4
+            }
+            _ => return Err(malformed),
+        };
+        let bit = 1 << slot;
+        if seen & bit != 0 {
+            return Err(malformed);
+        }
+        seen |= bit;
+        Ok(())
+    })?;
+    if seen != 0b11111 {
+        return Err(malformed);
+    }
+    Ok(RecorderTrackTiming {
+        rate: i64::from(rate),
+        media_duration: i64::from(u32::from_be_bytes(header[16..20].try_into().unwrap())),
+        movie_duration: i64::from(duration),
+        edit_delay,
+    })
+}
+
+fn recorder_children<const N: usize>(
+    file: &File,
+    control: &Control,
+    parent: Range<u64>,
+    expected: [&[u8; 4]; N],
+) -> Result<[Range<u64>; N], TransferError> {
+    let malformed = TransferError::MalformedMedia;
+    let mut children = std::array::from_fn(|_| 0..0);
+    let mut next = 0;
+    visit_boxes(file, parent, control, |kind, range| {
+        if expected.get(next).copied() != Some(&kind) {
+            return Err(malformed);
+        }
+        children[next] = range;
+        next += 1;
+        Ok(())
+    })?;
+    if next != N {
+        return Err(malformed);
+    }
+    Ok(children)
+}
+
+fn require_box_len(range: &Range<u64>, len: usize) -> Result<(), TransferError> {
+    if range.end - range.start != len as u64 {
+        return Err(TransferError::MalformedMedia);
+    }
+    Ok(())
+}
+
+fn inspect_recorder_codec(
+    file: &File,
+    control: &Control,
+    entry: Range<u64>,
+    id: u8,
+    rate: u32,
+) -> Result<(), TransferError> {
+    let malformed = TransferError::MalformedMedia;
+    let (prefix, name) = if id == 1 {
+        (78, b"avcC")
+    } else {
+        (28, b"esds")
+    };
+    if entry.end - entry.start < prefix + 8 {
+        return Err(malformed);
+    }
+    if id == 2 {
+        let mut expected = [0; 28];
+        expected[7] = 1; // Local data reference.
+        expected[17] = 1; // Mono.
+        expected[19] = 16; // Sample size.
+        expected[24..28].copy_from_slice(&(rate << 16).to_be_bytes());
+        require_box_bytes(file, entry.start..entry.start + prefix, &expected)?;
+    }
+    let children = entry.start + prefix..entry.end;
+    let config = find_box(file, children.clone(), control, name)?;
+    if config.start != children.start + 8 || config.end != children.end {
+        return Err(malformed);
+    }
+    if id == 2 {
+        let index = match rate {
+            48_000 => 3,
+            44_100 => 4,
+            32_000 => 5,
+            16_000 => 8,
+            _ => return Err(malformed),
+        };
+        let mut expected = [0; 31];
+        expected[4..13].copy_from_slice(&[3, 25, 0, 2, 0, 4, 17, 0x40, 0x15]);
+        expected[24..26].copy_from_slice(&[5, 2]);
+        expected[26..28].copy_from_slice(&((2u16 << 11) | (index << 7) | (1 << 3)).to_be_bytes());
+        expected[28..].copy_from_slice(&[6, 1, 2]);
+        return require_box_bytes(file, config, &expected);
+    }
+    let mut prefix = [0; 9];
+    if config.end - config.start < 13 {
+        return Err(malformed);
+    }
+    file.read_exact_at(&mut prefix, config.start)
+        .map_err(|_| TransferError::ToolIo)?;
+    let sps_len = u64::from(u16::from_be_bytes([prefix[6], prefix[7]]));
+    let pps_offset = config.start + 8 + sps_len;
+    if prefix[0] != 1
+        || prefix[4..6] != [0xff, 0xe1]
+        || prefix[8] & 31 != 7
+        || sps_len < 4
+        || pps_offset + 4 > config.end
+    {
+        return Err(malformed);
+    }
+    let mut pps = [0; 4];
+    file.read_exact_at(&mut pps, pps_offset)
+        .map_err(|_| TransferError::ToolIo)?;
+    let pps_len = u64::from(u16::from_be_bytes([pps[1], pps[2]]));
+    if pps[0] != 1 || pps[3] & 31 != 8 || pps_offset + 3 + pps_len != config.end {
+        return Err(malformed);
+    }
+    Ok(())
+}
+
+fn require_box_bytes(file: &File, range: Range<u64>, expected: &[u8]) -> Result<(), TransferError> {
+    let mut bytes = [0; 32];
+    require_box_len(&range, expected.len())?;
+    let bytes = &mut bytes[..expected.len()];
+    file.read_exact_at(bytes, range.start)
+        .map_err(|_| TransferError::ToolIo)?;
+    if bytes != expected {
+        return Err(TransferError::MalformedMedia);
+    }
+    Ok(())
+}
+
 fn inspect_track(file: &File, control: &Control, range: Range<u64>) -> Result<(), TransferError> {
     let media = find_box(file, range, control, b"mdia")?;
+    let samples = local_sample_table(file, control, media)?;
+    let descriptions = find_box(file, samples.clone(), control, b"stsd")?;
+    let count = inspect_sample_descriptions(file, control, descriptions)?;
+    let chunks = find_box(file, samples, control, b"stsc")?;
+    inspect_sample_to_chunk(file, control, chunks, count)
+}
+
+fn local_sample_table(
+    file: &File,
+    control: &Control,
+    media: Range<u64>,
+) -> Result<Range<u64>, TransferError> {
     let info = find_box(file, media, control, b"minf")?;
     let references = find_box(file, info.clone(), control, b"dinf")?;
     let range = find_box(file, references, control, b"dref")?;
+    require_local_reference(file, range)?;
+    find_box(file, info, control, b"stbl")
+}
+
+fn require_local_reference(file: &File, range: Range<u64>) -> Result<(), TransferError> {
     // A data reference must be the single self-contained URL entry. Refuse
     // external sample storage even if a decoder happens to ignore the URL.
     const LOCAL_REFERENCE: &[u8] = b"\0\0\0\0\0\0\0\x01\0\0\0\x0curl \0\0\0\x01";
@@ -1986,15 +2454,11 @@ fn inspect_track(file: &File, control: &Control, range: Range<u64>) -> Result<()
         return Err(TransferError::UnsupportedMedia);
     }
     file.read_exact_at(&mut reference, range.start)
-        .map_err(|_| TransferError::MalformedMedia)?;
+        .map_err(|_| TransferError::ToolIo)?;
     if reference != LOCAL_REFERENCE {
         return Err(TransferError::UnsupportedMedia);
     }
-    let samples = find_box(file, info, control, b"stbl")?;
-    let descriptions = find_box(file, samples.clone(), control, b"stsd")?;
-    let count = inspect_sample_descriptions(file, control, descriptions)?;
-    let chunks = find_box(file, samples, control, b"stsc")?;
-    inspect_sample_to_chunk(file, control, chunks, count)
+    Ok(())
 }
 
 fn find_box(
@@ -2029,7 +2493,7 @@ fn inspect_sample_descriptions(
         }
         let mut sample_entry = [0; 8];
         file.read_exact_at(&mut sample_entry, entry.start)
-            .map_err(|_| malformed)?;
+            .map_err(|_| TransferError::ToolIo)?;
         if sample_entry != [0, 0, 0, 0, 0, 0, 0, 1] {
             return Err(malformed);
         }
@@ -2062,7 +2526,7 @@ fn inspect_sample_to_chunk(
         control.check()?;
         let mut entry = [0; ENTRY_BYTES as usize];
         file.read_exact_at(&mut entry, entries.start + u64::from(index) * ENTRY_BYTES)
-            .map_err(|_| malformed)?;
+            .map_err(|_| TransferError::ToolIo)?;
         let chunk = u32::from_be_bytes(entry[..4].try_into().unwrap());
         let samples = u32::from_be_bytes(entry[4..8].try_into().unwrap());
         let description = u32::from_be_bytes(entry[8..].try_into().unwrap());
@@ -2085,7 +2549,7 @@ fn sample_table(file: &File, range: Range<u64>) -> Result<(Range<u64>, u32), Tra
         return Err(malformed);
     }
     file.read_exact_at(&mut header, range.start)
-        .map_err(|_| malformed)?;
+        .map_err(|_| TransferError::ToolIo)?;
     if header[..4] != [0; 4] {
         return Err(malformed);
     }
@@ -2110,14 +2574,15 @@ fn visit_boxes(
             return Err(malformed);
         }
         let mut header = [0; 8];
-        file.read_exact_at(&mut header, at).map_err(|_| malformed)?;
+        file.read_exact_at(&mut header, at)
+            .map_err(|_| TransferError::ToolIo)?;
         let kind = header[4..].try_into().unwrap();
         let size = u32::from_be_bytes(header[..4].try_into().unwrap());
         let (size, header_len) = match size {
             0 => (range.end - at, 8),
             1 if range.end - at >= 16 => {
                 file.read_exact_at(&mut header, at + 8)
-                    .map_err(|_| malformed)?;
+                    .map_err(|_| TransferError::ToolIo)?;
                 (u64::from_be_bytes(header), 16)
             }
             1 => return Err(malformed),
@@ -2229,6 +2694,309 @@ mod tests {
                 record_video_frame(&mut frames, span, end, pts, Some("0.030000"), false),
                 Err(malformed)
             );
+        }
+    }
+
+    #[test]
+    fn positive_shortened_video_tail_requires_raw_packet_proof() {
+        let file = parser_fixture();
+        let operation = Operation::new(Instant::now() + Duration::from_secs(3), None);
+        let control = Control::Delivery(&operation);
+        let span = Span {
+            start: 10_000,
+            end: 1_010_000,
+        };
+        let last_pts = 943_333;
+        // Edited decoding reported a positive 56,667 μs tail. The raw
+        // packet must account for the additional 10,000 μs of presentation.
+        let decoded_end = Some(1_000_000);
+        let verify = |line| {
+            verify_video_end(&file, &control, span, decoded_end, || {
+                Ok(raw_packet_matches(raw_packet_span(line)?, span, last_pts))
+            })
+        };
+        assert_eq!(
+            verify("packet|pts_time=0.933333|duration_time=0.066667"),
+            Ok(())
+        );
+        assert_eq!(
+            verify("packet|pts_time=0.933333|duration_time=0.056667"),
+            Err(TransferError::MalformedMedia)
+        );
+    }
+
+    fn parser_fixture() -> File {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target).unwrap();
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        loop {
+            let path = target.join(format!(
+                "transfer-parser-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    fs::remove_file(path).unwrap();
+                    return file;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("create parser fixture: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn recorder_source_version_rejects_same_length_mutation() {
+        let file = parser_fixture();
+        file.write_all_at(b"original", 0).unwrap();
+        let lease = AuthorizedSource {
+            file: &file,
+            byte_len: Some(8),
+            recorder_archive: Some(crate::storage::FileVersion::read(&file).unwrap()),
+        };
+        let reopened = reopen(&file).unwrap();
+        assert_eq!(lease.check_version(&reopened), Ok(()));
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.write_all_at(b"modified", 0).unwrap();
+        file.set_modified(modified - Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            lease.check_version(&reopened),
+            Err(TransferError::SourceFile)
+        );
+    }
+
+    #[test]
+    fn borrowed_recorder_payload_rejects_mutation_after_fingerprinting() {
+        let file = parser_fixture();
+        file.write_all_at(b"original", 0).unwrap();
+        let version = FileVersion::read(&file).unwrap();
+        let mut payload = delivery_part(
+            OpenPayload {
+                candidate: Candidate {
+                    placement: None,
+                    file: reopen(&file).unwrap(),
+                },
+                _directory: None,
+                _charge: None,
+            },
+            PayloadInfo {
+                part: Part {
+                    id: PartId { job: 1, ordinal: 0 },
+                    interval: SourceInterval {
+                        start: Duration::ZERO,
+                        end: Duration::from_secs(1),
+                    },
+                },
+                source_end: Duration::from_secs(1),
+                bytes: 8,
+                audio: Audio::VideoOnly,
+                kind: PayloadKind::Original,
+            },
+            Some(version),
+        )
+        .payload;
+        let operation = Operation::new(Instant::now() + Duration::from_secs(3), None);
+        let mut bytes = [0; 8];
+        assert_eq!(payload.read(&mut bytes, &operation).unwrap(), bytes.len());
+        assert_eq!(bytes, *b"original");
+        payload.seek(SeekFrom::Start(0), &operation).unwrap();
+
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.write_all_at(b"modified", 0).unwrap();
+        file.set_modified(modified - Duration::from_secs(2))
+            .unwrap();
+        assert!(payload.read(&mut bytes, &operation).is_err());
+        assert_eq!(bytes, *b"original");
+    }
+
+    #[test]
+    fn recorder_archive_rejects_noncanonical_track_children() {
+        let mut track = mp4::structural_video_track();
+        let file = parser_fixture();
+        let operation = Operation::new(Instant::now() + Duration::from_secs(3), None);
+        let control = Control::Delivery(&operation);
+        let media_start = 8 + 8 + 84;
+        track[36..40].copy_from_slice(&1_000_100u32.to_be_bytes());
+        let mut edit = Vec::from(&b"\0\0\0\x30edts\0\0\0\x28elst"[..]);
+        for word in [0u32, 2, 100, u32::MAX, 0x10000, 1_000_000, 0, 0x10000] {
+            edit.extend_from_slice(&word.to_be_bytes());
+        }
+        let mut invalid_edit = edit.clone();
+        invalid_edit[43] = 1; // The second edit must start at media time zero.
+        let mut shortened_edit = edit.clone();
+        shortened_edit[36..40].copy_from_slice(&999_999u32.to_be_bytes());
+        let duplicate = [edit.as_slice(), edit.as_slice()].concat();
+        for (extra, expected) in [
+            (edit.as_slice(), Ok(())),
+            (&duplicate, Err(TransferError::MalformedMedia)),
+            (&invalid_edit, Err(TransferError::MalformedMedia)),
+            (b"\0\0\0\x08free", Err(TransferError::MalformedMedia)),
+        ] {
+            let bytes = [&track[8..media_start], extra, &track[media_start..]].concat();
+            file.write_all_at(&bytes, 0).unwrap();
+            assert_eq!(
+                inspect_recorder_track(&file, &control, 0..bytes.len() as u64, 1).map(|_| ()),
+                expected
+            );
+        }
+
+        // Keep the edit and movie duration mutually consistent while
+        // shortening playback relative to the verified media endpoint.
+        track[36..40].copy_from_slice(&1_000_099u32.to_be_bytes());
+        let bytes = [
+            &track[8..media_start],
+            &shortened_edit,
+            &track[media_start..],
+        ]
+        .concat();
+        file.write_all_at(&bytes, 0).unwrap();
+        let timing = inspect_recorder_track(&file, &control, 0..bytes.len() as u64, 1).unwrap();
+        assert!(!timing.matches_endpoint(90_000));
+    }
+
+    #[test]
+    fn recorder_archive_rejects_invalid_fragment_tables_and_nonlocal_references() {
+        fn atom(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+            let size = 8 + parts.iter().map(|part| part.len() as u32).sum::<u32>();
+            let mut bytes = size.to_be_bytes().to_vec();
+            bytes.extend_from_slice(kind);
+            for part in parts {
+                bytes.extend_from_slice(part);
+            }
+            bytes
+        }
+
+        let track = mp4::structural_video_track();
+        let mut trex = [0; 24];
+        trex[7] = 1;
+        trex[11] = 1;
+        let mut mvhd = [0; 100];
+        mvhd[12..16].copy_from_slice(&1_000_000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&1_000_000u32.to_be_bytes());
+        let moov = atom(
+            b"moov",
+            &[
+                &atom(b"mvhd", &[&mvhd]),
+                &track,
+                &atom(
+                    b"mvex",
+                    &[
+                        &atom(b"mehd", &[&[0, 0, 0, 0, 0, 15, 66, 64]]),
+                        &atom(b"trex", &[&trex]),
+                    ],
+                ),
+            ],
+        );
+
+        let mut trun = [0; 24];
+        trun[2] = 7;
+        trun[3] = 1;
+        trun[7] = 1;
+        trun[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        trun[19] = 3;
+        trun[20] = 2; // Sync sample at the beginning of the video run.
+        let moof = |trun: &[u8]| {
+            atom(
+                b"moof",
+                &[
+                    &atom(b"mfhd", &[&[0, 0, 0, 0, 0, 0, 0, 1]]),
+                    &atom(
+                        b"traf",
+                        &[
+                            &atom(b"tfhd", &[&[0, 2, 0, 0, 0, 0, 0, 1]]),
+                            &atom(b"tfdt", &[&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]]),
+                            &atom(b"trun", &[trun]),
+                        ],
+                    ),
+                ],
+            )
+        };
+        let offset = moof(&trun).len() as u32 + 8;
+        trun[8..12].copy_from_slice(&offset.to_be_bytes());
+
+        let valid = [
+            atom(b"ftyp", &[b"iso6\0\0\0\0iso6mp41"]),
+            moov,
+            moof(&trun),
+            atom(b"mdat", &[b"abc"]),
+        ]
+        .concat();
+        let operation = Operation::new(Instant::now() + Duration::from_secs(3), None);
+        let control = Control::Delivery(&operation);
+        let file = parser_fixture();
+        file.write_all_at(&valid, 0).unwrap();
+        assert_eq!(
+            inspect_recorder_archive(&file, valid.len() as u64, &control),
+            Ok(())
+        );
+        assert_eq!(
+            inspect_container(&file, &control),
+            Err(TransferError::UnsupportedMedia)
+        );
+        for (box_type, offset, value) in [
+            (b"mfhd", 11, 2),   // Incorrect sequence number.
+            (b"tfhd", 11, 2),   // Undeclared track.
+            (b"trex", 11, 2),   // Mismatched track defaults.
+            (b"trun", 11, 2),   // Count disagrees with table.
+            (b"trun", 15, 0),   // Incorrect data offset.
+            (b"trun", 23, 4),   // Sizes exceed mdat.
+            (b"trun", 23, 0),   // Empty sample.
+            (b"trun", 24, 0),   // Missing sync sample flag.
+            (b"url ", 7, 0),    // External data reference.
+            (b"avc3", 11, 2),   // Nonlocal sample description reference.
+            (b"mdhd", 0, b'x'), // Missing media header.
+            (b"mdhd", 23, 0),   // Media duration contradicts the fragment.
+            (b"tkhd", 27, 0),   // Track duration contradicts the fragment.
+            (b"mvhd", 23, 0),   // Movie header disagrees with fragment defaults.
+            (b"mehd", 11, 0),   // Fragment defaults disagree with movie header.
+            (b"avcC", 4, 0),    // Invalid AVC configuration version.
+            (b"stco", 11, 1),   // Nonempty initial mapping.
+        ] {
+            let at = valid
+                .windows(4)
+                .rposition(|bytes| bytes == box_type)
+                .unwrap()
+                + offset;
+            file.write_all_at(&[value], at as u64).unwrap();
+            assert!(
+                inspect_recorder_archive(&file, valid.len() as u64, &control).is_err(),
+                "accepted invalid {}",
+                String::from_utf8_lossy(box_type)
+            );
+            file.write_all_at(&valid[at..at + 1], at as u64).unwrap();
+        }
+        for (kind, offset) in [(b"mvhd", 23), (b"mehd", 11)] {
+            let at = valid.windows(4).rposition(|bytes| bytes == kind).unwrap() + offset;
+            file.write_all_at(&[0], at as u64).unwrap();
+        }
+        assert_eq!(
+            inspect_recorder_archive(&file, valid.len() as u64, &control),
+            Err(TransferError::MalformedMedia)
+        );
+    }
+
+    #[test]
+    fn recorder_archive_rejects_incompatible_audio_sample_entry() {
+        let rate = 48_000;
+        let entry = mp4::structural_audio_sample_entry(rate);
+        let file = parser_fixture();
+        let operation = Operation::new(Instant::now() + Duration::from_secs(3), None);
+        let control = Control::Delivery(&operation);
+        let inspect = || inspect_recorder_codec(&file, &control, 8..entry.len() as u64, 2, rate);
+        file.write_all_at(&entry, 0).unwrap();
+        assert_eq!(inspect(), Ok(()));
+        for (offset, value) in [(9, 1), (17, 2), (19, 8), (25, 0)] {
+            file.write_all_at(&[value], 8 + offset).unwrap();
+            assert_eq!(inspect(), Err(TransferError::MalformedMedia));
+            file.write_all_at(&[entry[8 + offset as usize]], 8 + offset)
+                .unwrap();
         }
     }
 

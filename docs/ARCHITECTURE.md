@@ -387,10 +387,10 @@ is deleted. Runtime callers can retry reclamation after the last lease drops.
 
 Schema v6 extends the existing media queue. A job keeps its stable media
 key, and each preparation opens the committed source by its stored file
-claim and byte length. Storage charges one attempt before opening that
-lease. The adapter receives the configured `video_max_bytes` ceiling and
-records an ordered manifest one description at a time. Each description
-includes a reproducible source span, payload length and SHA-256 fingerprint.
+claim and byte length. Storage verifies recorder publications on the leased
+descriptor before charging an attempt. The adapter receives the configured
+`video_max_bytes` ceiling and records an ordered manifest one description at
+a time. Each description includes a reproducible source span, length and SHA-256 fingerprint.
 The manifest is sealed before the first send. Recovery discards unsealed
 descriptions and keeps a sealed manifest for subsequent attempts.
 
@@ -897,32 +897,32 @@ The verifier revokes scopes after the scheduler settles shutdown receipts. [Host
 
 ## Hosted video preparation
 
-Hosted preparation verifies H.264 MP4 with optional AAC below both upload ceilings. Archive splits
-preserve originals, decodability and A/V coverage. Previews and manual clips fit one payload.
-Preparation tries keyframe copy, then bounded encoding with fresh AAC priming at cuts and silence across gaps.
-Video timestamps must increase and interior durations must be positive. An absent or `N/A` final
-duration requires a leading empty video edit. As for a shortened tail, a positive raw packet
-with edits disabled must match the final presentation timestamp and stream endpoint within 2 μs.
+Hosted preparation verifies H.264 MP4 with optional AAC below both upload ceilings. Archive splits preserve
+originals, decodability and A/V coverage. Previews and manual clips fit one payload. Keyframe copy precedes
+bounded encoding with fresh AAC priming at cuts and silence across gaps. Video timestamps increase and
+interior durations are positive. A missing tail requires a leading empty edit. For missing or shortened tails,
+a positive raw packet with edits disabled must match the final timestamp and stream endpoint within 2 μs.
 
-FFmpeg and FFprobe use descriptors and reject fragments and external media references.
-A locked workspace holds one unnamed candidate via `O_TMPFILE`,
-with a child file-size limit through muxer close. Cancellation and expiry join active reads
-and media children before cleanup.
+Storage matches the publication claim, generation, closure and length, hashes the leased descriptor,
+and rechecks the publication and file version under the SQLite write lock, including on retry and restart.
+Recorder archive expiry bars a charge or missing-source outcome. Confirmed loss settles before workspace admission.
+Eligible ordinary MP4, including legacy recorder originals, uploads unchanged without a workspace.
+Borrowed recorder payloads check the file version before dispatch and around reads. Generic sources
+and all payloads require ordinary MP4 with local references. Verified recorder fragments require bounded
+checks of ISO6 initialization, track and fragment defaults, empty maps, local references, sequence,
+offsets, sample flags, counts and sizes, and exact media data coverage. FFmpeg and FFprobe use descriptors.
+A locked workspace holds one unnamed `O_TMPFILE` candidate with a file-size limit through muxer close.
+Cancellation and expiry join active reads and children before cleanup.
 
-Before replay the checked store protects the preview and configured archive
-transfer slots. Fresh live admission adds the rounded assembly pair to the
-producer and transfer budgets. Reopen restores saved charges even below that
-floor. Spool usage counts each provisional or durable charge once, and verified
-placement credits filesystem headroom. A successful live pair admission can
-reclaim competing handoff funding while preserving the saved allowance.
+Before replay the store protects preview and archive transfer slots. Fresh admission adds the rounded live
+assembly pair to producer and transfer budgets. Reopen restores saved charges even below that floor.
+Spool usage counts each charge once. Verified placement credits headroom and live pairs can reclaim
+competing handoff funding while preserving the saved allowance.
 
-Provisional work occupies its lane while reserving outside the storage mutex.
-Local refusal defers it without an attempt. Before materialization or charging an attempt,
-the worker rechecks identity, route, deadline and cancellation. A checked lease can send
-a compliant original directly if its span, length, digest and last-part flag match any sealed
-manifest. Otherwise one reservation covers description and exact regeneration of unconfirmed
-parts, sending, payload cleanup and receipt settlement, including SQLite busy retries
-within the shutdown settlement window.
+Provisional work occupies its lane while reserving outside the storage mutex. Local refusal defers without
+an attempt. The worker rechecks identity, route, deadline and cancellation before materialization or charge.
+Direct delivery matches span, length, digest and last-part flag to any sealed manifest. One reservation covers
+description, exact regeneration, sending, cleanup and settlement, including busy retries within the shutdown window.
 [Local transfer tests](TESTING.md#hosted-video-preparation)
 
 ## Replaceable interfaces

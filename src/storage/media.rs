@@ -369,6 +369,7 @@ impl Write for MediaWriter {
 /// A single upload attempt. Drop it after the bounded send terminates.
 pub struct UploadLease {
     file: Option<Take<File>>,
+    recorder_archive: Option<FileVersion>,
     byte_len: u64,
     job: MediaJobId,
     deadline: Instant,
@@ -394,6 +395,16 @@ impl UploadLease {
 
     pub(crate) fn file(&self) -> Option<&File> {
         self.file.as_ref().map(Take::get_ref)
+    }
+
+    pub(crate) fn recorder_archive(&self) -> Option<FileVersion> {
+        self.recorder_archive
+    }
+
+    pub(crate) fn recorder_archive_current(&self) -> bool {
+        self.recorder_archive
+            .zip(self.file())
+            .is_some_and(|(version, file)| FileVersion::read(file).is_ok_and(|now| now == version))
     }
 
     pub(crate) fn identity(&self) -> Weak<AtomicBool> {
@@ -3288,6 +3299,7 @@ impl MediaStorage {
         self.leases.insert(job, (media.id, Arc::downgrade(&held)));
         UploadLease {
             file: None,
+            recorder_archive: None,
             byte_len: media.source_bytes,
             job,
             deadline,
@@ -4160,6 +4172,7 @@ impl SourceClaim {
         lease: &mut UploadLease,
         check: impl Fn() -> Result<(), MediaError>,
     ) -> Result<bool, MediaError> {
+        lease.recorder_archive = None;
         lease.file = self
             .verified_file(lease.byte_len, check)?
             .map(|file| file.take(lease.byte_len));
@@ -4653,6 +4666,71 @@ mod tests {
         drop(grant);
         store.publish(id, closed, routes).unwrap();
         id
+    }
+
+    #[test]
+    fn recorder_verification_preserves_the_persisted_attempt_deadline() {
+        use crate::delivery::SourceSpan;
+        use sha2::{Digest, Sha256};
+
+        const NOW_MS: i64 = 10;
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let part = store.start_incident(NOW_MS).unwrap();
+        store.fail_preview(part.incident).unwrap();
+        let media = ready_archive(&mut store, part, NOW_MS, &[ROUTE]);
+        let job = job_for(&store, media, ROUTE);
+        store
+            .storage
+            .db
+            .execute(
+                "UPDATE media SET handoff = 1, output_generation = 1 WHERE id = ?",
+                [media.0],
+            )
+            .unwrap();
+        store
+            .storage
+            .db
+            .execute(
+                "INSERT INTO recording_outcomes(media, claim, generation, bytes, digest,
+                                                 start_ns, end_ns, selection_limit, closed_ms)
+                 SELECT id, output_identity, output_generation, source_bytes, ?, 0, 1, 1, closed_ms
+                 FROM media WHERE id = ?",
+                (Sha256::digest(b"clip").as_slice(), media.0),
+            )
+            .unwrap();
+
+        store.lease_time = Duration::from_secs(5);
+        store.observe_identity = |file, metadata| {
+            std::thread::sleep(Duration::from_millis(75));
+            observe_identity(file, metadata)
+        };
+        let mut prep = store.begin_delivery(job, NOW_MS).unwrap();
+        let deadline_ms = NOW_MS + 5_000;
+        assert_eq!(prep.deadline_ms, deadline_ms);
+        let persisted: i64 = store
+            .storage
+            .db
+            .query_row(
+                "SELECT deadline_ms FROM delivery_attempts WHERE job = ?",
+                [job.0],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted, deadline_ms);
+
+        let mut bytes = Vec::new();
+        prep.source().unwrap().read_to_end(&mut bytes).unwrap();
+        let source = SourceSpan { start: 0, end: 1 };
+        let mut payload = io::Cursor::new(bytes);
+        let description = prep.describe(source, true, &mut payload).unwrap();
+        store
+            .record_delivery_part(&mut prep, description, deadline_ms - 1)
+            .unwrap();
+        let verified = prep.verify(source, true, payload).unwrap();
+        store
+            .dispatch_delivery(&mut prep, verified, deadline_ms - 1)
+            .unwrap();
     }
 
     fn ready_spool(

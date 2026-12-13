@@ -14,7 +14,7 @@ use crate::encoding::{
 };
 
 const NS: i64 = 1_000_000_000;
-const MOVIE_CLOCK: u32 = 1_000_000;
+pub(crate) const MOVIE_CLOCK: u32 = 1_000_000;
 const AUDIO_RUN: usize = 256;
 
 #[derive(Clone, Copy)]
@@ -38,12 +38,12 @@ pub(super) struct Selection<'a> {
     rolling: bool,
 }
 
-pub(super) fn scale(value: i64, numerator: i64, denominator: i64) -> i64 {
+pub(crate) fn scale(value: i64, numerator: i64, denominator: i64) -> i64 {
     ((i128::from(value) * i128::from(numerator) + i128::from(denominator / 2))
         .div_euclid(i128::from(denominator))) as i64
 }
 
-pub(super) fn ceil_scale(value: i64, numerator: i64, denominator: i64) -> i64 {
+pub(crate) fn ceil_scale(value: i64, numerator: i64, denominator: i64) -> i64 {
     ((i128::from(value) * i128::from(numerator) + i128::from(denominator - 1))
         .div_euclid(i128::from(denominator))) as i64
 }
@@ -465,12 +465,18 @@ impl From<io::Error> for WriteError {
 
 type Result<T> = std::result::Result<T, WriteError>;
 
+pub(crate) const ARCHIVE_FILE_TYPE: &[u8; 16] = b"iso6\0\0\0\0iso6mp41";
+pub(crate) const VIDEO_SAMPLE_ENTRY: &[u8; 4] = b"avc3";
+pub(crate) const AUDIO_SAMPLE_ENTRY: &[u8; 4] = b"mp4a";
+
 const SAMPLE_ROW_BYTES: usize = 12;
 const MAX_MOOF_BYTES: usize = 4096;
 const INVALID_BOX: io::ErrorKind = io::ErrorKind::InvalidData;
+const SYNC_SAMPLE: u32 = 0x02000000;
+const DEPENDENT_SAMPLE: u32 = 0x01010000;
 
 #[derive(Default)]
-pub(super) struct TrackSamples {
+pub(crate) struct TrackSamples {
     pub last_start: i64,
     pub end: i64,
     pub count: usize,
@@ -478,35 +484,54 @@ pub(super) struct TrackSamples {
 
 /// Read the exact sample durations from the muxer's fragment tables. Skip
 /// compressed payloads and keep only the bounds and count for each track.
-pub(super) fn sample_tables(
+pub(crate) fn sample_tables(
     mut file: impl Read + Seek,
     bytes: u64,
     deadline: Instant,
+    cancelled: impl Fn() -> bool,
 ) -> io::Result<[TrackSamples; 2]> {
     file.rewind()?;
     let mut position = 0;
     for kind in [b"ftyp", b"moov"] {
+        if bytes - position < 8 {
+            return Err(INVALID_BOX.into());
+        }
         position += u64::from(read_box_header(&mut file, kind)?);
+        if position > bytes {
+            return Err(INVALID_BOX.into());
+        }
         file.seek(SeekFrom::Start(position))?;
     }
 
     let mut tracks = [TrackSamples::default(), TrackSamples::default()];
     let mut buffer = [0; MAX_MOOF_BYTES];
+    let mut sequence = 0u32;
     while position < bytes {
-        if Instant::now() >= deadline {
+        if cancelled() || Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        if bytes - position < 16 {
+            return Err(INVALID_BOX.into());
+        }
         let moof_size = read_box_header(&mut file, b"moof")?;
+        if u64::from(moof_size) + 8 > bytes - position {
+            return Err(INVALID_BOX.into());
+        }
         let body = buffer
             .get_mut(..moof_size as usize - 8)
             .ok_or(INVALID_BOX)?;
         file.read_exact(body)?;
-        let payload = read_sample_run(body, moof_size, &mut tracks)?;
+        sequence = sequence.checked_add(1).ok_or(INVALID_BOX)?;
+        let payload = read_sample_run(body, moof_size, sequence, &mut tracks)?;
         let mdat_size = read_box_header(&mut file, b"mdat")?;
         if payload != u64::from(mdat_size - 8) {
             return Err(INVALID_BOX.into());
         }
-        position += u64::from(moof_size) + u64::from(mdat_size);
+        let covered = u64::from(moof_size) + u64::from(mdat_size);
+        if covered > bytes - position {
+            return Err(INVALID_BOX.into());
+        }
+        position += covered;
         file.seek(SeekFrom::Start(position))?;
     }
     if position != bytes || tracks[0].count == 0 {
@@ -539,9 +564,16 @@ fn take_box<'a>(input: &mut &'a [u8], kind: &[u8; 4]) -> io::Result<&'a [u8]> {
 fn read_sample_run(
     mut moof: &[u8],
     moof_size: u32,
+    sequence: u32,
     tracks: &mut [TrackSamples; 2],
 ) -> io::Result<u64> {
-    take_box(&mut moof, b"mfhd")?;
+    let mfhd = take_box(&mut moof, b"mfhd")?;
+    let [0, 0, 0, 0, a, b, c, d] = mfhd else {
+        return Err(INVALID_BOX.into());
+    };
+    if u32::from_be_bytes([*a, *b, *c, *d]) != sequence {
+        return Err(INVALID_BOX.into());
+    }
     let mut traf = take_box(&mut moof, b"traf")?;
     let tfhd = take_box(&mut traf, b"tfhd")?;
     let tfdt = take_box(&mut traf, b"tfdt")?;
@@ -573,10 +605,20 @@ fn read_sample_run(
     }
     let mut payload = 0;
     // Each row carries the sample's duration, byte size and flags.
-    for row in rows.as_chunks::<SAMPLE_ROW_BYTES>().0 {
+    for (index, row) in rows.as_chunks::<SAMPLE_ROW_BYTES>().0.iter().enumerate() {
         let duration = i64::from(u32::from_be_bytes(row[..4].try_into().unwrap()));
         let size = u32::from_be_bytes(row[4..8].try_into().unwrap());
-        if duration == 0 || size == 0 || (*track == 2 && duration != AAC_SAMPLES) {
+        let flags = u32::from_be_bytes(row[8..].try_into().unwrap());
+        let expected = if *track == 2 || index == 0 {
+            SYNC_SAMPLE
+        } else {
+            DEPENDENT_SAMPLE
+        };
+        if duration == 0
+            || size == 0
+            || (*track == 2 && duration != AAC_SAMPLES)
+            || flags != expected
+        {
             return Err(INVALID_BOX.into());
         }
         span.last_start = tick;
@@ -624,7 +666,11 @@ impl<W: Write, C: Fn() -> bool> Output<W, C> {
                     for sample in samples {
                         h.u32(sample.duration);
                         h.u32(sample.bytes);
-                        h.u32(if sample.key { 0x02000000 } else { 0x01010000 });
+                        h.u32(if sample.key {
+                            SYNC_SAMPLE
+                        } else {
+                            DEPENDENT_SAMPLE
+                        });
                     }
                 });
             });
@@ -848,7 +894,7 @@ impl Track<'_> {
                 height,
                 sps,
                 pps,
-            } => b.atom(b"avc3", |b| {
+            } => b.atom(VIDEO_SAMPLE_ENTRY, |b| {
                 b.zeros(6);
                 b.u16(1); // Data reference.
                 b.zeros(16);
@@ -870,7 +916,7 @@ impl Track<'_> {
                     b.bytes(pps);
                 });
             }),
-            Self::Audio { rate } => b.atom(b"mp4a", |b| {
+            Self::Audio { rate } => b.atom(AUDIO_SAMPLE_ENTRY, |b| {
                 b.zeros(6);
                 b.u16(1); // Data reference.
                 b.zeros(8);
@@ -972,6 +1018,26 @@ impl Track<'_> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn structural_video_track() -> Vec<u8> {
+    let mut boxes = Boxes::default();
+    Track::Video {
+        width: 160,
+        height: 90,
+        sps: &[0x67, 66, 0, 30],
+        pps: &[0x68],
+    }
+    .header(&mut boxes, 1, CLOCK as u32, 0, CLOCK);
+    boxes.0
+}
+
+#[cfg(test)]
+pub(crate) fn structural_audio_sample_entry(rate: u32) -> Vec<u8> {
+    let mut boxes = Boxes::default();
+    Track::Audio { rate }.sample_entry(&mut boxes);
+    boxes.0
+}
+
 pub(super) fn write(
     selection: &Selection<'_>,
     media: &mut (impl Read + Seek),
@@ -1014,11 +1080,7 @@ pub(super) fn write_checked(
         rate
     });
     let mut header = Boxes::default();
-    header.atom(b"ftyp", |b| {
-        b.bytes(b"iso6");
-        b.u32(0);
-        b.bytes(b"iso6mp41");
-    });
+    header.atom(b"ftyp", |b| b.bytes(ARCHIVE_FILE_TYPE));
     header.atom(b"moov", |b| {
         let duration = ceil_scale(
             selection.end_ns - selection.start_ns,

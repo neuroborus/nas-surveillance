@@ -166,6 +166,10 @@ impl<'a> SourceReader<'a> {
         self.lease.file()
     }
 
+    pub(crate) fn recorder_archive(&self) -> Option<crate::storage::FileVersion> {
+        self.lease.recorder_archive()
+    }
+
     pub(crate) fn operation(&self) -> Option<&'a Operation> {
         self.operation
     }

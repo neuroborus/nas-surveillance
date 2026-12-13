@@ -863,46 +863,6 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
     }
 
     fn start_media(&mut self, work: Work, job: MediaJobId) -> Result<bool, MediaError> {
-        if self.context.adapter.shared_transfer_spool().is_some() {
-            return self.start_shared_media(work, job);
-        }
-        let reserved = {
-            let mut store = self.context.failure.lock(&self.context.storage)?;
-            store.reserve_delivery(
-                job,
-                (self.context.clock)()?,
-                |route, deadline, expires_at| {
-                    let operation = Arc::new(Operation::new(
-                        deadline,
-                        Some((expires_at, Arc::clone(&self.context.clock))),
-                    ));
-                    self.context
-                        .adapter
-                        .bind_route(route, &operation)
-                        .then_some(operation)
-                },
-                |route, operation, tx| {
-                    if self.context.stopping(operation) {
-                        return Err(MediaError::Unavailable);
-                    }
-                    self.context.commit_verified(route, operation, tx)
-                },
-            )
-        };
-        let (pending, operation) = match reserved {
-            Ok(pending) => pending,
-            Err(MediaError::Unavailable) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        self.spawn(
-            work,
-            pending.route(),
-            operation,
-            move |context, operation| context.deliver(pending, operation, None, None),
-        )
-    }
-
-    fn start_shared_media(&mut self, work: Work, job: MediaJobId) -> Result<bool, MediaError> {
         let selection = self
             .context
             .failure
@@ -925,9 +885,30 @@ impl<A: DeliveryAdapter> DeliveryLoop<A> {
         if !self.context.adapter.bind_route(route, &operation) {
             return Ok(false);
         }
+        if self.context.adapter.shared_transfer_spool().is_none()
+            && !selection.is_recorder_archive()
+        {
+            let (attempt, deadline) = {
+                let mut store = self.context.failure.lock(&self.context.storage)?;
+                match store.admit_selected_delivery(&selection, (self.context.clock)()?, |tx| {
+                    if self.context.stopping(&operation) {
+                        return Err(MediaError::Unavailable);
+                    }
+                    self.context.commit_verified(route, &operation, tx)
+                }) {
+                    Ok(admitted) => admitted,
+                    Err(MediaError::Unavailable) => return Ok(false),
+                    Err(error) => return Err(error),
+                }
+            };
+            let pending = selection.into_pending(attempt, deadline);
+            return self.spawn(work, route, operation, move |context, operation| {
+                context.deliver(pending, operation, None, None)
+            });
+        }
         let lane = work.transfer_lane().expect("media lane");
         self.spawn(work, route, operation, move |context, operation| {
-            context.deliver_shared(selection, lane, operation)
+            context.deliver_selected(selection, lane, operation)
         })
     }
 
@@ -1322,7 +1303,7 @@ impl<A: DeliveryAdapter> DeliveryWorker<'_, A> {
         )
     }
 
-    fn deliver_shared(
+    fn deliver_selected(
         &self,
         mut selection: DeliverySelection,
         lane: TransferLane,
@@ -1331,6 +1312,27 @@ impl<A: DeliveryAdapter> DeliveryWorker<'_, A> {
         let route = selection.route();
         if self.stopping(operation) || !self.route_current(route, operation) {
             return Ok(());
+        }
+        match selection.open_recorder_archive(operation) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.checkpoint(operation, |store, now| {
+                    if self.stopping(operation) || !self.route_current(route, operation) {
+                        return Err(MediaError::Unavailable);
+                    }
+                    store.expire_selected_source(&selection, now, |tx| {
+                        if self.stopping(operation) {
+                            return Err(MediaError::Unavailable);
+                        }
+                        self.commit_verified(route, operation, tx)
+                    })
+                })?;
+                return Ok(());
+            }
+            Err(MediaError::Unavailable) => return Ok(()),
+            Err(MediaError::File) if self.stopping(operation) => return Ok(()),
+            Err(MediaError::File) => return Err(MediaError::Pressure),
+            Err(error) => return Err(error),
         }
         let request = selection.request();
         let max = selection.video_max_bytes();
@@ -1356,13 +1358,14 @@ impl<A: DeliveryAdapter> DeliveryWorker<'_, A> {
                 _ => None,
             }
         });
-        let reservation = if direct.is_none() {
-            selection.close_source();
+        let reservation = if let Some(spool) = self.adapter.shared_transfer_spool()
+            && direct.is_none()
+        {
+            selection.close_unverified_source();
             self.checkpoint_hook(Checkpoint::BeforeWorkspace);
             if self.stopping(operation) || !self.route_current(route, operation) {
                 return Ok(());
             }
-            let spool = self.adapter.shared_transfer_spool().expect("shared spool");
             match spool.reserve_shared(lane, operation.deadline()) {
                 Ok(reservation) => {
                     self.checkpoint_hook(Checkpoint::AfterWorkspace);
