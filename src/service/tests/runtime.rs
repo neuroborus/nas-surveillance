@@ -458,8 +458,8 @@ impl SourceSession for FailingCapture {
         self.source.first_video_ready_at()
     }
 
-    fn take_event(&self) -> Option<CaptureEvent> {
-        self.source.take_event()
+    fn observe_media(&self, limit: usize) -> MediaObservation {
+        self.source.observe_media(limit)
     }
 
     fn take_gray(&self) -> Option<GraySample> {

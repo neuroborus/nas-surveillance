@@ -10,8 +10,8 @@ use std::{
 
 use crate::{
     camera::{
-        Capture, CaptureError, CaptureEvent, CaptureSession, CaptureStatus, GraySample, LeaseDrain,
-        MediaLease,
+        Capture, CaptureError, CaptureSession, CaptureStatus, GraySample, LeaseDrain, MediaLease,
+        MediaObservation,
     },
     config::Settings,
     orchestrator::{EffectOutcome, IntentWrite, RecordingId, RecordingWriteError, SessionId},
@@ -128,7 +128,7 @@ pub(super) trait SourceSession: Send {
         Duration::ZERO
     }
     fn first_video_ready_at(&self) -> Option<Duration>;
-    fn take_event(&self) -> Option<CaptureEvent>;
+    fn observe_media(&self, limit: usize) -> MediaObservation;
     fn take_gray(&self) -> Option<GraySample>;
     #[cfg(test)]
     fn uses_qualified_video_fixture(&self) -> bool {
@@ -154,8 +154,8 @@ impl SourceSession for CaptureSession {
     fn first_video_ready_at(&self) -> Option<Duration> {
         self.first_video_ready_at()
     }
-    fn take_event(&self) -> Option<CaptureEvent> {
-        self.take_event()
+    fn observe_media(&self, limit: usize) -> MediaObservation {
+        self.observe_media(limit)
     }
     fn take_gray(&self) -> Option<GraySample> {
         self.take_gray()

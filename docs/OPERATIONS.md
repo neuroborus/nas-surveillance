@@ -365,6 +365,15 @@ identify the failure observed by the supervisor and the state of that attempt.
 If log output stalls, new lines can be dropped when the queue fills so
 capture cleanup and reopen can proceed.
 
+A generic camera process exit during idle surveillance gets a three-second
+grace period from the first loss. If capture reconnects before the deadline,
+chat stays quiet and the local attempt log remains available. A persistent
+outage yields one warning and a paired recovery notice. Classified failures
+and interruptions that could affect a starting, active or sealing recording
+are reported immediately. If capture exhausts retries while a warning is
+deferred, the service reports terminal failure and eventual recovery through
+its lifecycle notices.
+
 In the observed incidents, each of the two camera warning and recovery
 pairs appeared one second apart in chat. Both pairs fell outside the
 exported recording coverage. No inspected file had a video timestamp

@@ -9,7 +9,8 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::camera::{
-    CaptureEvent, CaptureSession, GraySample, SyntheticInput, TrackStatus, VideoEncoder,
+    CameraNoticeQueue, CaptureEvent, CaptureSession, GraySample, MediaObservation, SyntheticInput,
+    TrackStatus, VideoEncoder,
 };
 use crate::storage::EventPart;
 
@@ -236,6 +237,7 @@ struct SourceState {
     // Existing recorder fixtures script an already calibrated detector timeline.
     qualified_video_fixture: bool,
     events: VecDeque<CaptureEvent>,
+    camera_notices: CameraNoticeQueue,
     units: usize,
     manual_units: VecDeque<MediaLease>,
     empty_unit_gate: Option<Receiver<()>>,
@@ -269,6 +271,7 @@ impl TestSource {
                 gray: None,
                 qualified_video_fixture: true,
                 events: VecDeque::new(),
+                camera_notices: CameraNoticeQueue::default(),
                 units: 0,
                 manual_units: VecDeque::new(),
                 empty_unit_gate: None,
@@ -310,14 +313,16 @@ impl TestSource {
             Source::Microphone => state.tracks.microphone = track,
         }
         let at = state.time;
-        state.events.push_back(CaptureEvent {
+        let event = CaptureEvent {
             source,
             generation: track.generation,
             at,
             kind,
             occurrences: 1,
             accompanies_camera_loss: false,
-        });
+        };
+        state.events.push_back(event);
+        state.camera_notices.observe(event, false);
     }
 
     fn trigger(&self, base: u64, generation: u64, brightness: u8) {
@@ -339,8 +344,16 @@ impl SourceSession for TestSource {
         Some(Duration::ZERO)
     }
 
-    fn take_event(&self) -> Option<CaptureEvent> {
-        self.state.lock().unwrap().events.pop_front()
+    fn observe_media(&self, limit: usize) -> MediaObservation {
+        let mut state = self.state.lock().unwrap();
+        let camera_state = state.tracks.camera.state;
+        let elapsed = state.time;
+        let SourceState {
+            events,
+            camera_notices,
+            ..
+        } = &mut *state;
+        camera_notices.drain(events, limit, camera_state, elapsed)
     }
 
     fn take_gray(&self) -> Option<GraySample> {
@@ -1536,145 +1549,435 @@ fn terminal_camera_loss_prevents_restart_after_failed_start() {
     thread::scope(|scope| check_recording_restart(scope, true));
 }
 
+fn with_test_coordinator<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    test: impl FnOnce(
+        &mut Coordinator<'_>,
+        TestSource,
+        workers::Port<RecordOperation, RecordReport>,
+        workers::Port<SourceOperation, SourceReport>,
+        SessionId,
+    ),
+) {
+    let fixture = Fixture::new();
+    let settings = fixture.settings();
+    let signals = Signals::new(settings.delivery_routes(), settings.control_origins());
+    let (storage, _storage_port) = worker();
+    let (source, source_port) = worker();
+    let (recorder, recorder_port) = worker();
+    let (publisher, _publication_port) = worker();
+    let (_commands, requests) = mpsc::sync_channel(INGRESS);
+    let (units, _recorder_units) = mpsc::sync_channel(MEDIA_BATCH);
+    let (core, initial) = Orchestrator::new(DesiredState::Armed, settings.control_origins());
+    let mut coordinator = Coordinator {
+        core,
+        settings: &settings,
+        signals: &signals,
+        requests,
+        storage,
+        source,
+        recorder,
+        publisher,
+        units,
+        pending_intent: None,
+        events: Events::new(&settings),
+        manual: manual::start(
+            &settings,
+            scope,
+            manual::Ffmpeg {
+                bitrate_kbps: settings.recording().bitrate_kbps,
+            },
+        )
+        .unwrap(),
+        last_event: None,
+        admission: None,
+        archive: None,
+        media: None,
+        retry: None,
+        retry_rollover_stop: None,
+        recording: RecordingStatus::Idle,
+        recording_start: None,
+        publication_in_flight: false,
+        publication_failed: false,
+        publication_status: PublicationStatus::default(),
+        refresh_publication: Instant::now(),
+        refresh_snapshot: Instant::now(),
+        started: Instant::now(),
+        shutting_down: false,
+    };
+    coordinator.dispatch(initial);
+    let SourceOperation::Open(SourceOwner::Surveillance(session), SourceMode::Surveillance, _) =
+        source_port.commands.try_recv().unwrap()
+    else {
+        panic!("expected source acquisition");
+    };
+    let source = TestSource::new(Effects::default(), None);
+    assert!(
+        source_port
+            .reports
+            .try_send(SourceReport::Opened(
+                SourceOwner::Surveillance(session),
+                Ok(Box::new(source.clone())),
+            ))
+            .is_ok()
+    );
+    coordinator.poll_workers();
+    assert!(matches!(
+        recorder_port.commands.try_recv(),
+        Ok(RecordOperation::Begin(id, ..)) if id == session
+    ));
+    source.queue_gray(0, 1, 0, true);
+    coordinator.poll_media();
+    assert_eq!(coordinator.core.status().actual, ActualState::Armed);
+    test(
+        &mut coordinator,
+        source,
+        recorder_port,
+        source_port,
+        session,
+    );
+}
+
 fn check_recording_restart<'scope>(scope: &'scope thread::Scope<'scope, '_>, fail_start: bool) {
     for camera_lost in [false, true] {
-        let fixture = Fixture::new();
-        let settings = fixture.settings();
-        let signals = Signals::new(settings.delivery_routes(), settings.control_origins());
-        let (storage, _storage_port) = worker();
-        let (source, source_port) = worker();
-        let (recorder, recorder_port) = worker();
-        let (publisher, _publication_port) = worker();
-        let (_commands, requests) = mpsc::sync_channel(INGRESS);
-        let (units, _recorder_units) = mpsc::sync_channel(MEDIA_BATCH);
-        let (core, initial) = Orchestrator::new(DesiredState::Armed, settings.control_origins());
-        let mut coordinator = Coordinator {
-            core,
-            settings: &settings,
-            signals: &signals,
-            requests,
-            storage,
-            source,
-            recorder,
-            publisher,
-            units,
-            pending_intent: None,
-            events: Events::new(&settings),
-            manual: manual::start(
-                &settings,
-                scope,
-                manual::Ffmpeg {
-                    bitrate_kbps: settings.recording().bitrate_kbps,
-                },
-            )
-            .unwrap(),
-            last_event: None,
-            admission: None,
-            archive: None,
-            media: None,
-            retry: None,
-            retry_rollover_stop: None,
-            recording: RecordingStatus::Idle,
-            recording_start: None,
-            publication_in_flight: false,
-            publication_failed: false,
-            publication_status: PublicationStatus::default(),
-            refresh_publication: Instant::now(),
-            refresh_snapshot: Instant::now(),
-            started: Instant::now(),
-            shutting_down: false,
-        };
-        coordinator.dispatch(initial);
-        let SourceOperation::Open(SourceOwner::Surveillance(session), SourceMode::Surveillance, _) =
-            source_port.commands.try_recv().unwrap()
-        else {
-            panic!("expected source acquisition");
-        };
-        let source = TestSource::new(Effects::default(), None);
-        assert!(
-            source_port
-                .reports
-                .try_send(SourceReport::Opened(
-                    SourceOwner::Surveillance(session),
-                    Ok(Box::new(source.clone())),
-                ))
-                .is_ok()
-        );
-        coordinator.poll_workers();
-        assert!(matches!(
-            recorder_port.commands.try_recv(),
-            Ok(RecordOperation::Begin(id, ..)) if id == session
-        ));
-        let observe = |coordinator: &mut Coordinator<'_>, at, brightness| {
-            source.queue_gray(at, 1, brightness, true);
-            coordinator.poll_media();
-        };
-        observe(&mut coordinator, 0, 0);
-        observe(&mut coordinator, 200, 100);
-        observe(&mut coordinator, 400, 100);
-        let RecordOperation::Start(attempt, cancelled) = recorder_port.commands.try_recv().unwrap()
-        else {
-            panic!("expected first start");
-        };
-        let recording = attempt.id;
-        if !fail_start {
-            assert!(
-                recorder_port
-                    .reports
-                    .try_send(RecordReport::Started(attempt, EffectOutcome::Succeeded))
-                    .is_ok()
-            );
-            coordinator.poll_workers();
-        }
-        for seconds in 1..=11 {
-            observe(&mut coordinator, 400 + seconds * 1000, 100);
-        }
-        if !fail_start {
-            assert!(matches!(
-                recorder_port.commands.try_recv(),
-                Ok(RecordOperation::Finalize { id, .. }) if id == recording
-            ));
-        }
-        observe(&mut coordinator, 11600, 0);
-        observe(&mut coordinator, 11800, 0);
+        with_test_coordinator(
+            scope,
+            |coordinator, source, recorder_port, source_port, session| {
+                let observe = |coordinator: &mut Coordinator<'_>, at, brightness| {
+                    source.queue_gray(at, 1, brightness, true);
+                    coordinator.poll_media();
+                };
+                observe(coordinator, 200, 100);
+                observe(coordinator, 400, 100);
+                let RecordOperation::Start(attempt, cancelled) =
+                    recorder_port.commands.try_recv().unwrap()
+                else {
+                    panic!("expected first start");
+                };
+                let recording = attempt.id;
+                if !fail_start {
+                    assert!(
+                        recorder_port
+                            .reports
+                            .try_send(RecordReport::Started(attempt, EffectOutcome::Succeeded))
+                            .is_ok()
+                    );
+                    coordinator.poll_workers();
+                }
+                for seconds in 1..=11 {
+                    observe(coordinator, 400 + seconds * 1000, 100);
+                }
+                if !fail_start {
+                    assert!(matches!(
+                        recorder_port.commands.try_recv(),
+                        Ok(RecordOperation::Finalize { id, .. }) if id == recording
+                    ));
+                }
+                observe(coordinator, 11600, 0);
+                observe(coordinator, 11800, 0);
 
-        if camera_lost {
-            source.event(
-                Source::Camera,
-                track(TrackState::Exhausted, 1),
-                EventKind::RetryExhausted,
-            );
-        }
-        let report = if fail_start {
-            RecordReport::Started(attempt, EffectOutcome::Failed)
-        } else {
-            RecordReport::Finalized(recording, EffectOutcome::Succeeded)
-        };
-        assert!(recorder_port.reports.try_send(report).is_ok());
-        // Both inputs are ready before the coordinator handles the report.
-        coordinator.poll_workers();
-        let command = recorder_port.commands.try_recv().unwrap();
-        if camera_lost {
-            assert!(matches!(
-                source_port.commands.try_recv(),
-                Ok(SourceOperation::Quiesce(id, ..)) if id == session
-            ));
-            assert!(matches!(command, RecordOperation::Release(id) if id == session));
-            assert!(matches!(
-                recorder_port.commands.try_recv(),
-                Err(mpsc::TryRecvError::Empty)
-            ));
-            assert_eq!(coordinator.core.status().actual, ActualState::Stopping);
-            assert_eq!(cancelled.load(Ordering::Acquire), fail_start);
-        } else {
-            assert!(matches!(
-                command,
-                RecordOperation::Start(attempt, _)
-                    if attempt.id.session() == session && attempt.id != recording
-                        && attempt.trigger.at == Duration::from_millis(11800)
-            ));
-        }
+                if camera_lost {
+                    source.event(
+                        Source::Camera,
+                        track(TrackState::Exhausted, 1),
+                        EventKind::RetryExhausted,
+                    );
+                }
+                let report = if fail_start {
+                    RecordReport::Started(attempt, EffectOutcome::Failed)
+                } else {
+                    RecordReport::Finalized(recording, EffectOutcome::Succeeded)
+                };
+                assert!(recorder_port.reports.try_send(report).is_ok());
+                // Both inputs are ready before the coordinator handles the report.
+                coordinator.poll_workers();
+                let command = recorder_port.commands.try_recv().unwrap();
+                if camera_lost {
+                    assert!(matches!(
+                        source_port.commands.try_recv(),
+                        Ok(SourceOperation::Quiesce(id, ..)) if id == session
+                    ));
+                    assert!(matches!(command, RecordOperation::Release(id) if id == session));
+                    assert!(matches!(
+                        recorder_port.commands.try_recv(),
+                        Err(mpsc::TryRecvError::Empty)
+                    ));
+                    assert_eq!(coordinator.core.status().actual, ActualState::Stopping);
+                    assert_eq!(cancelled.load(Ordering::Acquire), fail_start);
+                } else {
+                    assert!(matches!(
+                        command,
+                        RecordOperation::Start(attempt, _)
+                            if attempt.id.session() == session && attempt.id != recording
+                                && attempt.trigger.at == Duration::from_millis(11800)
+                    ));
+                }
+            },
+        );
     }
+}
+
+fn queue_camera_transition(
+    source: &TestSource,
+    generation: u64,
+    at_ms: u64,
+    kind: EventKind,
+    decoder_rejected: bool,
+) {
+    let mut state = source.state.lock().unwrap();
+    let track_state = match kind {
+        EventKind::Lost(_) | EventKind::EncoderFallback(_) => TrackState::Reopening,
+        EventKind::Recovered => TrackState::Running,
+        EventKind::RetryExhausted => TrackState::Exhausted,
+        _ => unreachable!(),
+    };
+    state.tracks.camera = track(track_state, generation);
+    let at = Duration::from_millis(at_ms);
+    state.time = state.time.max(at);
+    let event = CaptureEvent {
+        source: Source::Camera,
+        generation,
+        at,
+        kind,
+        occurrences: 1,
+        accompanies_camera_loss: false,
+    };
+    event.enqueue(&mut state.events);
+    state.camera_notices.observe(event, decoder_rejected);
+}
+
+fn camera_notices(coordinator: &Coordinator<'_>) -> Vec<(Notice, u64)> {
+    std::iter::from_fn(|| {
+        coordinator
+            .signals
+            .take_notification(Some(&[RouteId(2001)]))
+    })
+    .map(|(entry, _)| (entry.value.notice, entry.value.occurrences))
+    .collect()
+}
+
+const EXIT: EventKind = EventKind::Lost(SourceFailure::ProcessExit);
+const CAMERA_PAIR: [(Notice, u64); 2] = [
+    (CAMERA_PROCESS_EXIT, 1),
+    (Notice::TrackRecovered(Source::Camera), 1),
+];
+
+#[test]
+fn idle_camera_notice_uses_first_loss_and_recovery_timestamps() {
+    thread::scope(|scope| {
+        with_test_coordinator(scope, |coordinator, source, _, _, _| {
+            queue_camera_transition(&source, 1, 100, EXIT, false);
+            queue_camera_transition(&source, 2, 200, EXIT, false);
+            queue_camera_transition(&source, 3, 3099, EventKind::Recovered, false);
+            source.state.lock().unwrap().time = Duration::from_secs(8);
+            coordinator.poll_media();
+            assert!(camera_notices(coordinator).is_empty());
+
+            queue_camera_transition(&source, 3, 8100, EXIT, false);
+            queue_camera_transition(&source, 4, 10100, EXIT, false);
+            queue_camera_transition(&source, 5, 11100, EventKind::Recovered, false);
+            coordinator.poll_media();
+            assert_eq!(camera_notices(coordinator), CAMERA_PAIR);
+
+            queue_camera_transition(&source, 5, 12000, EXIT, false);
+            queue_camera_transition(&source, 6, 14999, EXIT, false);
+            coordinator.poll_media();
+            assert!(camera_notices(coordinator).is_empty());
+            source.state.lock().unwrap().time = Duration::from_secs(15);
+            coordinator.poll_media();
+            assert_eq!(camera_notices(coordinator), CAMERA_PAIR[..1]);
+            queue_camera_transition(&source, 7, 15100, EXIT, false);
+            coordinator.poll_media();
+            assert!(camera_notices(coordinator).is_empty());
+            queue_camera_transition(&source, 8, 15200, EventKind::Recovered, false);
+            coordinator.poll_media();
+            assert_eq!(camera_notices(coordinator), CAMERA_PAIR[1..]);
+        });
+    });
+}
+
+#[test]
+fn camera_notice_reports_recording_impact_and_promotes_pending_loss() {
+    thread::scope(|scope| {
+        for recording in [
+            RecordingStatus::Starting,
+            RecordingStatus::Active,
+            RecordingStatus::Sealing,
+        ] {
+            with_test_coordinator(scope, |coordinator, source, _, _, _| {
+                coordinator.recording = recording;
+                queue_camera_transition(&source, 1, 100, EXIT, false);
+                coordinator.poll_media();
+                assert_eq!(camera_notices(coordinator), CAMERA_PAIR[..1]);
+                queue_camera_transition(&source, 2, 200, EventKind::Recovered, false);
+                coordinator.poll_media();
+                assert_eq!(camera_notices(coordinator), CAMERA_PAIR[1..]);
+            });
+        }
+        with_test_coordinator(scope, |coordinator, source, _, _, _| {
+            queue_camera_transition(&source, 1, 100, EXIT, false);
+            coordinator.poll_media();
+            assert!(camera_notices(coordinator).is_empty());
+            coordinator.recording = RecordingStatus::Starting;
+            coordinator.poll_media();
+            assert_eq!(camera_notices(coordinator), CAMERA_PAIR[..1]);
+            queue_camera_transition(&source, 2, 200, EventKind::Recovered, false);
+            coordinator.poll_media();
+            assert_eq!(camera_notices(coordinator), CAMERA_PAIR[1..]);
+        });
+    });
+}
+
+#[test]
+fn camera_notice_reports_recording_impact_when_recovery_is_already_queued() {
+    thread::scope(|scope| {
+        with_test_coordinator(scope, |coordinator, source, _, _, _| {
+            queue_camera_transition(&source, 1, 100, EXIT, false);
+            coordinator.poll_media();
+            assert!(camera_notices(coordinator).is_empty());
+
+            coordinator.recording = RecordingStatus::Starting;
+            queue_camera_transition(&source, 2, 200, EventKind::Recovered, false);
+            coordinator.poll_media();
+            assert_eq!(camera_notices(coordinator), CAMERA_PAIR);
+        });
+    });
+}
+
+#[test]
+fn camera_notices_put_encoder_fallback_before_recovery() {
+    thread::scope(|scope| {
+        with_test_coordinator(scope, |coordinator, source, _, _, _| {
+            let failure = SourceFailure::EncoderFailed;
+            queue_camera_transition(&source, 1, 100, EventKind::Lost(failure), false);
+            queue_camera_transition(&source, 1, 100, EventKind::EncoderFallback(failure), false);
+            queue_camera_transition(&source, 2, 200, EventKind::Recovered, false);
+            coordinator.poll_media();
+            assert_eq!(
+                camera_notices(coordinator),
+                [
+                    (Notice::TrackFailed(Source::Camera, failure), 1),
+                    (Notice::CameraEncoderFallback, 1),
+                    (Notice::TrackRecovered(Source::Camera), 1),
+                ]
+            );
+        });
+    });
+}
+
+#[test]
+fn decoder_rejection_notice_stays_with_its_own_outage() {
+    thread::scope(|scope| {
+        with_test_coordinator(scope, |coordinator, source, _, _, _| {
+            queue_camera_transition(&source, 1, 100, EXIT, false);
+            coordinator.poll_media();
+            assert!(camera_notices(coordinator).is_empty());
+            queue_camera_transition(&source, 2, 200, EXIT, true);
+            queue_camera_transition(&source, 3, 300, EventKind::Recovered, false);
+            queue_camera_transition(&source, 3, 400, EXIT, false);
+            queue_camera_transition(&source, 4, 500, EventKind::Recovered, false);
+            coordinator.poll_media();
+            assert_eq!(camera_notices(coordinator), CAMERA_PAIR);
+
+            // The public event coalescer would merge these two outages.
+            queue_camera_transition(&source, 4, 600, EXIT, true);
+            queue_camera_transition(&source, 5, 700, EXIT, false);
+            queue_camera_transition(&source, 6, 800, EventKind::Recovered, false);
+            queue_camera_transition(&source, 6, 900, EXIT, false);
+            queue_camera_transition(&source, 7, 1000, EventKind::Recovered, false);
+            coordinator.poll_media();
+            assert_eq!(
+                camera_notices(coordinator),
+                [(CAMERA_PROCESS_EXIT, 2), CAMERA_PAIR[1]]
+            );
+        });
+    });
+}
+
+#[test]
+fn camera_notice_overflow_preserves_outage_until_recovery_is_dropped() {
+    thread::scope(|scope| {
+        for drop_recovery in [false, true] {
+            with_test_coordinator(scope, |coordinator, source, _, _, _| {
+                queue_camera_transition(&source, 1, 100, EXIT, true);
+                coordinator.poll_media();
+                assert_eq!(camera_notices(coordinator), CAMERA_PAIR[..1]);
+
+                queue_camera_transition(&source, 2, 200, EXIT, false);
+                queue_camera_transition(&source, 3, 300, EventKind::Recovered, false);
+                // Fill the 64-slot queue with brief outages. The retry is
+                // evicted first, followed by its recovery if one more arrives.
+                for generation in 3..35 {
+                    let at = 300 + generation * 10;
+                    queue_camera_transition(&source, generation, at, EXIT, false);
+                    if generation < 34 || drop_recovery {
+                        queue_camera_transition(
+                            &source,
+                            generation + 1,
+                            at + 1,
+                            EventKind::Recovered,
+                            false,
+                        );
+                    }
+                }
+
+                coordinator.poll_media();
+                coordinator.poll_media();
+                let expected = if drop_recovery {
+                    &CAMERA_PAIR[..0]
+                } else {
+                    &CAMERA_PAIR[1..]
+                };
+                assert_eq!(camera_notices(coordinator), expected);
+            });
+        }
+    });
+}
+
+#[test]
+fn idle_camera_notice_waits_for_recovery_beyond_batch_boundary() {
+    thread::scope(|scope| {
+        with_test_coordinator(scope, |coordinator, source, _, _, _| {
+            let last_retry = MEDIA_BATCH as u64 / 2;
+            // Leave 31 quiet transitions ahead of the target outage.
+            queue_camera_transition(&source, 1, 0, EventKind::Recovered, false);
+            for generation in 1..last_retry {
+                queue_camera_transition(&source, generation, generation, EXIT, false);
+                queue_camera_transition(
+                    &source,
+                    generation + 1,
+                    generation,
+                    EventKind::Recovered,
+                    false,
+                );
+            }
+            queue_camera_transition(&source, last_retry, 100, EXIT, false);
+            queue_camera_transition(&source, last_retry + 1, 3099, EventKind::Recovered, false);
+            source.state.lock().unwrap().time = Duration::from_secs(4);
+            coordinator.poll_media();
+            assert!(camera_notices(coordinator).is_empty());
+            coordinator.poll_media();
+            assert!(camera_notices(coordinator).is_empty());
+        });
+    });
+}
+
+#[test]
+fn camera_exhaustion_takes_precedence_over_idle_notice_deadline() {
+    thread::scope(|scope| {
+        with_test_coordinator(scope, |coordinator, source, _, _, _| {
+            queue_camera_transition(&source, 1, 100, EXIT, false);
+            coordinator.poll_media();
+            assert!(camera_notices(coordinator).is_empty());
+            queue_camera_transition(&source, 2, 3200, EXIT, false);
+            queue_camera_transition(&source, 2, 3200, EventKind::RetryExhausted, false);
+            coordinator.poll_media();
+            assert_eq!(
+                camera_notices(coordinator),
+                [(Notice::MediaFailed(MediaFailure::SourceLost), 1)]
+            );
+        });
+    });
 }
 
 #[test]
@@ -1889,8 +2192,8 @@ impl SourceSession for GeneratedSource {
         self.detector.first_video_ready_at()
     }
 
-    fn take_event(&self) -> Option<CaptureEvent> {
-        self.capture.take_event()
+    fn observe_media(&self, limit: usize) -> MediaObservation {
+        self.capture.observe_media(limit)
     }
 
     fn take_gray(&self) -> Option<GraySample> {
@@ -4550,14 +4853,19 @@ mod telegram {
             next_text(&mut adapter).text,
             "⚠️ <b>Camera unavailable</b>\nA video timestamp was rejected."
         );
-        source.state.lock().unwrap().events.push_back(CaptureEvent {
-            source: Source::Camera,
-            generation: 1,
-            at: Duration::from_millis(200),
-            kind: EventKind::Discontinuity(Gap::TimestampReset),
-            occurrences: 1,
-            accompanies_camera_loss: true,
-        });
+        {
+            let mut state = source.state.lock().unwrap();
+            let companion = CaptureEvent {
+                source: Source::Camera,
+                generation: 1,
+                at: Duration::from_millis(200),
+                kind: EventKind::Discontinuity(Gap::TimestampReset),
+                occurrences: 1,
+                accompanies_camera_loss: true,
+            };
+            state.events.push_back(companion);
+            state.camera_notices.observe(companion, false);
+        }
         source.event(
             Source::Camera,
             track(TrackState::Running, 2),
@@ -4578,34 +4886,43 @@ mod telegram {
                         (EventKind::Lost(SourceFailure::TimestampReset), false),
                         (EventKind::Discontinuity(Gap::TimestampReset), true),
                     ] {
-                        CaptureEvent {
+                        let event = CaptureEvent {
                             source: Source::Camera,
                             generation,
                             at: Duration::from_millis(generation * 100),
                             kind,
                             occurrences: 1,
                             accompanies_camera_loss,
-                        }
-                        .enqueue(&mut state.events);
+                        };
+                        event.enqueue(&mut state.events);
+                        state.camera_notices.observe(event, false);
                     }
                 }
                 if standalone {
-                    CaptureEvent {
+                    let event = CaptureEvent {
                         source: Source::Camera,
                         generation: start,
                         at: Duration::from_millis(start * 100 + 1),
                         kind: EventKind::Discontinuity(Gap::TimestampReset),
                         occurrences: 1,
                         accompanies_camera_loss: false,
-                    }
-                    .enqueue(&mut state.events);
+                    };
+                    event.enqueue(&mut state.events);
+                    state.camera_notices.observe(event, false);
                 }
+                let generation = start + pairs;
+                state.tracks.camera = track(TrackState::Running, generation);
+                let event = CaptureEvent {
+                    source: Source::Camera,
+                    generation,
+                    at: Duration::from_millis(generation * 100),
+                    kind: EventKind::Recovered,
+                    occurrences: 1,
+                    accompanies_camera_loss: false,
+                };
+                event.enqueue(&mut state.events);
+                state.camera_notices.observe(event, false);
             }
-            source.event(
-                Source::Camera,
-                track(TrackState::Running, start + pairs),
-                EventKind::Recovered,
-            );
             assert_eq!(
                 next_text(&mut adapter).text,
                 if pairs > 1 {

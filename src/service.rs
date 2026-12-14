@@ -48,8 +48,8 @@ use std::{
 
 use crate::{
     camera::{
-        Capture, CaptureError, CaptureStatus, EventKind, Gap, LeaseDrain, MediaLease, Source,
-        SourceFailure, TrackState, TrackStatus,
+        CameraNoticeEvent, Capture, CaptureError, CaptureStatus, EventKind, Gap, LeaseDrain,
+        MediaLease, Source, SourceFailure, TrackState, TrackStatus,
     },
     config::Settings,
     delivery::DeliveryHandle,
@@ -75,6 +75,7 @@ use workers::{
 const INGRESS: usize = 16;
 const REPLIES: usize = 32;
 const MEDIA_BATCH: usize = 32;
+const IDLE_CAMERA_NOTICE_GRACE: Duration = Duration::from_secs(3);
 pub(crate) const POLL: Duration = Duration::from_millis(5);
 const IDLE_POLL: Duration = Duration::from_millis(50);
 const WORKER_RETRY: Duration = Duration::from_millis(100);
@@ -1345,6 +1346,67 @@ enum RecorderCapacity {
     Requalify,
 }
 
+const CAMERA_PROCESS_EXIT: Notice = Notice::TrackFailed(Source::Camera, SourceFailure::ProcessExit);
+
+#[derive(Clone, Copy)]
+enum CameraOutage {
+    Deferred(Duration),
+    Reported,
+}
+
+impl CameraOutage {
+    fn observe(
+        outage: &mut Option<Self>,
+        observation: CameraNoticeEvent,
+        recording: RecordingStatus,
+        signals: &Signals,
+    ) {
+        let CameraNoticeEvent {
+            event,
+            decoder_rejected,
+        } = observation;
+        match event.kind {
+            EventKind::Lost(SourceFailure::ProcessExit) if !decoder_rejected => {
+                if outage.is_none() {
+                    *outage = Some(if recording == RecordingStatus::Idle {
+                        Self::Deferred(event.at)
+                    } else {
+                        signals.notify(CAMERA_PROCESS_EXIT, 1);
+                        Self::Reported
+                    });
+                }
+            }
+            EventKind::Lost(failure) => {
+                signals.notify(
+                    Notice::TrackFailed(Source::Camera, failure),
+                    event.occurrences,
+                );
+                *outage = Some(Self::Reported);
+            }
+            EventKind::Recovered => {
+                match outage.take() {
+                    Some(Self::Deferred(at))
+                        if recording != RecordingStatus::Idle
+                            || event.at.saturating_sub(at) >= IDLE_CAMERA_NOTICE_GRACE =>
+                    {
+                        signals.notify(CAMERA_PROCESS_EXIT, 1);
+                    }
+                    Some(Self::Reported) => {}
+                    _ => return,
+                }
+                signals.notify(Notice::TrackRecovered(Source::Camera), event.occurrences);
+            }
+            EventKind::Discontinuity(Gap::TimestampReset) => {
+                signals.notify(Notice::CameraTimestampRejected, event.occurrences);
+            }
+            EventKind::EncoderFallback(_) => {
+                signals.notify(Notice::CameraEncoderFallback, event.occurrences);
+            }
+            _ => unreachable!("unexpected camera notice observation"),
+        }
+    }
+}
+
 struct MediaSession {
     id: SessionId,
     cancel_open: Arc<AtomicBool>,
@@ -1353,8 +1415,7 @@ struct MediaSession {
     retry_stop: Option<Instant>,
     detector: Detector,
     tracks: Option<CaptureStatus>,
-    camera_loss_observed: bool,
-    camera_timestamp_loss: Option<(u64, Duration)>,
+    camera_outage: Option<CameraOutage>,
     calibration: Option<Duration>,
     ready: bool,
     observed_generation: Option<u64>,
@@ -1724,8 +1785,7 @@ impl Coordinator<'_> {
                     detector: Detector::new(self.settings.detector_config())
                         .expect("validated detector settings"),
                     tracks: None,
-                    camera_loss_observed: false,
-                    camera_timestamp_loss: None,
+                    camera_outage: None,
                     calibration: None,
                     ready: false,
                     observed_generation: None,
@@ -1829,6 +1889,7 @@ impl Coordinator<'_> {
         // The production acquisition worker observes this flag as well.
         // Set it on teardown even if recording is already sealing.
         media.cancel_open.store(true, Ordering::Release);
+        media.camera_outage = None;
         media.trigger = None;
         media.capacity.clear();
         media.pending_unit = None;
@@ -2233,36 +2294,48 @@ impl Coordinator<'_> {
             return;
         }
         let Some(source) = &media.source else { return };
-        for _ in 0..MEDIA_BATCH {
-            let Some(event) = source.take_event() else {
-                break;
-            };
+        let observation = source.observe_media(MEDIA_BATCH);
+        for event in &observation.events {
+            if let (Source::Camera, EventKind::Lost(_)) = (event.source, event.kind) {
+                media.selection.camera_lost(event.generation, event.at);
+            }
+        }
+
+        if observation.camera_recovery_dropped {
+            media.camera_outage = None;
+        }
+        for event in observation.camera_notices {
+            CameraOutage::observe(
+                &mut media.camera_outage,
+                event,
+                self.recording,
+                self.signals,
+            );
+        }
+        // A recovery already queued may close the outage within grace. A
+        // terminal session uses the lifecycle failure path below.
+        if !observation.camera_notices_pending
+            && !matches!(
+                observation.camera_state,
+                TrackState::Exhausted | TrackState::Stopped
+            )
+            && let Some(CameraOutage::Deferred(at)) = media.camera_outage
+            && (self.recording != RecordingStatus::Idle
+                || observation.elapsed.saturating_sub(at) >= IDLE_CAMERA_NOTICE_GRACE)
+        {
+            self.signals.notify(CAMERA_PROCESS_EXIT, 1);
+            media.camera_outage = Some(CameraOutage::Reported);
+        }
+
+        for event in observation.events {
             let notice = match (event.source, event.kind) {
-                (Source::Camera, EventKind::Lost(failure)) => {
-                    media.selection.camera_lost(event.generation, event.at);
-                    media.camera_loss_observed = true;
-                    media.camera_timestamp_loss = (failure == SourceFailure::TimestampReset)
-                        .then_some((event.generation, event.at));
-                    Notice::TrackFailed(Source::Camera, failure)
-                }
-                (Source::Camera, EventKind::Discontinuity(Gap::TimestampReset)) => {
-                    // Capture queues the loss first. The companion may arrive in the next batch.
-                    if event.accompanies_camera_loss
-                        && media.camera_timestamp_loss == Some((event.generation, event.at))
-                    {
-                        media.camera_timestamp_loss = None;
-                        continue;
-                    }
-                    Notice::CameraTimestampRejected
-                }
-                (Source::Camera, EventKind::Recovered) => {
-                    media.camera_timestamp_loss = None;
-                    if !std::mem::take(&mut media.camera_loss_observed) {
-                        continue;
-                    }
-                    Notice::TrackRecovered(Source::Camera)
-                }
-                (Source::Camera, EventKind::EncoderFallback(_)) => Notice::CameraEncoderFallback,
+                (
+                    Source::Camera,
+                    EventKind::Lost(_)
+                    | EventKind::Recovered
+                    | EventKind::EncoderFallback(_)
+                    | EventKind::Discontinuity(Gap::TimestampReset),
+                ) => continue,
                 (
                     source,
                     EventKind::Lost(failure)

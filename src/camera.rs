@@ -265,6 +265,89 @@ impl CaptureEvent {
     }
 }
 
+/// Ordered camera transitions for service notice selection.
+#[derive(Clone, Copy)]
+pub(crate) struct CameraNoticeEvent {
+    pub(crate) event: CaptureEvent,
+    pub(crate) decoder_rejected: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct CameraNoticeQueue {
+    events: VecDeque<CameraNoticeEvent>,
+    dropped_recovery: bool,
+}
+
+pub(crate) struct MediaObservation {
+    pub(crate) events: Vec<CaptureEvent>,
+    pub(crate) camera_notices: Vec<CameraNoticeEvent>,
+    pub(crate) camera_notices_pending: bool,
+    pub(crate) camera_recovery_dropped: bool,
+    pub(crate) camera_state: TrackState,
+    pub(crate) elapsed: Duration,
+}
+
+impl CameraNoticeQueue {
+    pub(crate) fn observe(&mut self, mut event: CaptureEvent, mut decoder_rejected: bool) {
+        const LIMIT: usize = 64;
+        // The loss already reports its companion timestamp rejection.
+        if event.source != Source::Camera || event.accompanies_camera_loss {
+            return;
+        }
+        match event.kind {
+            EventKind::Lost(_) | EventKind::Discontinuity(Gap::TimestampReset) => {
+                // A recovery closes the outage even if the public queue has
+                // coalesced it with a later recovery.
+                if let Some(index) = self
+                    .events
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take_while(|(_, old)| old.event.kind != EventKind::Recovered)
+                    .find_map(|(index, old)| (old.event.kind == event.kind).then_some(index))
+                {
+                    let old = self.events.remove(index).unwrap();
+                    if event.kind == EventKind::Lost(SourceFailure::ProcessExit) {
+                        event.at = old.event.at;
+                    }
+                    event.occurrences = event.occurrences.saturating_add(old.event.occurrences);
+                    decoder_rejected |= old.decoder_rejected;
+                }
+            }
+            EventKind::Recovered | EventKind::EncoderFallback(_) => {}
+            _ => return,
+        }
+        if self.events.len() == LIMIT {
+            let dropped = self.events.pop_front().unwrap();
+            self.dropped_recovery |= dropped.event.kind == EventKind::Recovered;
+        }
+        self.events.push_back(CameraNoticeEvent {
+            event,
+            decoder_rejected,
+        });
+    }
+
+    pub(crate) fn drain(
+        &mut self,
+        events: &mut VecDeque<CaptureEvent>,
+        limit: usize,
+        camera_state: TrackState,
+        elapsed: Duration,
+    ) -> MediaObservation {
+        MediaObservation {
+            events: events.drain(..limit.min(events.len())).collect(),
+            camera_notices: self.events.drain(..limit.min(self.events.len())).collect(),
+            camera_notices_pending: self
+                .events
+                .iter()
+                .any(|entry| matches!(entry.event.kind, EventKind::Lost(_) | EventKind::Recovered)),
+            camera_recovery_dropped: std::mem::take(&mut self.dropped_recovery),
+            camera_state,
+            elapsed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
     pub generation: u64,
@@ -975,6 +1058,18 @@ impl CaptureSession {
         self.shared.lock().events.pop_front()
     }
 
+    pub(crate) fn observe_media(&self, limit: usize) -> MediaObservation {
+        let mut state = self.shared.lock();
+        let camera_state = state.tracks[Source::Camera.index()].state;
+        let elapsed = self.elapsed();
+        let State {
+            events,
+            camera_notices,
+            ..
+        } = &mut *state;
+        camera_notices.drain(events, limit, camera_state, elapsed)
+    }
+
     pub(crate) fn take_events(&self) -> VecDeque<CaptureEvent> {
         std::mem::take(&mut self.shared.lock().events)
     }
@@ -1149,6 +1244,7 @@ struct State {
     encoder: VideoEncoder,
     video_path: Option<VideoPath>,
     events: VecDeque<CaptureEvent>,
+    camera_notices: CameraNoticeQueue,
     gray: Option<GraySample>,
     last_gray: Option<Duration>,
     queue: VecDeque<(Source, u64)>,
@@ -1182,6 +1278,7 @@ impl State {
             encoder,
             video_path: None,
             events: VecDeque::new(),
+            camera_notices: CameraNoticeQueue::default(),
             gray: None,
             last_gray: None,
             queue: VecDeque::new(),
@@ -1193,15 +1290,22 @@ impl State {
     }
 
     fn event(&mut self, source: Source, at: Duration, kind: EventKind) {
-        self.queue_event(source, at, kind, false);
+        self.queue_event(source, at, kind, false, false);
     }
 
-    fn source_failed(&mut self, source: Source, at: Duration, failure: SourceFailure) {
+    fn source_failed(&mut self, source: Source, at: Duration, cause: AttemptFailure) {
+        let failure = cause.public_class();
         let kind = match source {
             Source::Camera => EventKind::Lost(failure),
             Source::Microphone => EventKind::AudioDegraded(failure),
         };
-        self.event(source, at, kind);
+        self.queue_event(
+            source,
+            at,
+            kind,
+            false,
+            cause == AttemptFailure::DecodeRejected,
+        );
         let reset = failure == SourceFailure::TimestampReset;
         self.queue_event(
             source,
@@ -1212,6 +1316,7 @@ impl State {
                 Gap::SourceInterrupted
             }),
             reset && source == Source::Camera,
+            false,
         );
     }
 
@@ -1221,20 +1326,22 @@ impl State {
         at: Duration,
         kind: EventKind,
         accompanies_camera_loss: bool,
+        decoder_rejected: bool,
     ) {
         let track = &mut self.tracks[source.index()];
         if matches!(kind, EventKind::Discontinuity(_)) {
             track.discontinuities = track.discontinuities.saturating_add(1);
         }
-        CaptureEvent {
+        let event = CaptureEvent {
             source,
             generation: track.generation,
             at,
             kind,
             occurrences: 1,
             accompanies_camera_loss,
-        }
-        .enqueue(&mut self.events);
+        };
+        event.enqueue(&mut self.events);
+        self.camera_notices.observe(event, decoder_rejected);
     }
 }
 
@@ -1724,7 +1831,7 @@ impl Worker {
                 } else {
                     TrackState::Reopening
                 };
-                state.source_failed(source, at, failure);
+                state.source_failed(source, at, cause);
                 if source == Source::Camera {
                     state.gray = None;
                     state.video_path = None;

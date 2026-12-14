@@ -51,6 +51,18 @@ Acceptance exercises retry identity and cleanup, including stalled transfer
 expiry and disarm when the desired state is already disarmed.
 [Manual capture bounds](../ARCHITECTURE.md#manual-capture)
 
+## Approved camera interruption notices
+
+For §2 and §4.5, defer an unclassified camera process exit during idle
+surveillance for three seconds from the first loss in the outage. A recovery
+strictly inside that window suppresses the warning and recovery pair. At the
+deadline, a persistent outage becomes reportable, with a paired notice when
+capture recovers. Report classified failures, including VA-API decoder
+rejection, and interruptions with plausible recording impact immediately.
+If retry exhaustion is observed while a warning is deferred, report failure
+and subsequent recovery through the service lifecycle.
+[Operations guidance](../OPERATIONS.md#run-restart-and-restore)
+
 ## Configuration interpretations
 
 - For §6 and §9, require explicit verified actor/route pairs and a separate
