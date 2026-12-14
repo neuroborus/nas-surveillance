@@ -353,6 +353,24 @@ checks configuration, token and role access read-only without opening
 SQLite. Exit status is 0 for success or clean signal shutdown, 1 for
 operational failure and 2 for usage. Diagnose failures with redacted logs.
 
+The supervisor queues one best-effort local log line per failed camera
+capture attempt with its cause, public failure class, selected video path
+when available, generation, one-based attempt number in the retry sequence
+and whether video reached readiness. For process failures, the cause
+distinguishes a child exit code or signal, a child wait error with errno
+when available, and a classified VA-API decoder rejection. The line
+contains fixed labels and typed values,
+with no child stderr, paths, command arguments or credentials. These fields
+identify the failure observed by the supervisor and the state of that attempt.
+If log output stalls, new lines can be dropped when the queue fills so
+capture cleanup and reopen can proceed.
+
+In the observed incidents, each of the two camera warning and recovery
+pairs appeared one second apart in chat. Both pairs fell outside the
+exported recording coverage. No inspected file had a video timestamp
+interval over 75 ms. The interruption duration, recording impact during
+those intervals and cause remain undetermined.
+
 Observe fresh disarmed startup, restored intent on restart, bounded
 camera reopen and degraded video-only operation on microphone loss.
 Verify device and worker release on disarm or graceful stop. Investigate

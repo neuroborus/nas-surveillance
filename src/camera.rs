@@ -7,11 +7,11 @@ use std::{
     io::{self, BufReader, Write},
     mem::MaybeUninit,
     os::{
-        fd::{AsRawFd, FromRawFd, RawFd},
+        fd::{AsFd, AsRawFd, FromRawFd, RawFd},
         unix::{
             fs::{FileExt, MetadataExt, OpenOptionsExt},
             net::UnixStream,
-            process::CommandExt,
+            process::{CommandExt, ExitStatusExt},
         },
     },
     path::{Path, PathBuf},
@@ -19,6 +19,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1619,12 +1620,60 @@ struct Worker {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttemptFailure {
     Source(SourceFailure),
+    ChildExit {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    WaitError {
+        errno: Option<i32>,
+    },
     DecodeRejected,
+}
+
+impl AttemptFailure {
+    fn public_class(self) -> SourceFailure {
+        match self {
+            Self::Source(failure) => failure,
+            Self::ChildExit { .. } | Self::WaitError { .. } | Self::DecodeRejected => {
+                SourceFailure::ProcessExit
+            }
+        }
+    }
+
+    fn wait_error(error: io::Error) -> Self {
+        Self::WaitError {
+            errno: error.raw_os_error(),
+        }
+    }
 }
 
 impl From<SourceFailure> for AttemptFailure {
     fn from(failure: SourceFailure) -> Self {
         Self::Source(failure)
+    }
+}
+
+fn log_capture_failure(line: String) {
+    static LOG: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
+    let sender = LOG.get_or_init(|| {
+        let (sender, lines) = sync_channel::<String>(16);
+        thread::Builder::new()
+            .name("camera-diagnostics".into())
+            .spawn(move || {
+                for line in lines {
+                    // Bypass Rust's stderr lock so a stalled write cannot
+                    // hold up other workers that need to log during shutdown.
+                    if let Ok(stderr) = io::stderr().as_fd().try_clone_to_owned() {
+                        let _ = File::from(stderr).write_all(line.as_bytes());
+                    }
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    if let Some(sender) = sender {
+        // A stalled log sink must not hold up child cleanup or capture reopen.
+        let _ = sender.try_send(line);
     }
 }
 
@@ -1650,16 +1699,18 @@ impl Worker {
             }
             let mut attempt = Attempt::new(&self, generation, reopen);
             let mut child = None;
-            let outcome = attempt.capture(&mut child);
-            let failure = match outcome {
-                Ok(()) => SourceFailure::EndOfInput,
-                Err(AttemptFailure::Source(failure)) => failure,
-                Err(AttemptFailure::DecodeRejected) => SourceFailure::ProcessExit,
-            };
+            let cause = attempt
+                .capture(&mut child)
+                .err()
+                .unwrap_or(SourceFailure::EndOfInput.into());
+            let failure = cause.public_class();
             if self.cancelled() {
                 return;
             }
-            if attempt.ready {
+            let video_path = attempt.video_path;
+            let ready = attempt.ready;
+            let attempt_number = reopen + 1;
+            if ready {
                 ever_ready = true;
                 reopen = 0;
             }
@@ -1688,7 +1739,7 @@ impl Worker {
                     }
                     state.event(source, at, EventKind::RetryExhausted);
                 } else if let TrackConfig::Video(config) = &mut self.config {
-                    if outcome == Err(AttemptFailure::DecodeRejected) {
+                    if cause == AttemptFailure::DecodeRejected {
                         config.cpu_decode_only = true;
                     } else if config.fallback
                         && config.encoder == VideoEncoder::Vaapi
@@ -1702,6 +1753,13 @@ impl Worker {
                         state.event(source, at, EventKind::EncoderFallback(failure));
                     }
                 }
+            }
+            if source == Source::Camera {
+                log_capture_failure(format!(
+                    "camera capture failed: cause={cause:?} class={failure:?} \
+                     video_path={video_path:?} generation={generation} attempt={attempt_number} \
+                     ready={ready}\n"
+                ));
             }
             if exhausted {
                 return;
@@ -1913,7 +1971,7 @@ impl<'a> Attempt<'a> {
                 self.update_ready();
             }
             if pipes.finished()
-                && let Some(status) = child.0.try_wait().map_err(|_| SourceFailure::ProcessExit)?
+                && let Some(status) = child.0.try_wait().map_err(AttemptFailure::wait_error)?
             {
                 if !status.success()
                     && let Some(failure) = pipes.failure
@@ -1924,7 +1982,10 @@ impl<'a> Attempt<'a> {
                     return Err(SourceFailure::InvalidOutput.into());
                 }
                 if !status.success() {
-                    return Err(SourceFailure::ProcessExit.into());
+                    return Err(AttemptFailure::ChildExit {
+                        code: status.code(),
+                        signal: status.signal(),
+                    });
                 }
                 if self.injected_encoder_failure {
                     return Err(SourceFailure::EncoderFailed.into());
@@ -3261,6 +3322,7 @@ pub(crate) mod tests {
                 "printf '%s\\n' \"$1\" >&2\nsleep 0.05\nprintf '%s\\n' \"$2\" >&2\nexec sleep 3"
                     .to_owned()
             }
+            (3, _) => "kill -TERM $$".to_owned(),
             _ => "exit 1".to_owned(),
         };
         command.args(["-c", &script, "decode-fixture", DECODE_REJECTION, tail]);
@@ -4032,11 +4094,42 @@ pub(crate) mod tests {
         assert_eq!(worker.shared.lock().tracks[0].state, TrackState::Running);
 
         let mut child = None;
-        assert_eq!(
-            attempt.capture(&mut child),
-            Err(AttemptFailure::DecodeRejected)
-        );
+        let failure = attempt.capture(&mut child).unwrap_err();
+        assert_eq!(failure, AttemptFailure::DecodeRejected);
+        assert_eq!(failure.public_class(), SourceFailure::ProcessExit);
         assert!(child.as_mut().unwrap().0.try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn terminal_child_status_preserves_exit_code_and_signal() {
+        let mut worker = fixture_worker();
+        let (send, _receive) = mpsc::channel();
+        worker.timing_fixture = Some(TimingFixture::Decode {
+            tail: "",
+            gray_fault: GrayFault::Absent,
+            launches: send,
+        });
+        for (generation, code, signal) in [(2, Some(1), None), (3, None, Some(libc::SIGTERM))] {
+            let mut attempt = Attempt::new(&worker, generation, 0);
+            let failure = attempt.capture(&mut None).unwrap_err();
+            assert_eq!(failure, AttemptFailure::ChildExit { code, signal });
+            assert_eq!(failure.public_class(), SourceFailure::ProcessExit);
+        }
+    }
+
+    #[test]
+    fn child_wait_failure_preserves_optional_errno() {
+        for (error, errno) in [
+            (
+                io::Error::from_raw_os_error(libc::ECHILD),
+                Some(libc::ECHILD),
+            ),
+            (io::Error::other("synthetic wait failure"), None),
+        ] {
+            let failure = AttemptFailure::wait_error(error);
+            assert_eq!(failure, AttemptFailure::WaitError { errno });
+            assert_eq!(failure.public_class(), SourceFailure::ProcessExit);
+        }
     }
 
     #[test]
