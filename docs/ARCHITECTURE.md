@@ -149,11 +149,10 @@ and publication counters. Verified ready media supplies the last event.
 
 Initialization ends when video is running and the detector accepts a
 current-generation grayscale seed. Calibration runs from the first recorded
-video-ready transition to seed acceptance, including coordinator delay and
-any reopen. The camera startup timeout bounds calibration. On timeout, the
-orchestrator waits for release before retrying. Capture supervises later
-reopens and reports terminal camera loss. Microphone exhaustion leaves video
-operational.
+video-ready transition to seed acceptance, including coordinator delay and any
+reopen. The camera startup timeout bounds calibration. On timeout, the orchestrator
+waits for release before retrying. Capture supervises later reopens and reports
+terminal camera loss. Microphone exhaustion leaves video operational.
 
 A full recorder handoff reports retryable pressure and retains the head lease.
 Manual collection can still use new leases. Its bounded recorder backlog
@@ -173,11 +172,12 @@ deadline. In-flight users keep their scratch charge until they exit.
 Replacement waits for source stop, scratch reclaim and recorder release.
 [Quiescence fixtures](TESTING.md#behavioral-coverage)
 
-Pressure defers one admission within the armed session. Reports match the
-recording attempt, camera generation and detector activation. A valid frame
-after reopen can requalify capture without a new detector activation.
-Retried admission waits for confirmation. Stabilization saves its stop
-before acknowledging capture closure. The staging worker seals asynchronously.
+Pressure defers one admission within the armed session. Reports match the attempt,
+camera generation and detector activation. A valid frame after reopen can requalify
+capture without a new activation. Retried admission waits for confirmation.
+Stabilization saves its stop before acknowledging capture closure. The staging worker
+seals asynchronously. Commands and media set the recorder worker's own wake signal, and
+its 5 ms tick remains the deadline for flags, retries and seal readiness.
 
 The coordinator can bind an opened `MediaStorage` to intent, history, recording
 and publication. A row-backed slot charges writing and waiting parts against

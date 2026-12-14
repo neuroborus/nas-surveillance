@@ -1,8 +1,9 @@
 use std::{
+    cell::Cell,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -29,6 +30,74 @@ use super::{
 pub(super) struct Worker<Q, R> {
     commands: SyncSender<Q>,
     reports: Receiver<R>,
+    // A worker that also waits on media sleeps on this signal between
+    // commands, so each command wakes it.
+    waker: Option<Arc<Wake>>,
+}
+
+/// A wakeup owned by one worker. Unlike the thread park token, blocking
+/// calls made on the worker thread cannot consume it.
+#[derive(Default)]
+pub(super) struct Wake {
+    state: Mutex<WakeState>,
+    signal: Condvar,
+}
+
+#[derive(Default)]
+struct WakeState {
+    ready: bool,
+    waiting: bool,
+    // Fixtures stop a worker without relying on the notification under test.
+    #[cfg(test)]
+    interrupted: bool,
+}
+
+impl WakeState {
+    fn interrupted(&self) -> bool {
+        #[cfg(test)]
+        return self.interrupted;
+        #[cfg(not(test))]
+        false
+    }
+}
+
+impl Wake {
+    pub(super) fn notify(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ready = true;
+        self.signal.notify_one();
+    }
+
+    /// Wait until notified or until the tick elapses, then clear the wakeup.
+    fn wait(&self, tick: Duration) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiting = true;
+        let (mut state, _) = self
+            .signal
+            .wait_timeout_while(state, tick, |state| !state.ready && !state.interrupted())
+            .unwrap_or_else(PoisonError::into_inner);
+        state.ready = false;
+        state.waiting = false;
+    }
+
+    /// End every current and later wait.
+    #[cfg(test)]
+    pub(super) fn interrupt(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .interrupted = true;
+        self.signal.notify_all();
+    }
+
+    /// The worker is blocked in its wait with no wakeup pending.
+    #[cfg(test)]
+    pub(super) fn idle(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiting && !state.ready
+    }
 }
 
 pub(super) struct Port<Q, R> {
@@ -47,7 +116,11 @@ pub(super) fn worker_with_capacity<Q, R>(
     let (commands, requests) = mpsc::sync_channel(capacity);
     let (replies, reports) = mpsc::sync_channel(reports);
     (
-        Worker { commands, reports },
+        Worker {
+            commands,
+            reports,
+            waker: None,
+        },
         Port {
             commands: requests,
             reports: replies,
@@ -61,6 +134,18 @@ impl<Q, R> Worker<Q, R> {
             self.commands.try_send(command).is_ok(),
             "reserved worker command slot"
         );
+        self.wake();
+    }
+
+    pub(super) fn wake_on_send(&mut self, wake: Arc<Wake>) {
+        self.waker = Some(wake);
+    }
+
+    /// Wake a waiting worker after handing it work outside the command slot.
+    pub(super) fn wake(&self) {
+        if let Some(wake) = &self.waker {
+            wake.notify();
+        }
     }
 
     pub(super) fn receive(&self) -> Option<R> {
@@ -329,9 +414,60 @@ impl RecordingWrites {
 pub(super) fn record(
     port: Port<RecordOperation, RecordReport>,
     units: Receiver<(SessionId, MediaLease)>,
+    recorder: impl Recorder,
+    shutdown: &AtomicBool,
+    wake: &Wake,
+) {
+    record_with_tick(port, units, recorder, shutdown, wake, POLL);
+}
+
+/// Take one media batch. A full batch marks a backlog so the rest drains
+/// without waiting for a wakeup or the next tick.
+fn batch<'a>(
+    units: &'a Receiver<(SessionId, MediaLease)>,
+    backlog: &'a Cell<bool>,
+) -> impl Iterator<Item = (SessionId, MediaLease)> + 'a {
+    let mut taken = 0;
+    units.try_iter().take(MEDIA_BATCH).inspect(move |_| {
+        taken += 1;
+        if taken == MEDIA_BATCH {
+            backlog.set(true);
+        }
+    })
+}
+
+/// Commands keep priority. A media backlog drains next; otherwise commands
+/// and forwarded media wake the worker. The tick remains the existing
+/// deadline for cancellation flags, retry timers and seal readiness.
+fn next_command<Q>(
+    commands: &Receiver<Q>,
+    wake: &Wake,
+    backlog: &Cell<bool>,
+    tick: Duration,
+) -> Result<Q, RecvTimeoutError> {
+    let received = |result| match result {
+        Ok(command) => Some(Ok(command)),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Err(RecvTimeoutError::Disconnected)),
+    };
+    if let Some(command) = received(commands.try_recv()) {
+        return command;
+    }
+    if !backlog.take() {
+        wake.wait(tick);
+    }
+    received(commands.try_recv()).unwrap_or(Err(RecvTimeoutError::Timeout))
+}
+
+pub(super) fn record_with_tick(
+    port: Port<RecordOperation, RecordReport>,
+    units: Receiver<(SessionId, MediaLease)>,
     mut recorder: impl Recorder,
     shutdown: &AtomicBool,
+    wake: &Wake,
+    tick: Duration,
 ) {
+    let backlog = Cell::new(false);
     let mut active = None;
     let mut awaiting_retry = None;
     let mut capacity_wait = None;
@@ -344,7 +480,7 @@ pub(super) fn record(
         {
             break;
         }
-        let report = match port.commands.recv_timeout(POLL) {
+        let report = match next_command(&port.commands, wake, &backlog, tick) {
             Ok(RecordOperation::Begin(session, epoch, video_wait, selection)) => {
                 recorder.begin_session(session, epoch, video_wait, selection);
                 continue;
@@ -353,7 +489,7 @@ pub(super) fn record(
                 capacity_wait = None;
                 let stopping =
                     || shutdown.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire);
-                for (session, unit) in units.try_iter().take(MEDIA_BATCH) {
+                for (session, unit) in batch(&units, &backlog) {
                     if stopping() {
                         break;
                     }
@@ -421,7 +557,7 @@ pub(super) fn record(
                     {
                         break;
                     }
-                    thread::sleep(POLL);
+                    wake.wait(tick);
                 }
                 let result = recorder.finalize(id);
                 if let Some(mut recording) = active.take()
@@ -455,7 +591,7 @@ pub(super) fn record(
             Err(RecvTimeoutError::Timeout) => {
                 if observe_units(
                     &mut recorder,
-                    units.try_iter().take(MEDIA_BATCH),
+                    batch(&units, &backlog),
                     active.as_mut(),
                     &port.reports,
                 )

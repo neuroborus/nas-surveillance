@@ -445,6 +445,8 @@ struct TestRecorder {
     observed_times: Option<mpsc::Sender<i64>>,
     writes: VecDeque<Result<RecorderInput, RecordingWriteError>>,
     active: bool,
+    // Model a blocking call that consumes the worker thread's park token.
+    takes_park_token: bool,
 }
 
 impl Recorder for TestRecorder {
@@ -457,6 +459,9 @@ impl Recorder for TestRecorder {
             assert_eq!(unit.read_at(0, &mut [0]).unwrap(), 1);
         }
         self.effects.add("unit");
+        if self.takes_park_token {
+            thread::park_timeout(Duration::ZERO);
+        }
         if let Some(times) = &self.observed_times {
             times.send(unit.info().timing.presentation_ns).unwrap();
         }
@@ -501,6 +506,9 @@ impl Recorder for TestRecorder {
         }
         if let Some(finish) = &self.finish_start {
             eventually(|| finish.load(Ordering::Acquire).then_some(()));
+        }
+        if self.takes_park_token {
+            thread::park_timeout(Duration::ZERO);
         }
         if self
             .capacity
@@ -1163,6 +1171,151 @@ fn recorder_pressure_does_not_consume_cancel_or_release_capacity() {
     assert_eq!(effects.count("stop"), 2);
     assert_eq!(effects.count("stopped"), 1);
     service.shutdown().unwrap();
+}
+
+#[test]
+fn recorder_worker_drains_media_queued_during_a_blocking_call_without_its_tick() {
+    let (mut core, Some(MediaEffect::Acquire(session))) =
+        Orchestrator::new(DesiredState::Armed, &[])
+    else {
+        panic!("expected acquisition");
+    };
+    core.complete_media(MediaCompletion::Acquisition(
+        session,
+        EffectOutcome::Succeeded,
+    ));
+    let Some(MediaEffect::StartRecording(id)) = core.start_recording() else {
+        panic!("expected recording");
+    };
+    let effects = Effects::default();
+    let (times, observed) = mpsc::channel();
+    let finish = Arc::new(AtomicBool::new(false));
+    let recorder = TestRecorder {
+        effects: effects.clone(),
+        observed_times: Some(times),
+        finish_start: Some(Arc::clone(&finish)),
+        takes_park_token: true,
+        ..TestRecorder::default()
+    };
+    let (worker, port) = workers::worker_with_capacity(2, 3);
+    // More than two bounded batches, queued with one wakeup during the start.
+    let leases = 2 * MEDIA_BATCH + 1;
+    let (units, ingress) = mpsc::sync_channel(leases);
+    // The tick never elapses during the test, so only wakeups make progress.
+    let tick = Duration::from_secs(3600);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(workers::Wake::default());
+    // Stops the worker on success or failure without the notification under
+    // test: it disconnects commands, releases the start gate, sets shutdown
+    // and interrupts the wait, then allows the fixture deadline for exit.
+    struct Running {
+        worker: Option<Worker<RecordOperation, RecordReport>>,
+        thread: Option<thread::JoinHandle<()>>,
+        wake: Arc<workers::Wake>,
+        gates: [Arc<AtomicBool>; 2],
+    }
+    impl Running {
+        fn worker(&self) -> &Worker<RecordOperation, RecordReport> {
+            self.worker.as_ref().unwrap()
+        }
+
+        fn stop(&mut self) -> bool {
+            self.worker.take();
+            self.gates
+                .iter()
+                .for_each(|gate| gate.store(true, Ordering::Release));
+            self.wake.interrupt();
+            let Some(thread) = self.thread.take() else {
+                return true;
+            };
+            let deadline = Instant::now() + WAIT;
+            while !thread.is_finished() && Instant::now() < deadline {
+                thread::sleep(POLL);
+            }
+            thread.is_finished() && thread.join().is_ok()
+        }
+    }
+    impl Drop for Running {
+        fn drop(&mut self) {
+            if !self.stop() {
+                eprintln!("recorder worker outlived the fixture deadline");
+            }
+        }
+    }
+    let recording = {
+        let (shutdown, wake) = (Arc::clone(&shutdown), Arc::clone(&wake));
+        thread::spawn(move || {
+            workers::record_with_tick(port, ingress, recorder, &shutdown, &wake, tick);
+        })
+    };
+    let mut worker = worker;
+    worker.wake_on_send(Arc::clone(&wake));
+    let mut running = Running {
+        worker: Some(worker),
+        thread: Some(recording),
+        wake: Arc::clone(&wake),
+        gates: [Arc::clone(&shutdown), Arc::clone(&finish)],
+    };
+    let attempt = RecordingAttempt {
+        id,
+        trigger: Trigger {
+            at: Duration::ZERO,
+            generation: 1,
+        },
+        retry: false,
+        parent: None,
+    };
+    // Each send and media wake reaches a worker that is already waiting with
+    // no wakeup pending, so an earlier signal cannot stand in for it.
+    eventually(|| wake.idle().then_some(()));
+    running.worker().send(RecordOperation::Start(
+        attempt,
+        Arc::new(AtomicBool::new(false)),
+    ));
+    // The start consumed the command wakeup. Queue media and wake while it is
+    // blocked; it then consumes the thread's park token before returning.
+    effects.wait("record");
+    let expected = (0..leases)
+        .map(|index| Duration::from_millis(index as u64))
+        .collect::<Vec<_>>();
+    for &at in &expected {
+        units
+            .try_send((session, MediaLease::history_fixture(at)))
+            .unwrap();
+    }
+    running.worker().wake();
+    finish.store(true, Ordering::Release);
+    let mut reports = Vec::new();
+    let mut seen = Vec::new();
+    eventually(|| {
+        reports.extend(running.worker().receive());
+        seen.extend(observed.try_iter());
+        (seen.len() == leases && reports.len() == 2).then_some(())
+    });
+    assert!(matches!(
+        reports[..],
+        [
+            RecordReport::Started(started, EffectOutcome::Succeeded),
+            RecordReport::WriteConfirmed(written),
+        ] if started == attempt && written == id
+    ));
+    let expected = expected
+        .iter()
+        .map(|at| i64::try_from(at.as_nanos()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(seen, expected);
+
+    eventually(|| wake.idle().then_some(()));
+    running.worker().send(RecordOperation::Release(session));
+    assert!(matches!(
+        eventually(|| running.worker().receive()),
+        RecordReport::Released(released) if released == session
+    ));
+    assert_eq!(effects.count("release"), 1);
+    assert!(
+        running.stop(),
+        "recorder worker exceeded the fixture deadline"
+    );
 }
 
 #[test]

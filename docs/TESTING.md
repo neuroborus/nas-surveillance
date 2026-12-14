@@ -210,24 +210,24 @@ and paired timestamp losses split across polls or coalesced with separate
 rejections. Prior NAS exports showed video timestamp gaps of 1.867, 1.867 and 2.067 s. The physical cause remains unknown.
 Recording cases cover ingress, sealing, disarm/rearm, release and publication retries.
 
-Full ingress, reply and recorder handoff tests observed busy admission,
-coalesced pressure notices and timely cancellation and terminal reports.
-A stalled arm write left status and shutdown responsive. Its successful
-commit during shutdown restored armed intent on restart with zero
-acquisitions in the shutting-down instance. A queued open
-received after the shutdown signal skipped source startup. A rejected
-SQLite transaction left the desired state disarmed and allowed a later
-authorized arm to succeed. Additional cases exercised status and shutdown
-signaling during a stalled scratch read, lossless startup audio handoff,
-failure-recovery-failure notice order and immediate sealing after an active
-staging-capacity fault. Write health stayed failed through camera reacquisition,
-recorder restart, a repeated write failure and buffered input. The repeated
-failure produced a fresh notice after the first was drained. Recovery arrived
-after a confirmed write. A second recording started and sealed during a stalled
-publication handoff, stayed in the fake backlog, and reached publication after
-disarm. A focused capture unit test exercised revocation and
-scratch accounting during an in-flight read. Production composition,
-full-service recording and live delivery require later validation.
+Full ingress, reply and recorder handoff tests observed busy admission, coalesced pressure
+notices and timely cancellation and terminal reports. A stalled arm write left status and
+shutdown responsive. Its successful commit during shutdown restored armed intent on
+restart with zero acquisitions in the shutting-down instance. A queued open received after
+the shutdown signal skipped source startup. A rejected SQLite transaction left the desired
+state disarmed and allowed a later authorized arm to succeed. Additional cases exercised
+status and shutdown signaling during a stalled scratch read, lossless startup audio
+handoff, failure-recovery-failure notice order and immediate sealing after an active
+staging-capacity fault. Write health stayed failed through camera reacquisition, recorder
+restart, a repeated write failure and buffered input. The repeated failure produced a
+fresh notice after the first was drained. Recovery arrived after a confirmed write. A
+second recording started and sealed during a stalled publication handoff, stayed in the
+fake backlog, and reached publication after disarm. A one-hour-tick recorder worker, idle
+before each signal, drained 65 leases queued during a blocking start that eats the park token,
+in order; without command or media wakes or batch backlog it failed within 3 s and its worker
+exited via a test-only interrupt. Rust 1.96.0 development only; NAS performance pending. A focused
+capture unit test exercised revocation and scratch accounting during an in-flight read.
+Production composition, full-service recording and live delivery require later validation.
 
 Focused quiescence development runs on Rust 1.100.1 passed the cancelled-open,
 late-session, stale-generation, terminal-loss, recorder-pressure, and late

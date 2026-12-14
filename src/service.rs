@@ -1174,7 +1174,7 @@ impl Service {
                     let (storage_worker, storage_port) = workers::worker_with_capacity(2, 2);
                     let (source, source_port) = worker();
                     // One write confirmation and one write failure can precede a terminal report.
-                    let (recorder_worker, recorder_port) = workers::worker_with_capacity(2, 3);
+                    let (mut recorder_worker, recorder_port) = workers::worker_with_capacity(2, 3);
                     // Backlog polling and requester work each reserve a slot.
                     let (publisher, publication_port) = workers::worker_with_capacity(2, 2);
                     let (units, recorder_units) = mpsc::sync_channel(
@@ -1194,8 +1194,10 @@ impl Service {
                             shutdown,
                         )
                     })?;
+                    let wake = Arc::new(workers::Wake::default());
+                    recorder_worker.wake_on_send(Arc::clone(&wake));
                     thread::Builder::new().spawn_scoped(scope, move || {
-                        workers::record(recorder_port, recorder_units, recorder, shutdown)
+                        workers::record(recorder_port, recorder_units, recorder, shutdown, &wake)
                     })?;
                     thread::Builder::new().spawn_scoped(scope, move || {
                         workers::publish(publication_port, publication, shutdown)
@@ -2539,6 +2541,7 @@ impl Coordinator<'_> {
             && (actual != ActualState::Finalizing || self.archive.is_some())
         {
             let mut saturated = false;
+            let mut sent = false;
             for _ in 0..MEDIA_BATCH {
                 let pending = media.pending_unit.take();
                 let retrying = pending.is_some();
@@ -2555,7 +2558,7 @@ impl Coordinator<'_> {
                     });
                 let Some(unit) = unit else { break };
                 match self.units.try_send((id, unit)) {
-                    Ok(()) => {}
+                    Ok(()) => sent = true,
                     Err(TrySendError::Full((_, unit))) => {
                         media.pending_unit = Some(unit);
                         if !retrying {
@@ -2569,6 +2572,9 @@ impl Coordinator<'_> {
                         panic!("recorder worker exited unexpectedly")
                     }
                 }
+            }
+            if sent {
+                self.recorder.wake();
             }
             if saturated && self.manual.collecting() {
                 Self::collect_manual_backlog(self.settings, self.signals, &mut self.manual, media);
