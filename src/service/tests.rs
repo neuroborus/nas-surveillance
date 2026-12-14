@@ -4535,7 +4535,7 @@ mod telegram {
         );
         assert_eq!(
             next_text(&mut adapter).text,
-            "⚠️ <b>Camera timestamp rejected</b> (1 occurrences)"
+            "⚠️ <b>Camera timestamp rejected</b>"
         );
 
         source.state.lock().unwrap().time = Duration::from_millis(200);
@@ -4548,7 +4548,7 @@ mod telegram {
         // Receive the loss before giving the coordinator its companion.
         assert_eq!(
             next_text(&mut adapter).text,
-            "⚠️ <b>Camera interrupted: timestamp rejected</b> (1 occurrences)"
+            "⚠️ <b>Camera unavailable</b>\nA video timestamp was rejected."
         );
         source.state.lock().unwrap().events.push_back(CaptureEvent {
             source: Source::Camera,
@@ -4565,7 +4565,7 @@ mod telegram {
         );
         assert_eq!(
             next_text(&mut adapter).text,
-            "✅ <b>Camera recovered</b> (1 occurrences)"
+            "✅ <b>Camera back online</b>\nVideo capture is available again."
         );
         assert!(adapter.take_outbound().is_none());
 
@@ -4608,17 +4608,21 @@ mod telegram {
             );
             assert_eq!(
                 next_text(&mut adapter).text,
-                format!("⚠️ <b>Camera interrupted: timestamp rejected</b> ({pairs} occurrences)")
+                if pairs > 1 {
+                    "⚠️ <b>Camera unavailable</b> (2 occurrences)\nA video timestamp was rejected."
+                } else {
+                    "⚠️ <b>Camera unavailable</b>\nA video timestamp was rejected."
+                }
             );
             if standalone {
                 assert_eq!(
                     next_text(&mut adapter).text,
-                    "⚠️ <b>Camera timestamp rejected</b> (1 occurrences)"
+                    "⚠️ <b>Camera timestamp rejected</b>"
                 );
             }
             assert_eq!(
                 next_text(&mut adapter).text,
-                "✅ <b>Camera recovered</b> (1 occurrences)"
+                "✅ <b>Camera back online</b>\nVideo capture is available again."
             );
             assert!(adapter.take_outbound().is_none());
         }
@@ -4729,16 +4733,13 @@ mod telegram {
             }
         }
         assert_eq!(found.len(), 4);
-        assert_eq!(
-            found[0],
-            "ℹ️ <b>Surveillance service started</b> (1 occurrences)"
-        );
+        assert_eq!(found[0], "ℹ️ <b>Surveillance service started</b>");
         assert!(found.iter().any(|entry| entry
             == "⚠️ <b>Recorder handoff is full. Retrying retained media</b> (2 occurrences)"));
         assert!(
             found
                 .iter()
-                .any(|entry| entry == "⚠️ <b>Microphone became unavailable</b> (1 occurrences)")
+                .any(|entry| entry == "⚠️ <b>Microphone became unavailable</b>")
         );
         assert!(found.contains(&format!(
             "✅ <b>Event recording finalized</b>\nEvent {} at 2023-11-14 22:13:20.104 UTC | duration 8.500 s",
@@ -5173,7 +5174,7 @@ mod telegram {
 
         assert_eq!(
             next_text(&mut adapter).text,
-            "✅ <b>Recording writes recovered</b> (1 occurrences)"
+            "✅ <b>Recording writes recovered</b>"
         );
         assert_eq!(
             next_text(&mut adapter).text,

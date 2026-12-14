@@ -820,7 +820,7 @@ fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
     assert_eq!(startup_notice.destination, BOB.route.unwrap());
     assert_eq!(
         startup_notice.text,
-        "ℹ️ <b>Surveillance service started</b> (1 occurrences)"
+        "ℹ️ <b>Surveillance service started</b>"
     );
     assert!(adapter.take_outbound().is_none());
     assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -886,7 +886,7 @@ fn mixed_lanes<'scope>(scope: &'scope thread::Scope<'scope, '_>) {
                 .any(|text| text.starts_with("⚠️ <b>Event preview unavailable</b>"))
             && notices
                 .iter()
-                .any(|text| text == "ℹ️ <b>Surveillance service started</b> (1 occurrences)")
+                .any(|text| text == "ℹ️ <b>Surveillance service started</b>")
         {
             break;
         }

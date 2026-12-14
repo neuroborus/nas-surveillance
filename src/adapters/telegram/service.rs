@@ -373,12 +373,9 @@ impl Binding {
             return None;
         };
         let text = match &handoff.notice {
-            AutomaticNotice::Health(notice) => format!(
-                "{} <b>{}</b> ({} occurrences)",
-                notice_icon(notice.notice),
-                escape_html(notice_text(notice.notice)),
-                notice.occurrences
-            ),
+            AutomaticNotice::Health(notice) => {
+                format_health_notice(notice.notice, notice.occurrences)
+            }
             AutomaticNotice::Event(notice) => {
                 let ready = match notice.ready {
                     EventMediaKind::Preview => "🎬 <b>Event preview ready</b>",
@@ -839,6 +836,35 @@ fn event_row(event: &EventSummary) -> String {
     )
 }
 
+fn format_health_notice(notice: Notice, occurrences: u64) -> String {
+    let mut text = format!(
+        "{} <b>{}</b>",
+        notice_icon(notice),
+        escape_html(notice_text(notice))
+    );
+    if occurrences > 1 {
+        text.push_str(&format!(" ({occurrences} occurrences)"));
+    }
+    let detail = match notice {
+        Notice::TrackFailed(Source::Camera, failure) => match failure {
+            SourceFailure::Unavailable => "The video source is unavailable.",
+            SourceFailure::EncoderUnavailable => "The video encoder is unavailable.",
+            SourceFailure::EncoderFailed => "Video encoding failed.",
+            SourceFailure::BoundaryTimeout => "Timed out waiting for a video segment boundary.",
+            SourceFailure::EndOfInput => "The video input ended.",
+            SourceFailure::ProcessExit => "Video capture stopped unexpectedly.",
+            SourceFailure::Timeout => "Video capture timed out.",
+            SourceFailure::TimestampReset => "A video timestamp was rejected.",
+            SourceFailure::InvalidOutput => "Video capture produced invalid output.",
+        },
+        Notice::TrackRecovered(Source::Camera) => "Video capture is available again.",
+        _ => return text,
+    };
+    text.push('\n');
+    text.push_str(&escape_html(detail));
+    text
+}
+
 fn notice_icon(notice: Notice) -> &'static str {
     match notice {
         Notice::Started | Notice::ShuttingDown | Notice::Stopped => "ℹ️",
@@ -860,21 +886,11 @@ fn notice_text(notice: Notice) -> &'static str {
         Notice::MediaRecovered => "Capture recovered",
         Notice::RecordingWriteFailed(failure) => recording_failure(failure),
         Notice::RecordingWriteRecovered => "Recording writes recovered",
-        Notice::TrackFailed(Source::Camera, failure) => match failure {
-            SourceFailure::Unavailable => "Camera interrupted: source unavailable",
-            SourceFailure::EncoderUnavailable => "Camera interrupted: encoder unavailable",
-            SourceFailure::EncoderFailed => "Camera interrupted: encoding failed",
-            SourceFailure::BoundaryTimeout => "Camera interrupted: video boundary timeout",
-            SourceFailure::EndOfInput => "Camera interrupted: end of input",
-            SourceFailure::ProcessExit => "Camera interrupted: capture process exited",
-            SourceFailure::Timeout => "Camera interrupted: capture timed out",
-            SourceFailure::TimestampReset => "Camera interrupted: timestamp rejected",
-            SourceFailure::InvalidOutput => "Camera interrupted: invalid capture output",
-        },
+        Notice::TrackFailed(Source::Camera, _) => "Camera unavailable",
         Notice::CameraTimestampRejected => "Camera timestamp rejected",
         Notice::CameraEncoderFallback => "Camera switched to software encoding",
         Notice::TrackFailed(Source::Microphone, _) => "Microphone became unavailable",
-        Notice::TrackRecovered(Source::Camera) => "Camera recovered",
+        Notice::TrackRecovered(Source::Camera) => "Camera back online",
         Notice::TrackRecovered(Source::Microphone) => "Microphone recovered",
         Notice::IntentFailed(_) => "Could not save surveillance state",
         Notice::Pressure(Pressure::Control) => "Control queue is full",
@@ -924,6 +940,57 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::time::Duration;
+
+    #[test]
+    fn camera_health_notices_render_failure_details_and_recovery() {
+        for (failure, detail) in [
+            (
+                SourceFailure::Unavailable,
+                "The video source is unavailable.",
+            ),
+            (
+                SourceFailure::EncoderUnavailable,
+                "The video encoder is unavailable.",
+            ),
+            (SourceFailure::EncoderFailed, "Video encoding failed."),
+            (
+                SourceFailure::BoundaryTimeout,
+                "Timed out waiting for a video segment boundary.",
+            ),
+            (SourceFailure::EndOfInput, "The video input ended."),
+            (
+                SourceFailure::ProcessExit,
+                "Video capture stopped unexpectedly.",
+            ),
+            (SourceFailure::Timeout, "Video capture timed out."),
+            (
+                SourceFailure::TimestampReset,
+                "A video timestamp was rejected.",
+            ),
+            (
+                SourceFailure::InvalidOutput,
+                "Video capture produced invalid output.",
+            ),
+        ] {
+            let notice = Notice::TrackFailed(Source::Camera, failure);
+            assert_eq!(
+                format_health_notice(notice, 1),
+                format!("⚠️ <b>Camera unavailable</b>\n{detail}")
+            );
+            assert_eq!(
+                format_health_notice(notice, 2),
+                format!("⚠️ <b>Camera unavailable</b> (2 occurrences)\n{detail}")
+            );
+        }
+        assert_eq!(
+            format_health_notice(Notice::TrackRecovered(Source::Camera), 1),
+            "✅ <b>Camera back online</b>\nVideo capture is available again."
+        );
+        assert_eq!(
+            format_health_notice(Notice::CameraTimestampRejected, 1),
+            "⚠️ <b>Camera timestamp rejected</b>"
+        );
+    }
 
     #[test]
     fn recorder_notices_render_track_and_write_phase() {

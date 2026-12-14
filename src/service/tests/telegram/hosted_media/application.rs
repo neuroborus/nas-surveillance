@@ -618,10 +618,7 @@ fn hosted_application_shutdown_returns_only_unstarted_notices() {
                         let body: Value =
                             serde_json::from_slice(&request_bytes(request).await?).unwrap();
                         assert_eq!(body["chat_id"], 2002);
-                        assert_eq!(
-                            body["text"],
-                            "ℹ️ <b>Surveillance service started</b> (1 occurrences)"
-                        );
+                        assert_eq!(body["text"], "ℹ️ <b>Surveillance service started</b>");
                         Ok(held(&sent).await)
                     }
                     path => panic!("unexpected dispatch: {path}"),
@@ -811,10 +808,7 @@ fn hosted_application_paces_acknowledgements_replies_and_notices_after_rate_limi
     });
     let runtime = run(settings, preflight, client);
     let (notice_start, first_notice) = pending(&notified);
-    assert_eq!(
-        first_notice,
-        "ℹ️ <b>Surveillance service started</b> (1 occurrences)"
-    );
+    assert_eq!(first_notice, "ℹ️ <b>Surveillance service started</b>");
     let control = runtime.control();
     control.signals.notify(Notice::PublicationFailed, 1);
     control.signals.notify(Notice::PublicationRecovered, 1);
