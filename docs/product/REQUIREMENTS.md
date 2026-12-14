@@ -135,6 +135,19 @@ attempt limit and expiry. Acceptance tests must observe the durable warning
 and stable part identity when a receipt is lost.
 [Delivery reliability](TECHNICAL_SPECIFICATION.md#46-delivery-reliability)
 
+## Approved CPU budget
+
+For §8, the owner approved a whole-container CPU objective for the reference
+NAS with 12 logical CPUs. Sustained mean CPU of the whole service container
+must not exceed 1.5% of total NAS CPU, measured separately during normal
+1080p30 armed monitoring and during active recording. Without capture, the
+separate target is below 0.5%. The budget includes FFmpeg and normal adapter
+and preview work. Meet it while preserving frame rate, quality, persistence
+and resource bounds, without Docker CPU quotas or budget-driven frame
+shedding. The specification's original CPU figures remain as historical
+context. Attainment is pending NAS measurement under the
+[measurement method](../MEASUREMENTS.md#method).
+
 ## Questions to resolve in planning
 
 | Question | Required disposition |

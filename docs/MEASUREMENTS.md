@@ -3,7 +3,8 @@
 The supervising operator measured the VA-API capture component.
 Full-service benchmarks remain pending.
 
-Use the [specification targets](product/TECHNICAL_SPECIFICATION.md#8-performance-requirements)
+Use the [approved CPU budget](product/REQUIREMENTS.md#approved-cpu-budget),
+the remaining [specification targets](product/TECHNICAL_SPECIFICATION.md#8-performance-requirements)
 and the approved isolated pilot in [NAS discovery](NAS_DISCOVERY.md#isolated-pilot).
 
 ## Method
@@ -36,11 +37,18 @@ and the approved isolated pilot in [NAS discovery](NAS_DISCOVERY.md#isolated-pil
   idle, sustained recording through rollover, and outage/recovery for
   growth in memory, descriptors, spool and durable queue.
 
-Use distinct timed intervals for each scenario. Compare the observed
-total-NAS CPU with the specification targets of below 0.5%, 5% and 10%
-for disarmed idle, armed idle and hardware recording. Compare disarmed
-RAM with 30 MiB where practical and armed RAM with 150 MiB. Verify zero
-attributable armed-idle HDD video writes and subsecond detection.
+Use distinct timed intervals for each scenario. On the reference NAS with
+12 logical CPUs, measure sustained whole-container mean CPU, including FFmpeg
+and normal adapter and preview work. Compare normal 1080p30 armed monitoring
+and active recording separately with a ceiling of 1.5% of total NAS CPU in
+each, and the state without capture with a separate target below 0.5%.
+State the sampling interval and trial duration of each comparison. Keep
+frame rate, quality, persistence and resource bounds unchanged, with no
+Docker CPU quotas or budget-driven frame shedding. The specification's
+original CPU figures of below 0.5%, 5% and 10% for disarmed idle, armed idle
+and hardware recording remain historical context. Compare disarmed RAM with
+30 MiB where practical and armed RAM with 150 MiB. Verify zero attributable
+armed-idle HDD video writes and subsecond detection.
 
 For the approved preview workload, record trigger, readiness, send start
 and acknowledgement separately. Require readiness within seven seconds of
@@ -66,6 +74,16 @@ Record CPU, memory, disk writes and applicable latency for every scenario.
 Use timestamps, units, sample counts, observed peaks and actual limitations
 in reports. Retain sanitized reproduction commands and outcomes here or
 link a maintained dated report as reproducible evidence becomes available.
+
+## Passive service sample
+
+A 32.01-second passive sample of the service container on `b7796ec` ran
+without FFmpeg. It measured 1.42% of total NAS CPU and 30.35–30.48 MiB of
+memory including cache, with no charged block writes. No active-camera
+sample was taken. A separate archive-preview observation measured about 7.6%
+of one core. These observations do not establish attainment of the
+[approved CPU budget](product/REQUIREMENTS.md#approved-cpu-budget), which
+remains pending.
 
 ## VA-API capture component
 
