@@ -1,9 +1,10 @@
 use std::{
     cell::Cell,
+    collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SendError, SyncSender, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread,
     time::{Duration, Instant},
@@ -22,7 +23,7 @@ use crate::{
 use super::{
     CaptureEpoch, EventMedia, EventMediaKind, EventReader, MEDIA_BATCH, POLL, Publication,
     PublicationProgress, PublicationStatus, Recorder, RecorderInput, RecorderStart,
-    RecordingAttempt, SelectionClock, WORKER_RETRY, events::EventUpdate,
+    RecordingAttempt, SelectionClock, StartProgress, WORKER_RETRY, events::EventUpdate,
 };
 
 /// Each worker has a dedicated operation mailbox and a reserved terminal reply.
@@ -58,6 +59,16 @@ impl WakeState {
         return self.interrupted;
         #[cfg(not(test))]
         false
+    }
+}
+
+impl std::task::Wake for Wake {
+    fn wake(self: Arc<Self>) {
+        self.notify();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.notify();
     }
 }
 
@@ -374,6 +385,9 @@ pub(super) enum RecordOperation {
 
 pub(super) enum RecordReport {
     Started(RecordingAttempt, EffectOutcome),
+    /// A gated successor retry waits for confirmation before its writer
+    /// initializes storage.
+    ConfirmRequested(RecordingAttempt),
     Discarded(RecordingAttempt),
     CapacityRejected(RecordingAttempt),
     CapacityAvailable(RecordingAttempt),
@@ -385,6 +399,33 @@ pub(super) enum RecordReport {
     Released(SessionId),
 }
 
+/// Reports wait here in order instead of blocking ingress on the coordinator.
+/// Each command, recording and settlement adds at most a fixed number.
+struct Outbox<'a> {
+    reports: &'a SyncSender<RecordReport>,
+    queued: VecDeque<RecordReport>,
+}
+
+impl Outbox<'_> {
+    fn post(&mut self, report: RecordReport) {
+        self.queued.push_back(report);
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        while let Some(report) = self.queued.pop_front() {
+            match self.reports.try_send(report) {
+                Ok(()) => {}
+                Err(TrySendError::Full(report)) => {
+                    self.queued.push_front(report);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => return Err(()),
+            }
+        }
+        Ok(())
+    }
+}
+
 struct RecordingWrites {
     id: RecordingId,
     confirmed: bool,
@@ -392,21 +433,97 @@ struct RecordingWrites {
 }
 
 impl RecordingWrites {
-    fn report(
-        &mut self,
-        result: Result<RecorderInput, RecordingWriteError>,
-        reports: &SyncSender<RecordReport>,
-    ) -> Result<(), SendError<RecordReport>> {
+    fn new(id: RecordingId) -> Self {
+        Self {
+            id,
+            confirmed: false,
+            failed: false,
+        }
+    }
+
+    fn report(&mut self, result: Result<RecorderInput, RecordingWriteError>, outbox: &mut Outbox) {
         match result {
             Ok(RecorderInput::Written) if !self.confirmed => {
                 self.confirmed = true;
-                reports.send(RecordReport::WriteConfirmed(self.id))
+                outbox.post(RecordReport::WriteConfirmed(self.id));
             }
             Err(error) if !self.failed => {
                 self.failed = true;
-                reports.send(RecordReport::WriteFailed(self.id, error))
+                outbox.post(RecordReport::WriteFailed(self.id, error));
             }
-            _ => Ok(()),
+            _ => {}
+        }
+    }
+}
+
+/// Archive work the recorder left pending while ingress keeps draining.
+enum Transition {
+    Starting {
+        attempt: RecordingAttempt,
+        cancelled: Arc<AtomicBool>,
+        confirmation: Confirmation,
+        // The coordinator discarded the attempt. It retires once the
+        // archive owner hands back its custody.
+        discarded: bool,
+    },
+    Finalizing {
+        id: RecordingId,
+        stopping: Arc<AtomicBool>,
+        begun: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    Unrequested,
+    Requested,
+    Confirmed,
+}
+
+#[derive(Default)]
+struct Recording {
+    active: Option<RecordingWrites>,
+    awaiting_retry: Option<RecordingAttempt>,
+    capacity_wait: Option<(RecordingAttempt, Instant, Arc<AtomicBool>)>,
+}
+
+impl Recording {
+    fn started(
+        &mut self,
+        attempt: RecordingAttempt,
+        result: RecorderStart,
+        cancelled: Arc<AtomicBool>,
+    ) -> RecordReport {
+        if result == RecorderStart::Started {
+            // A retry still waits for the coordinator to accept its success.
+            if attempt.retry {
+                self.awaiting_retry = Some(attempt);
+            } else {
+                self.active = Some(RecordingWrites::new(attempt.id));
+            }
+        }
+        match result {
+            RecorderStart::Started => RecordReport::Started(attempt, EffectOutcome::Succeeded),
+            RecorderStart::Failed => RecordReport::Started(attempt, EffectOutcome::Failed),
+            RecorderStart::Cancelled => RecordReport::Started(attempt, EffectOutcome::Cancelled),
+            RecorderStart::CapacityRejected => {
+                self.capacity_wait = Some((attempt, Instant::now() + WORKER_RETRY, cancelled));
+                RecordReport::CapacityRejected(attempt)
+            }
+        }
+    }
+
+    fn discard(&mut self, recorder: &mut impl Recorder, attempt: RecordingAttempt) {
+        let current = self
+            .awaiting_retry
+            .take_if(|retry| *retry == attempt)
+            .is_some()
+            || self
+                .active
+                .take_if(|active| active.id == attempt.id)
+                .is_some();
+        if current {
+            let _ = recorder.discard(attempt.id);
         }
     }
 }
@@ -416,7 +533,7 @@ pub(super) fn record(
     units: Receiver<(SessionId, MediaLease)>,
     recorder: impl Recorder,
     shutdown: &AtomicBool,
-    wake: &Wake,
+    wake: &Arc<Wake>,
 ) {
     record_with_tick(port, units, recorder, shutdown, wake, POLL);
 }
@@ -436,8 +553,8 @@ fn batch<'a>(
     })
 }
 
-/// Commands keep priority. A media backlog drains next; otherwise commands
-/// and forwarded media wake the worker. The tick remains the existing
+/// Commands keep priority. A media backlog drains next; otherwise commands,
+/// forwarded media and archive-owner completions wake the worker. The tick remains the existing
 /// deadline for cancellation flags, retry timers and seal readiness.
 fn next_command<Q>(
     commands: &Receiver<Q>,
@@ -464,29 +581,96 @@ pub(super) fn record_with_tick(
     units: Receiver<(SessionId, MediaLease)>,
     mut recorder: impl Recorder,
     shutdown: &AtomicBool,
-    wake: &Wake,
+    wake: &Arc<Wake>,
     tick: Duration,
 ) {
+    recorder.wake_on_completion(Arc::clone(wake).into());
     let backlog = Cell::new(false);
-    let mut active = None;
-    let mut awaiting_retry = None;
-    let mut capacity_wait = None;
+    let mut outbox = Outbox {
+        reports: &port.reports,
+        queued: VecDeque::new(),
+    };
+    let mut recording = Recording::default();
+    let mut transition = None;
+    // A command that arrived while a transition settles runs after it.
+    let mut held = None;
     loop {
-        if let Some((id, committed, outcome)) = recorder.take_seal_settlement()
-            && port
-                .reports
-                .send(RecordReport::SealSettled(id, committed, outcome))
-                .is_err()
-        {
+        if outbox.flush().is_err() {
             break;
         }
-        let report = match next_command(&port.commands, wake, &backlog, tick) {
+        if outbox.queued.is_empty()
+            && let Some((id, committed, outcome)) = recorder.take_seal_settlement()
+        {
+            outbox.post(RecordReport::SealSettled(id, committed, outcome));
+            continue;
+        }
+        if let Some(pending) = &mut transition {
+            if advance(
+                pending,
+                &mut recorder,
+                &units,
+                &backlog,
+                &mut recording,
+                &mut outbox,
+                shutdown,
+            ) {
+                transition = None;
+                continue;
+            }
+            let command = if held.is_some() {
+                if !backlog.take() {
+                    wake.wait(tick);
+                }
+                None
+            } else {
+                match next_command(&port.commands, wake, &backlog, tick) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            };
+            let Transition::Starting {
+                attempt,
+                confirmation,
+                discarded,
+                ..
+            } = pending
+            else {
+                held = held.or(command);
+                continue;
+            };
+            match command {
+                Some(RecordOperation::Confirm(confirmed)) => {
+                    if confirmed == *attempt && *confirmation == Confirmation::Requested {
+                        recorder.confirm_start();
+                        *confirmation = Confirmation::Confirmed;
+                    }
+                }
+                Some(RecordOperation::Discard(superseded)) if superseded == *attempt => {
+                    // Release the gate now. The attempt retires with its
+                    // custody when the archive owner completes.
+                    let _ = recorder.discard(superseded.id);
+                    *discarded = true;
+                }
+                Some(RecordOperation::Discard(superseded)) => {
+                    recording.discard(&mut recorder, superseded);
+                    outbox.post(RecordReport::Discarded(superseded));
+                }
+                command => held = held.or(command),
+            }
+            continue;
+        }
+        let command = match held.take() {
+            Some(command) => Ok(command),
+            None => next_command(&port.commands, wake, &backlog, tick),
+        };
+        let report = match command {
             Ok(RecordOperation::Begin(session, epoch, video_wait, selection)) => {
                 recorder.begin_session(session, epoch, video_wait, selection);
                 continue;
             }
             Ok(RecordOperation::Start(attempt, cancelled)) => {
-                capacity_wait = None;
+                recording.capacity_wait = None;
                 let stopping =
                     || shutdown.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire);
                 for (session, unit) in batch(&units, &backlog) {
@@ -497,41 +681,23 @@ pub(super) fn record_with_tick(
                 }
                 let id = attempt.id;
                 let result = if stopping() {
-                    RecorderStart::Cancelled
+                    Some(RecorderStart::Cancelled)
                 } else if let Some((parent, cut)) = attempt.parent {
-                    recorder.start_successor(id, attempt.trigger.at, parent, cut, &cancelled)
+                    recorder.begin_successor(id, attempt.trigger.at, parent, cut, &cancelled)
                 } else {
-                    match recorder.start(id, attempt.trigger.at, &cancelled) {
-                        RecorderStart::Failed | RecorderStart::CapacityRejected if stopping() => {
-                            RecorderStart::Cancelled
-                        }
-                        result => result,
-                    }
+                    recorder.begin_start(id, attempt.trigger.at, &cancelled)
                 };
-                if result == RecorderStart::Started {
-                    if attempt.retry {
-                        awaiting_retry = Some(attempt);
-                    } else {
-                        active = Some(RecordingWrites {
-                            id,
-                            confirmed: false,
-                            failed: false,
-                        });
-                    }
-                }
-                match result {
-                    RecorderStart::Started => {
-                        RecordReport::Started(attempt, EffectOutcome::Succeeded)
-                    }
-                    RecorderStart::Failed => RecordReport::Started(attempt, EffectOutcome::Failed),
-                    RecorderStart::Cancelled => {
-                        RecordReport::Started(attempt, EffectOutcome::Cancelled)
-                    }
-                    RecorderStart::CapacityRejected => {
-                        capacity_wait = Some((attempt, Instant::now() + WORKER_RETRY, cancelled));
-                        RecordReport::CapacityRejected(attempt)
-                    }
-                }
+                let Some(result) = result else {
+                    transition = Some(Transition::Starting {
+                        attempt,
+                        cancelled,
+                        confirmation: Confirmation::Unrequested,
+                        discarded: false,
+                    });
+                    continue;
+                };
+                let result = initial_cancellation(attempt, result, stopping());
+                recording.started(attempt, result, cancelled)
             }
             Ok(RecordOperation::Finalize {
                 id,
@@ -540,70 +706,54 @@ pub(super) fn record_with_tick(
                 stopping,
             }) => {
                 recorder.prepare_seal(through, interrupted);
-                loop {
-                    if observe_units(
-                        &mut recorder,
-                        units.try_iter(),
-                        active.as_mut(),
-                        &port.reports,
-                    )
-                    .is_err()
-                    {
-                        return;
-                    }
-                    if recorder.seal_ready()
-                        || stopping.load(Ordering::Acquire)
-                        || active.as_ref().is_some_and(|active| active.failed)
-                    {
-                        break;
-                    }
-                    wake.wait(tick);
-                }
-                let result = recorder.finalize(id);
-                if let Some(mut recording) = active.take()
-                    && recording.report(recorder.poll(), &port.reports).is_err()
-                {
-                    break;
-                }
-                RecordReport::Finalized(id, result)
-            }
-            Ok(RecordOperation::Confirm(attempt)) => {
-                assert_eq!(awaiting_retry.take(), Some(attempt));
-                active = Some(RecordingWrites {
-                    id: attempt.id,
-                    confirmed: false,
-                    failed: false,
+                transition = Some(Transition::Finalizing {
+                    id,
+                    stopping,
+                    begun: false,
                 });
                 continue;
             }
+            Ok(RecordOperation::Confirm(attempt)) => {
+                if recording
+                    .awaiting_retry
+                    .take_if(|retry| *retry == attempt)
+                    .is_some()
+                {
+                    recorder.confirm_start();
+                    recording.active = Some(RecordingWrites::new(attempt.id));
+                }
+                continue;
+            }
             Ok(RecordOperation::Discard(attempt)) => {
-                assert_eq!(awaiting_retry.take(), Some(attempt));
-                let _ = recorder.discard(attempt.id);
+                recording.discard(&mut recorder, attempt);
                 RecordReport::Discarded(attempt)
             }
             Ok(RecordOperation::Release(id)) => {
-                capacity_wait = None;
+                recording.capacity_wait = None;
                 units.try_iter().for_each(drop);
                 recorder.release(id);
                 RecordReport::Released(id)
             }
-            Err(RecvTimeoutError::Timeout) if awaiting_retry.is_some() => continue,
+            Err(RecvTimeoutError::Timeout) if recording.awaiting_retry.is_some() => {
+                // Keep ingress in bounded history until the coordinator
+                // accepts or discards the retry.
+                for (session, unit) in batch(&units, &backlog) {
+                    let _ = recorder.observe(session, unit);
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {
-                if observe_units(
+                observe_units(
                     &mut recorder,
                     batch(&units, &backlog),
-                    active.as_mut(),
-                    &port.reports,
-                )
-                .is_err()
-                {
-                    break;
-                }
-                let Some((attempt, due, cancelled)) = &mut capacity_wait else {
+                    recording.active.as_mut(),
+                    &mut outbox,
+                );
+                let Some((attempt, due, cancelled)) = &mut recording.capacity_wait else {
                     continue;
                 };
                 if shutdown.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
-                    capacity_wait = None;
+                    recording.capacity_wait = None;
                     continue;
                 }
                 if Instant::now() < *due {
@@ -614,13 +764,114 @@ pub(super) fn record_with_tick(
                     continue;
                 }
                 let attempt = *attempt;
-                capacity_wait = None;
+                recording.capacity_wait = None;
                 RecordReport::CapacityAvailable(attempt)
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        if port.reports.send(report).is_err() {
-            break;
+        outbox.post(report);
+    }
+}
+
+/// A failed initial admission raced by cancellation reports cancellation.
+fn initial_cancellation(
+    attempt: RecordingAttempt,
+    result: RecorderStart,
+    stopping: bool,
+) -> RecorderStart {
+    match result {
+        RecorderStart::Failed | RecorderStart::CapacityRejected
+            if stopping && attempt.parent.is_none() =>
+        {
+            RecorderStart::Cancelled
+        }
+        result => result,
+    }
+}
+
+/// Drain ingress into bounded history and settle a pending transition.
+/// Return whether it completed.
+fn advance(
+    transition: &mut Transition,
+    recorder: &mut impl Recorder,
+    units: &Receiver<(SessionId, MediaLease)>,
+    backlog: &Cell<bool>,
+    recording: &mut Recording,
+    outbox: &mut Outbox,
+    shutdown: &AtomicBool,
+) -> bool {
+    match transition {
+        Transition::Starting {
+            attempt,
+            cancelled,
+            confirmation,
+            discarded,
+        } => {
+            observe_units(recorder, batch(units, backlog), None, outbox);
+            let stopping =
+                *discarded || shutdown.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire);
+            match recorder.poll_start(stopping) {
+                StartProgress::Pending => false,
+                StartProgress::AwaitingConfirmation => {
+                    if *confirmation == Confirmation::Unrequested {
+                        *confirmation = Confirmation::Requested;
+                        outbox.post(RecordReport::ConfirmRequested(*attempt));
+                    }
+                    false
+                }
+                StartProgress::Settled(result) if *discarded => {
+                    // A start that won the race retires like an accepted one.
+                    if result == RecorderStart::Started {
+                        let _ = recorder.discard(attempt.id);
+                    }
+                    outbox.post(RecordReport::Discarded(*attempt));
+                    true
+                }
+                StartProgress::Settled(result) => {
+                    let result = initial_cancellation(*attempt, result, stopping);
+                    let report = recording.started(*attempt, result, Arc::clone(cancelled));
+                    outbox.post(report);
+                    true
+                }
+            }
+        }
+        Transition::Finalizing {
+            id,
+            stopping,
+            begun,
+        } => {
+            // Once the seal begins the recording is closed, so a write
+            // failure no longer stops leases reaching bounded history.
+            let active = if *begun {
+                None
+            } else {
+                recording.active.as_mut()
+            };
+            observe_units(recorder, units.try_iter(), active, outbox);
+            let outcome = if *begun {
+                recorder.poll_finalize(
+                    stopping.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire),
+                )
+            } else if recorder.seal_ready()
+                || stopping.load(Ordering::Acquire)
+                || recording
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.failed)
+            {
+                *begun = true;
+                recorder.begin_finalize(*id)
+            } else {
+                None
+            };
+            let Some(outcome) = outcome else {
+                return false;
+            };
+            if let Some(mut active) = recording.active.take() {
+                active.report(recorder.take_final_progress(), outbox);
+            }
+            outbox.post(RecordReport::Finalized(*id, outcome));
+            true
         }
     }
 }
@@ -629,10 +880,10 @@ fn observe_units(
     recorder: &mut impl Recorder,
     units: impl Iterator<Item = (SessionId, MediaLease)>,
     mut active: Option<&mut RecordingWrites>,
-    reports: &SyncSender<RecordReport>,
-) -> Result<(), SendError<RecordReport>> {
+    outbox: &mut Outbox,
+) {
     if active.as_ref().is_some_and(|recording| recording.failed) {
-        return Ok(());
+        return;
     }
     for (session, unit) in units {
         let result = recorder.observe(session, unit);
@@ -640,21 +891,19 @@ fn observe_units(
             .as_deref_mut()
             .filter(|recording| recording.id.session() == session)
         {
-            recording.report(result, reports)?;
+            recording.report(result, outbox);
             if recording.failed {
-                return Ok(());
+                return;
             }
         }
     }
     let progress = recorder.poll();
     if let Some(recording) = active {
-        recording.report(progress, reports)?;
+        recording.report(progress, outbox);
         if let Some(disposition) = recorder.take_rollover() {
-            reports.send(RecordReport::Rollover(recording.id, disposition))?;
+            outbox.post(RecordReport::Rollover(recording.id, disposition));
         }
     }
-
-    Ok(())
 }
 
 pub(super) enum PublicationOperation {

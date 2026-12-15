@@ -149,7 +149,7 @@ impl Fixture {
             )
     }
 
-    fn connect(&self) -> Connection {
+    pub(super) fn connect(&self) -> Connection {
         let db = Connection::open(self.0.join("state/surveillance.db")).unwrap();
         db.busy_timeout(WAIT).unwrap();
         db
@@ -1700,6 +1700,50 @@ fn terminal_camera_loss_prevents_restart_after_sealing() {
 #[test]
 fn terminal_camera_loss_prevents_restart_after_failed_start() {
     thread::scope(|scope| check_recording_restart(scope, true));
+}
+
+#[test]
+fn coordinator_confirms_a_gated_retry_only_while_it_remains_eligible() {
+    for superseded in [false, true] {
+        thread::scope(|scope| {
+            with_test_coordinator(scope, |coordinator, source, recorder_port, _, _| {
+                for at in [200, 400] {
+                    source.queue_gray(at, 1, 100, true);
+                    coordinator.poll_media();
+                }
+                let Ok(RecordOperation::Start(attempt, _)) = recorder_port.commands.try_recv()
+                else {
+                    panic!("expected start");
+                };
+                let retry = RecordingAttempt {
+                    retry: true,
+                    ..attempt
+                };
+                let start = coordinator.recording_start.as_mut().unwrap();
+                start.attempt = retry;
+                start.superseded = superseded;
+                let report = RecordReport::ConfirmRequested(retry);
+                assert!(recorder_port.reports.try_send(report).is_ok());
+                coordinator.poll_workers();
+                let command = recorder_port.commands.try_recv();
+                if superseded {
+                    assert!(matches!(command, Ok(RecordOperation::Discard(a)) if a == retry));
+                    return;
+                }
+                assert!(matches!(command, Ok(RecordOperation::Confirm(a)) if a == retry));
+                // Success follows durable readiness. Accepting it confirms the
+                // retry again, which transfers its preview tail for good.
+                let report = RecordReport::Started(retry, EffectOutcome::Succeeded);
+                assert!(recorder_port.reports.try_send(report).is_ok());
+                coordinator.poll_workers();
+                assert!(matches!(
+                    recorder_port.commands.try_recv(),
+                    Ok(RecordOperation::Confirm(a)) if a == retry
+                ));
+                assert_eq!(coordinator.recording, RecordingStatus::Active);
+            });
+        });
+    }
 }
 
 fn with_test_coordinator<'scope>(
@@ -8498,11 +8542,19 @@ fn check_quiet_preview_tail(reopening: bool, refuse_mark: bool) {
         .unwrap()
     };
     let shutdown_at = recording::capture_ns(epoch.elapsed());
+    // Preview storage work runs on the archive owner and applies on polls.
     if !reopening && !refuse_mark {
+        eventually(|| {
+            recorder.poll().unwrap();
+            archived().0.then_some(())
+        });
         assert_eq!(archived(), (true, recording::capture_ns(quiet), Some(0)));
         recorder.release(session);
     }
-    let (sealed_id, _, outcome) = eventually(|| recorder.take_seal_settlement());
+    let (sealed_id, _, outcome) = eventually(|| {
+        recorder.poll().unwrap();
+        recorder.take_seal_settlement()
+    });
     assert_eq!(sealed_id, id);
     if refuse_mark {
         assert_eq!(outcome, EffectOutcome::Failed);
@@ -9574,6 +9626,115 @@ fn stage_interrupted_archive(
     (db, incident, media, part)
 }
 
+/// A synchronous start that holds the recorder worker, as a legacy adapter
+/// may, so manual collection meets real recorder backpressure.
+struct BlockingStart<R> {
+    inner: R,
+    gate: Option<(mpsc::Sender<()>, Receiver<()>)>,
+}
+
+impl<R: Recorder> Recorder for BlockingStart<R> {
+    fn begin_session(
+        &mut self,
+        session: SessionId,
+        epoch: CaptureEpoch,
+        video_wait: Duration,
+        selection: Arc<SelectionClock>,
+    ) {
+        self.inner
+            .begin_session(session, epoch, video_wait, selection);
+    }
+
+    fn poll(&mut self) -> Result<RecorderInput, RecordingWriteError> {
+        self.inner.poll()
+    }
+
+    fn prepare_seal(&mut self, through: Duration, interrupted: bool) {
+        self.inner.prepare_seal(through, interrupted);
+    }
+
+    fn seal_ready(&self) -> bool {
+        self.inner.seal_ready()
+    }
+
+    fn observe(
+        &mut self,
+        session: SessionId,
+        unit: MediaLease,
+    ) -> Result<RecorderInput, RecordingWriteError> {
+        self.inner.observe(session, unit)
+    }
+
+    fn start(
+        &mut self,
+        recording: RecordingId,
+        triggered_at: Duration,
+        cancelled: &AtomicBool,
+    ) -> RecorderStart {
+        if let Some((entered, gate)) = self.gate.take() {
+            entered.send(()).unwrap();
+            gate.recv_timeout(WAIT).unwrap();
+        }
+        self.inner.start(recording, triggered_at, cancelled)
+    }
+
+    fn begin_successor(
+        &mut self,
+        recording: RecordingId,
+        triggered_at: Duration,
+        parent: crate::storage::RecordingAllocation,
+        cut: Duration,
+        cancelled: &AtomicBool,
+    ) -> Option<RecorderStart> {
+        self.inner
+            .begin_successor(recording, triggered_at, parent, cut, cancelled)
+    }
+
+    fn poll_start(&mut self, cancelled: bool) -> StartProgress {
+        self.inner.poll_start(cancelled)
+    }
+
+    fn confirm_start(&mut self) {
+        self.inner.confirm_start();
+    }
+
+    fn take_rollover(&mut self) -> Option<RecorderRollover> {
+        self.inner.take_rollover()
+    }
+
+    fn capacity_available(&mut self, session: SessionId) -> bool {
+        self.inner.capacity_available(session)
+    }
+
+    fn discard(&mut self, recording: RecordingId) -> EffectOutcome {
+        self.inner.discard(recording)
+    }
+
+    fn begin_finalize(&mut self, recording: RecordingId) -> Option<EffectOutcome> {
+        self.inner.begin_finalize(recording)
+    }
+
+    fn poll_finalize(&mut self, stopping: bool) -> Option<EffectOutcome> {
+        self.inner.poll_finalize(stopping)
+    }
+
+    fn take_final_progress(&mut self) -> Result<RecorderInput, RecordingWriteError> {
+        self.inner.take_final_progress()
+    }
+
+    fn finalize(&mut self, recording: RecordingId) -> EffectOutcome {
+        self.inner.finalize(recording)
+    }
+
+    fn take_seal_settlement(&mut self) -> Option<(RecordingId, bool, EffectOutcome)> {
+        self.inner.take_seal_settlement()
+    }
+
+    fn release(&mut self, session: SessionId) {
+        self.inner.release(session);
+    }
+}
+
 #[test]
 #[ignore = "requires FFmpeg and FFprobe"]
 fn manual_recorder_copy_drop_appears_in_durable_coverage() {
@@ -9591,21 +9752,19 @@ fn manual_recorder_copy_drop_appears_in_durable_coverage() {
     let last = units.pop_back().unwrap();
     let last_start = last.info().timing.presentation_ns;
 
-    let mut store = MediaStorage::open(&settings).unwrap();
+    let store = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
     let (entered, admission) = mpsc::channel();
     let (resume, gate) = mpsc::channel();
-    store.stall_next_recording_admission(move || {
-        entered.send(()).unwrap();
-        gate.recv_timeout(WAIT).unwrap();
-    });
-    let store = Arc::new(Mutex::new(store));
     let (recorder, publication) =
         recording::ports(Arc::clone(&settings), Arc::clone(&store), false);
     let source = TestSource::new(Effects::default(), None);
     let (windows, staged) = mpsc::channel();
     let service = Service::start_coordinator(
         settings,
-        recorder,
+        BlockingStart {
+            inner: recorder,
+            gate: Some((entered, gate)),
+        },
         publication,
         {
             let source = source.clone();

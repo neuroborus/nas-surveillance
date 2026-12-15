@@ -45,6 +45,8 @@ pub use producer::MediaProducer;
 use producer::PreviewReservation;
 mod recording_grants;
 #[cfg(test)]
+pub(crate) use recording_grants::FAIL_FENCE_READ;
+#[cfg(test)]
 pub(crate) use recording_grants::tests::rollover_full_middle_journal_does_not_stop_later_publication;
 pub(crate) use recording_grants::{
     ArchiveParent, FileVersion, Handoff, HandoffInputs, HandoffVerification, OutputDigest,
@@ -603,6 +605,8 @@ struct WriteSpace {
     _owner: Arc<StoreOwner>,
     #[cfg(test)]
     fail_next_handoff_sync: Option<(WriterFile, i32)>,
+    #[cfg(test)]
+    fail_stop_fences: usize,
 }
 
 impl WriteSpace {
@@ -611,6 +615,8 @@ impl WriteSpace {
             failure_db,
             #[cfg(test)]
             fail_next_handoff_sync: None,
+            #[cfg(test)]
+            fail_stop_fences: 0,
             reserved: 0,
             transfer_blocks: HashMap::new(),
             transfer_slots: 0,
@@ -1776,6 +1782,12 @@ pub struct MediaStorage {
     #[cfg(test)]
     stall_admission: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
+    stall_stop: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    stall_handoff_open: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    stall_journal_sync: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
     stall_rollover_binding: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     pub(crate) fail_next_rollover_install: Option<Box<dyn FnOnce() + Send>>,
@@ -1990,6 +2002,7 @@ impl MediaStorage {
             .db
             .query_row(LAST_MEDIA, [], |row| row.get(0))?;
         store.load_saved_grants()?;
+        store.restore_stop_fences()?;
         Ok(PreparedMediaStorage { store, intent })
     }
 
@@ -2055,6 +2068,7 @@ impl MediaStorage {
             unlink,
         )?;
         store.load_saved_grants()?;
+        store.restore_stop_fences()?;
         startup::recover_standalone(&mut store)?;
         Ok(store)
     }
@@ -2160,6 +2174,12 @@ impl MediaStorage {
             stall_seal: None,
             #[cfg(test)]
             stall_admission: None,
+            #[cfg(test)]
+            stall_stop: None,
+            #[cfg(test)]
+            stall_handoff_open: None,
+            #[cfg(test)]
+            stall_journal_sync: None,
             #[cfg(test)]
             stall_rollover_binding: None,
             #[cfg(test)]
@@ -2463,6 +2483,28 @@ impl MediaStorage {
             .fail_next_handoff_sync = Some((WriterFile::Journal, errno));
     }
 
+    /// Fail the next `count` journal stop fences with an I/O error.
+    #[cfg(test)]
+    pub(crate) fn fail_stop_fences(&self, count: usize) {
+        let budget = self.writer_budget(Volume::Archive);
+        self.spaces[budget.pool].lock().unwrap().fail_stop_fences = count;
+    }
+
+    /// Journal stop fence faults not yet consumed.
+    #[cfg(test)]
+    pub(crate) fn stop_fence_faults(&self) -> usize {
+        let budget = self.writer_budget(Volume::Archive);
+        self.spaces[budget.pool].lock().unwrap().fail_stop_fences
+    }
+
+    /// Whether a writer grant for `id` is still open.
+    #[cfg(test)]
+    pub(crate) fn writer_held(&self, id: MediaId) -> bool {
+        self.writers
+            .get(&id)
+            .is_some_and(|writer| writer.strong_count() > 0)
+    }
+
     #[cfg(test)]
     pub(crate) fn stall_next_seal(&mut self, stall: impl FnOnce() + Send + 'static) {
         self.stall_seal = Some(Box::new(stall));
@@ -2471,6 +2513,23 @@ impl MediaStorage {
     #[cfg(test)]
     pub(crate) fn stall_next_recording_admission(&mut self, stall: impl FnOnce() + Send + 'static) {
         self.stall_admission = Some(Box::new(stall));
+    }
+
+    /// Hold the next durable recording stop inside the shared storage lock.
+    #[cfg(test)]
+    pub(crate) fn stall_next_recording_stop(&mut self, stall: impl FnOnce() + Send + 'static) {
+        self.stall_stop = Some(Box::new(stall));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_next_handoff_open(&mut self, stall: impl FnOnce() + Send + 'static) {
+        self.stall_handoff_open = Some(Box::new(stall));
+    }
+
+    /// Hold the next initial archive journal sync after its header write.
+    #[cfg(test)]
+    pub(crate) fn stall_next_journal_sync(&mut self, stall: impl FnOnce() + Send + 'static) {
+        self.stall_journal_sync = Some(Box::new(stall));
     }
 
     #[cfg(test)]

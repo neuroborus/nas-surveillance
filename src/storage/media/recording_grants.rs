@@ -360,6 +360,37 @@ impl JournalWriter {
     pub fn sync_all(&self) -> io::Result<()> {
         self.writer.sync_all()
     }
+
+    /// Durably write a terminal record without the SQLite writeback guard,
+    /// for a fence that must survive storage refusing every database write.
+    /// It keeps the file identity, the committed prefix and the terminal limit.
+    fn fence_terminal(&self, fragment_end: u64, record: &[u8]) -> io::Result<()> {
+        if fragment_end > self.fragment_limit || record.len() as u64 > self.terminal_limit() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let writer = &self.writer;
+        let claim = writer
+            .handoff_claim
+            .as_ref()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        #[cfg_attr(not(test), allow(unused_mut, unused_variables))]
+        let mut space = writer.space.lock().map_err(|_| io::ErrorKind::Other)?;
+        #[cfg(test)]
+        if space.fail_stop_fences != 0 {
+            space.fail_stop_fences -= 1;
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        // Restart opens the recorded claim, so the fence must reach that entry.
+        let claimed = || same_entry_checked(claim, &writer.file, &|| Ok(()));
+        claimed()?;
+        let length = writer.file.metadata()?.len();
+        if fragment_end < writer.protected_prefix || fragment_end > length {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        writer.file.write_all_at(record, fragment_end)?;
+        writer.file.sync_all()?;
+        claimed()
+    }
 }
 
 impl Read for JournalWriter {
@@ -406,6 +437,50 @@ enum RecordingReservation {
 impl MediaStorage {
     pub(crate) fn queue_rollover_stop(&mut self, id: MediaId, stop: i64) {
         self.pending_rollover_stops.entry(id).or_insert(stop);
+    }
+
+    /// A saved stop covers a queued one that is no earlier.
+    fn settle_rollover_stop(&mut self, id: MediaId, stop: i64) {
+        if self
+            .pending_rollover_stops
+            .get(&id)
+            .is_some_and(|&queued| queued >= stop)
+        {
+            self.pending_rollover_stops.remove(&id);
+        }
+    }
+
+    /// Queue the stops that released writers journaled without saving them.
+    pub(super) fn restore_stop_fences(&mut self) -> Result<(), MediaError> {
+        let fenced = self
+            .storage
+            .db
+            .prepare(
+                "SELECT id, replay_journal_bytes FROM media
+                 WHERE phase = 'writing' AND handoff = 1 AND seal_bytes = 0
+                   AND recording_stop_ns IS NULL AND replay_journal_bytes > 0",
+            )?
+            .query_map([], |row| Ok((MediaId(row.get(0)?), row.get::<_, u64>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        // An unreadable journal fails the open, so replay never starts
+        // without knowing whether a fence exists. A missing one cannot replay.
+        for (id, end) in fenced {
+            let media = self.get(id, "writing")?;
+            let Some(journal) = FileIo::open(&self.file_io(&media).journal)? else {
+                continue;
+            };
+            #[cfg(test)]
+            if FAIL_FENCE_READ.take() {
+                return Err(MediaError::File);
+            }
+            let available = journal.metadata()?.len().saturating_sub(end).min(SEAL_MAX);
+            let mut record = vec![0; available as usize];
+            journal.read_exact_at(&mut record, end)?;
+            if let Some(stop) = parse_stop_fence(&record) {
+                self.queue_rollover_stop(id, stop);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn has_pending_rollover_stops(&self) -> bool {
@@ -1042,6 +1117,30 @@ impl Owner<'_> {
 
 const REPLACEMENT_ATTEMPTS: u8 = 8;
 const SEAL_MAX: u64 = 256;
+
+#[cfg(test)]
+thread_local! {
+    /// Fail the next startup read of a journal stop fence.
+    pub(crate) static FAIL_FENCE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A self-checking stop record, so a torn write is never taken for a fence.
+fn stop_fence(stop: i64) -> String {
+    let body = format!("stop {stop}");
+    format!("{body} {:x}\n", Sha256::digest(&body))
+}
+
+fn parse_stop_fence(bytes: &[u8]) -> Option<i64> {
+    let line = bytes.split_inclusive(|&byte| byte == b'\n').next()?;
+    let stop = std::str::from_utf8(line)
+        .ok()?
+        .strip_prefix("stop ")?
+        .split_once(' ')?
+        .0
+        .parse()
+        .ok()?;
+    (stop_fence(stop).as_bytes() == line).then_some(stop)
+}
 
 #[derive(Clone, Default)]
 struct Prefixes {
@@ -1731,6 +1830,19 @@ impl RecordingGrant {
             hashes,
         };
         Ok((journal, end))
+    }
+
+    /// Journal a stop that SQLite refused where restart looks for the seal.
+    /// Opening storage restores it as the replay fence until it is saved.
+    pub(crate) fn fence_handoff_stop(&mut self, stop: i64) -> Result<(), MediaError> {
+        let end = self
+            .prefixes
+            .as_ref()
+            .ok_or(MediaError::Unavailable)?
+            .journal_end;
+        self.journal
+            .fence_terminal(end, stop_fence(stop).as_bytes())?;
+        Ok(())
     }
 
     pub(crate) fn seal_handoff(&mut self, record: &[u8]) -> Result<(), MediaError> {
@@ -2605,7 +2717,21 @@ impl<'a> MediaProducer<'a> {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_journal_sync_stall(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        Owner::Shared(self.storage)
+            .access(|store| Ok(store.stall_journal_sync.take()))
+            .ok()
+            .flatten()
+    }
+
     pub(crate) fn open_handoff_writer(&self, media: MediaId) -> Result<RecordingGrant, MediaError> {
+        #[cfg(test)]
+        if let Some(stall) =
+            Owner::Shared(self.storage).access(|store| Ok(store.stall_handoff_open.take()))?
+        {
+            stall();
+        }
         Owner::Shared(self.storage).open_recording(media, || false, true)
     }
 
@@ -2676,12 +2802,21 @@ impl<'a> MediaProducer<'a> {
     }
 
     pub(crate) fn persist_handoff_stop(&self, id: MediaId, stop: i64) -> Result<(), MediaError> {
-        Owner::Shared(self.storage).access(|store| match store.write_handoff_stop(id, stop) {
-            Ok(1) => Ok(()),
-            Ok(_) => Err(MediaError::Unavailable),
-            Err(error) => {
-                store.queue_rollover_stop(id, stop);
-                Err(error)
+        Owner::Shared(self.storage).access(|store| {
+            #[cfg(test)]
+            if let Some(stall) = store.stall_stop.take() {
+                stall();
+            }
+            match store.write_handoff_stop(id, stop) {
+                Ok(1) => {
+                    store.settle_rollover_stop(id, stop);
+                    Ok(())
+                }
+                Ok(_) => Err(MediaError::Unavailable),
+                Err(error) => {
+                    store.queue_rollover_stop(id, stop);
+                    Err(error)
+                }
             }
         })
     }

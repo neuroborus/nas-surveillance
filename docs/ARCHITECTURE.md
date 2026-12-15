@@ -165,19 +165,16 @@ and clears only after a confirmed write in a subsequent recording.
 
 Committed disarm, shutdown and terminal camera loss fence ingress and cancel
 surveillance opens through a flag shared by startup and acquisition workers.
-The source lane stops and reaps acquisition even during blocked recorder
-admission or sealing. Status can show stopped tracks during teardown.
-Admitted leases remain readable until recorder release or the two-second
-deadline. In-flight users keep their scratch charge until they exit.
+The source lane stops and reaps acquisition during any recorder admission or seal. Status can show stopped tracks during teardown.
+Admitted leases remain readable until recorder release or the two-second deadline. In-flight users keep their scratch charge until they exit.
 Replacement waits for source stop, scratch reclaim and recorder release.
 [Quiescence fixtures](TESTING.md#behavioral-coverage)
 
-Pressure defers one admission within the armed session. Reports match the attempt,
-camera generation and detector activation. A valid frame after reopen can requalify
-capture without a new activation. Retried admission waits for confirmation.
-Stabilization saves its stop before acknowledging capture closure. The staging worker
-seals asynchronously. Commands and media set the recorder worker's own wake signal, and
-its 5 ms tick remains the deadline for flags, retries and seal readiness.
+Pressure defers one admission within the armed session. Reports match the
+recording attempt, camera generation and detector activation. A valid frame
+after reopen can requalify capture without a new detector activation.
+One archive owner thread runs blocking archive work in order. It reserves, opens and syncs a new writer, because the staging writer needs that allocation and journal layout first. Stabilization persists its stop there, with any interrupted preview closure, before acknowledging capture closure and releasing the old writer, which seals asynchronously. A failed stop write keeps the old writer while it retries within the stop-flush window; a saved retry clears its queued fence. Past the window, or on disarm or shutdown, the stop stays queued as the in-process replay fence for the service flush, and shutdown reports a stop it still cannot save. If the fallback closure also fails, the writer syncs a self-checking stop record to its claimed journal where restart looks for its seal, without the SQLite writeback guard. It holds the grant and retries until the stop or that record is durable, also through graceful recorder teardown, whose join can remain pending while neither is writable. A writer whose fragment write fails reports the failure at once but keeps its grant for the same stop handling and leaves the part unsealed. Forced external termination is left to crash recovery. Opening storage restores that record as the queued fence and the startup flush saves it, so original and successor replay keep the fixed boundary. An unreadable journal fails the open rather than admitting replay. If the owner cannot take the work, the start fails or the stop reports a write failure instead of running on ingress.
+Meanwhile the recorder worker drains leases into bounded history, even after a write failure, and posts reports without blocking. An ordinary rollover link also reserves the successor's writer slot on the outgoing staging writer, so ingress starts the successor without storage access. Preview bookkeeping stays on the capture clock; preview closures, tail marks, successor tails and stop lookups run as one batch on the archive owner and apply on a later poll, while teardown completes them directly. Commands, media and owner completions set the recorder worker's own wake signal, and its 5 ms tick remains the deadline for flags, retries and seal readiness. History retained while starting stays protected until collected. A gated successor retry asks the coordinator to confirm before writer setup and reports success only after storage is ready. Until then the preview keeps its continuation, so a retired attempt returns the tail to the preview path. A discard aborts the attempt without waiting for its owner. Retiring a discarded started attempt and a capacity retry's storage check also run on the owner. A ready successor superseded before acceptance becomes the preview's tail writer once the owner reads its parent's stop.
 
 The coordinator can bind an opened `MediaStorage` to intent, history, recording
 and publication. A row-backed slot charges writing and waiting parts against

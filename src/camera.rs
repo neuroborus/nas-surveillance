@@ -438,9 +438,12 @@ impl MediaLease {
         }
     }
 
+    /// A distinct unreadable lease covering one second from `at`.
     #[cfg(test)]
     pub(crate) fn history_fixture(at: Duration) -> Self {
+        static ORDINAL: AtomicU64 = AtomicU64::new(1);
         let mut lease = Self::empty_fixture();
+        lease.id = ORDINAL.fetch_add(1, Ordering::Relaxed);
         let at = i64::try_from(at.as_nanos()).unwrap();
         lease.info.timing.presentation_ns = at;
         lease.info.timing.decode_ns = at;
@@ -3625,6 +3628,16 @@ pub(crate) mod tests {
             )
             .unwrap();
         drop(script);
+        // Children forked by parallel tests while the script was open for
+        // writing keep it busy until they exec or exit.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Command::new(&probe)
+            .status()
+            .is_err_and(|error| error.kind() == io::ErrorKind::ExecutableFileBusy)
+        {
+            assert!(Instant::now() < deadline, "probe script stayed busy");
+            thread::sleep(POLL);
+        }
 
         let mut modern = Command::new(&probe);
         let result = v4l2_decode_options(

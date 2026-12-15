@@ -229,12 +229,12 @@ exited via a test-only interrupt. Rust 1.96.0 development only; NAS performance 
 capture unit test exercised revocation and scratch accounting during an in-flight read.
 Production composition, full-service recording and live delivery require later validation.
 
-Focused quiescence development runs on Rust 1.100.1 passed the cancelled-open,
-late-session, stale-generation, terminal-loss, recorder-pressure, and late
-intent settlement cases. The stalled-read fixture observed lease revocation
-at the two-second deadline and retained scratch until the read exited.
-The production opener also returned cancellation without reserving scratch
-when disarm committed after the source lane admitted its open.
+Focused quiescence development runs on Rust 1.100.1 passed the cancelled-open, late-session, stale-generation, terminal-loss, recorder-pressure, and late intent settlement cases.
+The stalled-read fixture observed lease revocation at the two-second deadline and retained scratch until the read exited. The production opener also returned cancellation without reserving scratch when disarm committed after the source lane admitted its open.
+
+Production-path recorder fixtures hold reservation, writer open, initial journal sync and, inside the shared storage lock, the durable stop. In focused development runs on Rust 1.96.0, distinct leases reached bounded history and progress polling returned while each gate was held, including with a due live-preview window.
+Deferred preview settlement then closed that window at its capture-clock deadline and the seal settled once. An interrupted seal queued its preview closure with the stop and then settled while a test held storage. With storage held after the stop completed, due preview maintenance waited on the archive owner while ingress retained distinct leases. Pre-roll retained across an admission longer than the history window survived the first collection. Worker fixtures accepted twice the unchanged ingress queue capacity while admission was blocked, and drained leases after a write failure while the stop was held. With no tick elapsing, a worker advanced on commands, media and owner completion alone. A rejected stop write kept the old writer unsealed while it was retried, and the saved retry cleared its queued fence. With a SQLite write lock also held, disarm, teardown and expiry of the retry window each released a writer that journaled its stop but failed to seal, and replay stayed fenced on the queued stop. A failing fence write and a journal displaced from its claim each kept the writer held until the fence succeeded. During graceful teardown with SQLite still blocked, a failed fence write kept the old writer held and the join pending until the journal fault cleared. A staging writer whose prefix commit failed reported the failure while holding its grant; with its stop rejected and its fence failing, its seal stayed pending until the fence cleared, the part stayed unsealed and restart restored the fence. An ordinary rollover started its successor while a test held storage after the link was ready, and distinct leases reached bounded history. Forced external termination is left to crash recovery. The service flush reported the stop while rejected. A reopen failed on an injected journal read error, the next one restored the fence before any save, and replay was offered only after the flush saved the stop. A discard while successor preparation waited on storage kept ingress live and later returned custody. With storage held, a capacity retry and a discard of a started attempt returned on ingress, and the owner retired the writer afterward.
+A preview-backed successor retry requested confirmation before writer setup and reported success only after its writer was ready. Discard or cancellation before confirmation or during initialization returned the successor reservation to replay, and the preview then resumed its tail on that successor. A ready successor superseded before acceptance became the preview's tail without ingress waiting on storage for the parent's stop. NAS performance verification is pending.
 Both ignored service fixtures passed individually with FFmpeg 6.1.1. They used
 generated video and audio with a controlled detector clock. Each fixture
 received a nonempty AAC lease and a video lease before blocking the recorder.
@@ -271,8 +271,8 @@ attempts, current-frame selection from the shared stream, and arm waiting for
 confirmed release of the temporary source. They covered missing and mismatched
 identities, camera reopen within one surveillance session, and cancellation on
 disarm and shutdown. Snapshots completed during a blocked seal and with an
-on-time collection report read after its deadline. A blocked recorder start
-produced one retryable pressure notice and one video drop notice. The snapshot
+on-time collection report read after its deadline. A synchronous recorder start
+that blocks the worker produced one retryable pressure notice and one video drop notice. The snapshot
 completed before release, and retained leases reached the recorder once in order.
 The integrated media fixture checks the dropped GOP against durable video
 coverage and playable output in Worker FINALIZE. Separate pressure tests held

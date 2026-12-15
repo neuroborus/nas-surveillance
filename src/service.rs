@@ -238,6 +238,57 @@ pub trait Recorder: Send + 'static {
     ) -> RecorderStart {
         RecorderStart::Failed
     }
+    /// Begin a start without blocking ingress. `None` leaves it pending on
+    /// the recorder's archive owner until [`Recorder::poll_start`] settles it.
+    #[doc(hidden)]
+    fn begin_start(
+        &mut self,
+        recording: RecordingId,
+        triggered_at: Duration,
+        cancelled: &AtomicBool,
+    ) -> Option<RecorderStart> {
+        Some(self.start(recording, triggered_at, cancelled))
+    }
+    #[doc(hidden)]
+    fn begin_successor(
+        &mut self,
+        recording: RecordingId,
+        triggered_at: Duration,
+        parent: crate::storage::RecordingAllocation,
+        cut: Duration,
+        cancelled: &AtomicBool,
+    ) -> Option<RecorderStart> {
+        Some(self.start_successor(recording, triggered_at, parent, cut, cancelled))
+    }
+    /// Advance a pending start. Cancellation retires it with its custody.
+    #[doc(hidden)]
+    fn poll_start(&mut self, _cancelled: bool) -> StartProgress {
+        StartProgress::Settled(RecorderStart::Failed)
+    }
+    /// Open the initialization gate after the coordinator confirmed the retry.
+    #[doc(hidden)]
+    fn confirm_start(&mut self) {}
+    /// Begin finalization. `None` leaves the durable stop pending on the
+    /// archive owner until [`Recorder::poll_finalize`] settles it.
+    #[doc(hidden)]
+    fn begin_finalize(&mut self, recording: RecordingId) -> Option<EffectOutcome> {
+        Some(self.finalize(recording))
+    }
+    /// Advance a pending finalization. Stopping lets a durable stop that
+    /// cannot be saved give up instead of retrying.
+    #[doc(hidden)]
+    fn poll_finalize(&mut self, _stopping: bool) -> Option<EffectOutcome> {
+        Some(EffectOutcome::Failed)
+    }
+    /// Report the finalized recording's last write outcome without further
+    /// archive work.
+    #[doc(hidden)]
+    fn take_final_progress(&mut self) -> Result<RecorderInput, RecordingWriteError> {
+        self.poll()
+    }
+    /// Wake the recorder worker when pending archive work completes.
+    #[doc(hidden)]
+    fn wake_on_completion(&mut self, _waker: std::task::Waker) {}
     #[doc(hidden)]
     fn take_rollover(&mut self) -> Option<RecorderRollover> {
         None
@@ -279,6 +330,17 @@ pub enum RecorderStart {
     CapacityRejected,
     Failed,
     Cancelled,
+}
+
+/// Progress of a start left pending on the recorder's archive owner.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartProgress {
+    Pending,
+    /// A gated successor retry waits for the coordinator before its writer
+    /// initializes storage.
+    AwaitingConfirmation,
+    Settled(RecorderStart),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2021,6 +2083,20 @@ impl Coordinator<'_> {
                         RecordingStatus::Idle
                     };
                     self.complete(MediaCompletion::RecordingStart(id, result));
+                }
+                RecordReport::ConfirmRequested(attempt) => {
+                    if !self.matches_recording_start(attempt) {
+                        return;
+                    }
+                    if self.retry_superseded(attempt) {
+                        self.recorder.send(RecordOperation::Discard(attempt));
+                        return;
+                    }
+                    // A cancelled retry settles through its own cancellation.
+                    let start = self.recording_start.as_ref().expect("matching attempt");
+                    if !start.cancelled.load(Ordering::Acquire) {
+                        self.recorder.send(RecordOperation::Confirm(attempt));
+                    }
                 }
                 RecordReport::CapacityRejected(attempt) => {
                     if !self.matches_recording_start(attempt) {

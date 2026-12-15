@@ -30,7 +30,9 @@ pub(crate) use publication::{
     prepare_preview_rollover_turn, publish_archive_service_turn, publish_rollover_turn,
 };
 pub(crate) use rollover::CutPlanner;
-pub(crate) use staging::{ArchiveClosure, ArchiveLinkReply, PendingArchiveSeal, PreviewCollection};
+pub(crate) use staging::{
+    ArchiveClosure, ArchiveIngress, ArchiveLinkReply, PendingArchiveSeal, PreviewCollection,
+};
 pub use staging::{
     ArchiveStageError, ArchiveStageRequest, PartReservation, PartStager, SealedPart, StageError,
     StageLoss, StageLossReason,

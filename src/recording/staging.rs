@@ -21,7 +21,7 @@ use super::{RecordingMonitor, ns, playable_end};
 use crate::{
     camera::{Codec, MediaLease, UnitInfo},
     encoding::nanos,
-    orchestrator::RecordingId,
+    orchestrator::{RecordingId, SessionId},
     storage::{
         ArchiveParent, JournalWriter, MediaError, MediaProducer, MediaStorage, MediaWriter,
         PreviewCustody, RecordingAllocation, RecordingGrant, RecordingLimits, RecordingStart,
@@ -31,9 +31,12 @@ use crate::{
 const MAX_QUEUE_SLOTS: usize = 1024;
 // Covers one hour of AAC at the highest supported rate, plus one GOP per second.
 const MAX_FRAGMENTS: usize = 200_000;
+/// Retry interval while neither the stop nor its journal fence is durable.
+const FENCE_RETRY: Duration = Duration::from_millis(10);
 pub(super) const SEAL_ALLOWANCE: u64 = 256;
 type WriterResult = Result<Option<StageLoss>, StageError>;
-pub(crate) type ArchiveLinkReply = Receiver<Result<RecordingAllocation, MediaError>>;
+/// `None` when the rollover was reserved but its successor writer was not.
+pub(crate) type ArchiveLinkReply = Receiver<Result<Option<ReservedSuccessor>, MediaError>>;
 
 /// One exclusive, durably allocated pending-part slot. The caller budgets
 /// concurrent slots and owns the reservation until it reclaims the part.
@@ -111,11 +114,58 @@ impl From<MediaError> for ArchiveStageError {
     }
 }
 
+/// Ingress facts an archive start copies from bounded history, so storage
+/// preparation can run on its owner while ingress keeps retaining leases.
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveIngress {
+    session: SessionId,
+    pre_roll_ns: i64,
+    audio: bool,
+}
+
+impl ArchiveIngress {
+    pub(crate) fn of(monitor: &RecordingMonitor) -> Self {
+        Self {
+            session: monitor.session,
+            pre_roll_ns: monitor.history.pre_roll_ns,
+            audio: monitor.history.audio,
+        }
+    }
+
+    /// The same window as [`RecordingMonitor::pre_roll_window`].
+    pub(crate) fn pre_roll_start(&self, trigger: Duration) -> i64 {
+        (ns(trigger) - self.pre_roll_ns).max(0)
+    }
+}
+
+/// A successor allocation with its writer slot reserved off ingress.
+pub(crate) struct ReservedSuccessor {
+    allocation: RecordingAllocation,
+    live_preview: bool,
+    ticket: Arc<()>,
+}
+
+impl ReservedSuccessor {
+    fn reserve(
+        producer: &MediaProducer<'_>,
+        allocation: RecordingAllocation,
+    ) -> Result<Self, MediaError> {
+        Ok(Self {
+            allocation,
+            live_preview: producer.has_live_preview(allocation.part.incident)?,
+            ticket: producer.reserve_successor_writer(allocation.media)?,
+        })
+    }
+}
+
 struct ArchiveStage {
     allocation: RecordingAllocation,
     limits: RecordingLimits,
     video_ends: Vec<i64>,
     committed: Arc<AtomicBool>,
+    // Writer completions consumed by ingress without storage access.
+    initialized: Arc<AtomicBool>,
+    committed_source: Arc<AtomicBool>,
     stopped: Arc<OnceLock<ArchiveIntake>>,
     seal: SyncSender<ArchiveSeal>,
     result: Receiver<Result<(), ArchiveStageError>>,
@@ -385,7 +435,7 @@ impl PartStager {
     ) -> Result<Self, ArchiveStageError> {
         Self::start_archive_observed(
             recording,
-            monitor,
+            ArchiveIngress::of(monitor),
             trigger,
             producer,
             request,
@@ -396,15 +446,15 @@ impl PartStager {
 
     pub(crate) fn start_archive_observed(
         recording: RecordingId,
-        monitor: &RecordingMonitor,
+        ingress: ArchiveIngress,
         trigger: Duration,
         producer: &MediaProducer<'_>,
         request: ArchiveStageRequest,
         rollover: bool,
         admitted: impl FnOnce(RecordingAllocation),
     ) -> Result<Self, ArchiveStageError> {
-        let start = monitor.pre_roll_window(trigger).start;
-        Self::validate_archive_start(recording, monitor, start, ns(trigger), &request)?;
+        let start = ingress.pre_roll_start(trigger);
+        Self::validate_archive_start(recording, ingress, start, ns(trigger), &request)?;
         let allocation = if rollover {
             producer.reserve_service_handoff(request.start, request.limits, request.now_ms)?
         } else {
@@ -413,7 +463,7 @@ impl PartStager {
         admitted(allocation);
         Self::open_archive(
             recording,
-            monitor,
+            ingress.audio,
             start..ns(trigger),
             false,
             producer,
@@ -424,25 +474,74 @@ impl PartStager {
 
     pub(crate) fn start_archive_successor(
         recording: RecordingId,
-        monitor: &RecordingMonitor,
+        ingress: ArchiveIngress,
         floor: i64,
         storage: Arc<Mutex<MediaStorage>>,
         request: ArchiveStageRequest,
         (allocation, confirmed): (RecordingAllocation, Option<Receiver<()>>),
         eligible: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, ArchiveStageError> {
-        Self::validate_archive_start(recording, monitor, floor, floor, &request)?;
+        Self::validate_archive_start(recording, ingress, floor, floor, &request)?;
         if !eligible() {
             return Err(MediaError::Unavailable.into());
         }
-        let producer = MediaProducer::new(&storage);
-        let live_preview = producer.has_live_preview(allocation.part.incident)?;
-        let ticket = producer.reserve_successor_writer(allocation.media)?;
+        let successor = ReservedSuccessor::reserve(&MediaProducer::new(&storage), allocation)?;
+        Self::spawn_successor(
+            recording,
+            ingress,
+            floor,
+            storage,
+            request,
+            (successor, confirmed),
+            eligible,
+        )
+    }
+
+    /// Start a rollover successor that the outgoing staging writer reserved,
+    /// without taking the storage lock on the calling thread.
+    pub(crate) fn start_reserved_successor(
+        recording: RecordingId,
+        ingress: ArchiveIngress,
+        floor: i64,
+        storage: Arc<Mutex<MediaStorage>>,
+        request: ArchiveStageRequest,
+        successor: ReservedSuccessor,
+        eligible: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, ArchiveStageError> {
+        Self::validate_archive_start(recording, ingress, floor, floor, &request)?;
+        if !eligible() {
+            return Err(MediaError::Unavailable.into());
+        }
+        Self::spawn_successor(
+            recording,
+            ingress,
+            floor,
+            storage,
+            request,
+            (successor, None),
+            eligible,
+        )
+    }
+
+    fn spawn_successor(
+        recording: RecordingId,
+        ingress: ArchiveIngress,
+        floor: i64,
+        storage: Arc<Mutex<MediaStorage>>,
+        request: ArchiveStageRequest,
+        (successor, confirmed): (ReservedSuccessor, Option<Receiver<()>>),
+        eligible: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, ArchiveStageError> {
+        let ReservedSuccessor {
+            allocation,
+            live_preview,
+            ticket,
+        } = successor;
         Self::spawn_archive(
             recording,
             floor..floor,
             true,
-            monitor.history.audio,
+            ingress.audio,
             request,
             (allocation, None, live_preview),
             move |header| {
@@ -455,7 +554,7 @@ impl PartStager {
                     || !eligible(),
                 );
                 match grant {
-                    Ok(grant) => Self::initialize_archive(grant, header)
+                    Ok(grant) => Self::initialize_archive(grant, header, || {})
                         .map_err(|_| (ArchiveIntake::Failed(StageError::Io), ticket)),
                     Err(MediaError::Unavailable) if !eligible() => {
                         Err((ArchiveIntake::Cancelled, ticket))
@@ -468,12 +567,12 @@ impl PartStager {
 
     fn validate_archive_start(
         recording: RecordingId,
-        monitor: &RecordingMonitor,
+        ingress: ArchiveIngress,
         start: i64,
         trigger: i64,
         request: &ArchiveStageRequest,
     ) -> Result<(), StageError> {
-        if recording.session() != monitor.session {
+        if recording.session() != ingress.session {
             return Err(StageError::WrongSession);
         }
         if !(start..i64::MAX / 2).contains(&trigger)
@@ -492,27 +591,32 @@ impl PartStager {
 
     fn open_archive(
         recording: RecordingId,
-        monitor: &RecordingMonitor,
+        audio: bool,
         window: Range<i64>,
         strict_start: bool,
         producer: &MediaProducer<'_>,
         request: ArchiveStageRequest,
         allocation: RecordingAllocation,
     ) -> Result<Self, ArchiveStageError> {
-        let header = archive_layout(allocation, request.limits).header(
-            window.start,
-            window.end,
-            monitor.history.audio,
-        );
-        let grant =
-            Self::initialize_archive(producer.open_handoff_writer(allocation.media)?, &header)?;
+        let header =
+            archive_layout(allocation, request.limits).header(window.start, window.end, audio);
+        let grant = Self::initialize_archive(
+            producer.open_handoff_writer(allocation.media)?,
+            &header,
+            || {
+                #[cfg(test)]
+                if let Some(stall) = producer.take_journal_sync_stall() {
+                    stall();
+                }
+            },
+        )?;
         let live_preview = matches!(request.start, RecordingStart::OwnedPreview(request)
             if matches!(request.custody, PreviewCustody::Live { .. }));
         Self::spawn_archive(
             recording,
             window,
             strict_start,
-            monitor.history.audio,
+            audio,
             request,
             (allocation, producer.diagnostic_trace(), live_preview),
             move |_| Ok(grant),
@@ -522,9 +626,11 @@ impl PartStager {
     fn initialize_archive(
         mut grant: RecordingGrant,
         header: &str,
+        before_sync: impl FnOnce(),
     ) -> Result<RecordingGrant, MediaError> {
         let (_, _, journal) = grant.files();
         journal.write_all(header.as_bytes())?;
+        before_sync();
         journal.sync_all()?;
         grant.commit_prefixes()?;
         Ok(grant)
@@ -555,11 +661,18 @@ impl PartStager {
         let writer_committed = Arc::clone(&committed);
         let stopped = Arc::new(OnceLock::new());
         let writer_stopped = Arc::clone(&stopped);
+        let initialized = Arc::new(AtomicBool::new(false));
+        let writer_initialized = Arc::clone(&initialized);
+        let committed_source = Arc::new(AtomicBool::new(false));
+        let writer_source = Arc::clone(&committed_source);
         let worker = thread::Builder::new()
             .name("recording-stage".into())
             .spawn(move || {
                 let (mut grant, _ticket, init_error) = match initialize(&header) {
-                    Ok(grant) => (Some(grant), None, None),
+                    Ok(grant) => {
+                        writer_initialized.store(true, Ordering::Release);
+                        (Some(grant), None, None)
+                    }
                     Err((outcome, ticket)) => {
                         let _ = writer_stopped.set(outcome);
                         let error = match outcome {
@@ -570,24 +683,35 @@ impl PartStager {
                         (None, Some(ticket), error)
                     }
                 };
-                let loss = if let Some(grant) = &mut grant {
+                let (loss, write_error) = if let Some(grant) = &mut grant {
                     let result = write_archive_fragments(
-                        receiver,
+                        &receiver,
                         grant,
                         live_preview,
                         &writer_stopped,
                         |info, coverage| {
+                            if info.bytes != 0 {
+                                writer_source.store(true, Ordering::Release);
+                            }
                             if let Some(trace) = &diagnostic {
                                 trace.committed(allocation, info, coverage);
                             }
                         },
                     );
                     writer_committed.store(grant.has_committed_source(), Ordering::Release);
-                    result?
+                    match result {
+                        Ok(loss) => (loss, None),
+                        Err(error) => {
+                            // Report the failure now, but keep the grant for
+                            // the stop below and leave the suffix unsealed.
+                            let _ = writer_stopped.set(ArchiveIntake::Failed(error));
+                            (None, Some(error))
+                        }
+                    }
                 } else {
-                    drop(receiver);
-                    None
+                    (None, None)
                 };
+                drop(receiver);
                 if let Ok(seal) = sealing.recv() {
                     let sealed = (|| {
                         let preview_mark_failed = seal
@@ -596,26 +720,53 @@ impl PartStager {
                             .is_some_and(|closure| closure.preview_mark_failed);
                         if let Some(closure) = seal.closure {
                             let producer = MediaProducer::new(&closure.storage);
-                            producer.set_handoff_closure(
-                                allocation.media,
-                                closure.cap_ns,
-                                closure.closed_ms,
-                                closure.requested_stop,
-                            )?;
+                            let close = || {
+                                producer.set_handoff_closure(
+                                    allocation.media,
+                                    closure.cap_ns,
+                                    closure.closed_ms,
+                                    closure.requested_stop,
+                                )
+                            };
+                            if let Err(error) = close() {
+                                let (Some(stop), Some(grant)) =
+                                    (closure.requested_stop, &mut grant)
+                                else {
+                                    return Err(error.into());
+                                };
+                                // Hold the grant until the stop or its journal
+                                // fence is durable, also through a graceful
+                                // teardown, whose join stays pending while
+                                // neither is writable. Forced termination is
+                                // left to crash recovery.
+                                loop {
+                                    match grant.fence_handoff_stop(stop) {
+                                        Ok(()) => return Err(error.into()),
+                                        Err(_) => thread::sleep(FENCE_RETRY),
+                                    }
+                                    if close().is_ok() {
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        if let Some(grant) = &mut grant {
+                        if write_error.is_none()
+                            && let Some(grant) = &mut grant
+                        {
                             let record = seal_record(seal.end, loss.or(seal.loss));
                             grant.seal_handoff(record.as_bytes())?;
                         }
                         if preview_mark_failed {
                             return Err(MediaError::File.into());
                         }
-                        init_error.map_or(Ok(()), |error| Err(error.into()))
+                        init_error
+                            .or(write_error)
+                            .map_or(Ok(()), |error| Err(error.into()))
                     })();
                     drop(grant);
                     let _ = report.send(sealed);
                 }
-                Ok(loss)
+                write_error.map_or(Ok(loss), Err)
             })
             .map_err(|_| StageError::Worker)?;
         Ok(Self {
@@ -625,6 +776,8 @@ impl PartStager {
                 limits: request.limits,
                 video_ends: Vec::new(),
                 committed,
+                initialized,
+                committed_source,
                 stopped,
                 seal,
                 result,
@@ -647,6 +800,24 @@ impl PartStager {
 
     pub fn archive_allocation(&self) -> Option<RecordingAllocation> {
         self.archive.as_ref().map(|stage| stage.allocation)
+    }
+
+    /// `Some(true)` once the writer established storage and its journal
+    /// header, `Some(false)` if initialization stopped, `None` while pending.
+    pub(crate) fn archive_ready(&self) -> Option<bool> {
+        let stage = self.archive.as_ref()?;
+        if stage.initialized.load(Ordering::Acquire) {
+            Some(true)
+        } else {
+            stage.stopped.get().map(|_| false)
+        }
+    }
+
+    /// Whether the writer durably committed source media for this part.
+    pub(crate) fn committed_source(&self) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|stage| stage.committed_source.load(Ordering::Acquire))
     }
 
     // A queued GOP can end after a refused AAC packet. Resume at an earlier
@@ -1154,15 +1325,20 @@ struct LinkRequest {
     now_ms: i64,
     limits: RecordingLimits,
     eligible: Box<dyn Fn() -> bool + Send>,
-    reply: SyncSender<Result<RecordingAllocation, MediaError>>,
+    reply: SyncSender<Result<Option<ReservedSuccessor>, MediaError>>,
 }
 
 impl LinkRequest {
     fn run(self) {
         let producer = MediaProducer::new(&self.storage);
-        let result = producer.prepare_rollover(self.parent).and_then(|()| {
-            producer.reserve_rollover_if(self.parent, self.limits, self.now_ms, self.eligible)
-        });
+        // A successor writer that cannot be reserved defers to the capacity
+        // retry, as a failed successor start does.
+        let result = producer
+            .prepare_rollover(self.parent)
+            .and_then(|()| {
+                producer.reserve_rollover_if(self.parent, self.limits, self.now_ms, self.eligible)
+            })
+            .map(|next| ReservedSuccessor::reserve(&producer, next).ok());
         let _ = self.reply.send(result);
     }
 }
@@ -1291,7 +1467,7 @@ pub(super) fn write_fragment<J: StageFile, S: StageFile>(
 }
 
 fn write_archive_fragments(
-    receiver: Receiver<StageInput>,
+    receiver: &Receiver<StageInput>,
     grant: &mut RecordingGrant,
     live_preview: bool,
     stopped: &OnceLock<ArchiveIntake>,
@@ -1447,10 +1623,8 @@ mod tests {
         recording
     }
 
-    #[test]
-    fn live_batch_reservation_loss_seals_with_the_requested_stop() {
-        let directory = test_directory();
-        let settings = crate::config::Settings::parse(
+    fn test_settings(directory: &Path) -> crate::config::Settings {
+        crate::config::Settings::parse(
             &include_str!("../../config.example.toml")
                 .replace("/data/", &format!("{}/", directory.display()))
                 .replace(
@@ -1460,10 +1634,11 @@ mod tests {
                 .replace("control = []", "control = [{ actor = 1001, route = 2001 }]")
                 .replace("delivery_routes = []", "delivery_routes = [2001]"),
         )
-        .unwrap();
-        let storage = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
-        let producer = MediaProducer::new(&storage);
-        let request = |start| ArchiveStageRequest {
+        .unwrap()
+    }
+
+    fn request(start: RecordingStart) -> ArchiveStageRequest {
+        ArchiveStageRequest {
             start,
             limits: RecordingLimits {
                 source: 4096,
@@ -1473,7 +1648,15 @@ mod tests {
             },
             now_ms: 1,
             queue_slots: 1,
-        };
+        }
+    }
+
+    #[test]
+    fn live_batch_reservation_loss_seals_with_the_requested_stop() {
+        let directory = test_directory();
+        let settings = test_settings(&directory);
+        let storage = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+        let producer = MediaProducer::new(&storage);
         let first = request(RecordingStart::Incident { triggered_at_ms: 1 });
         let allocation = producer
             .reserve_handoff(first.start, first.limits, 1)
@@ -1490,7 +1673,7 @@ mod tests {
             true,
             first,
             (allocation, None, true),
-            move |header| Ok(PartStager::initialize_archive(grant, header).unwrap()),
+            move |header| Ok(PartStager::initialize_archive(grant, header, || {}).unwrap()),
         )
         .unwrap();
         monitor.history.settled_through_ns = 100;
@@ -1587,7 +1770,7 @@ mod tests {
         let start = |gate, moving: Arc<AtomicBool>| {
             PartStager::start_archive_successor(
                 recording,
-                &monitor,
+                ArchiveIngress::of(&monitor),
                 floor,
                 Arc::clone(&storage),
                 request(RecordingStart::Successor(next.part.incident)),
@@ -1624,6 +1807,123 @@ mod tests {
         ));
         tail.close_archive(ns(end), None).unwrap().wait().unwrap();
         assert!(producer.reserve_successor_writer(next.media).is_ok());
+        drop(storage);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn fragment_failure_holds_the_grant_until_the_requested_stop_is_fenced() {
+        let directory = test_directory();
+        let settings = test_settings(&directory);
+        let storage = Arc::new(Mutex::new(MediaStorage::open(&settings).unwrap()));
+        let producer = MediaProducer::new(&storage);
+        let first = request(RecordingStart::Incident { triggered_at_ms: 1 });
+        let allocation = producer
+            .reserve_handoff(first.start, first.limits, 1)
+            .unwrap();
+        let media = allocation.media;
+        let grant = producer.open_handoff_writer(media).unwrap();
+        let recording = recording_id();
+        let monitor = RecordingMonitor::for_ingress(recording.session(), &settings, Duration::ZERO);
+        let mut stage = PartStager::spawn_archive(
+            recording,
+            0..0,
+            false,
+            true,
+            first,
+            (allocation, None, false),
+            move |header| Ok(PartStager::initialize_archive(grant, header, || {}).unwrap()),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while stage.archive_ready() != Some(true) {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let db = rusqlite::Connection::open(directory.join("state/surveillance.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        // Reject the prefix commit after the fragment, then both the durable
+        // stop and its fallback closure.
+        db.execute_batch(
+            "CREATE TRIGGER reject_prefix BEFORE UPDATE OF replay_source_bytes ON media
+             BEGIN SELECT RAISE(FAIL, 'refuse prefix'); END;
+             CREATE TRIGGER reject_stop BEFORE UPDATE OF recording_stop_ns ON media
+             BEGIN SELECT RAISE(FAIL, 'refuse stop'); END;",
+        )
+        .unwrap();
+        storage.lock().unwrap().fail_stop_fences(usize::MAX);
+        stage
+            .sender
+            .as_ref()
+            .unwrap()
+            .send(StageInput::Media(Fragment {
+                lease: Arc::new(MediaLease::empty_fixture()),
+                coverage: 0..0,
+                intent: "intent 0\n".into(),
+                commit: "commit 0\n".into(),
+            }))
+            .unwrap();
+        // The failure is reported while the writer still holds its grant.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while stage.collect(&monitor, Duration::ZERO) != Err(StageError::UncertainCommit) {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(storage.lock().unwrap().writer_held(media));
+
+        let seal = stage
+            .close_archive(
+                100,
+                Some(ArchiveClosure {
+                    storage: Arc::clone(&storage),
+                    cap_ns: 1000,
+                    closed_ms: 2,
+                    requested_stop: Some(100),
+                    preview_mark_failed: false,
+                }),
+            )
+            .unwrap();
+        let sealed = || -> i64 {
+            db.query_row("SELECT seal_bytes FROM media", [], |row| row.get(0))
+                .unwrap()
+        };
+        /// Clears the fence fault on every exit, so a failed assertion
+        /// does not leave the scoped teardown retrying forever.
+        struct ClearFenceFault<'a>(&'a Mutex<MediaStorage>);
+
+        impl Drop for ClearFenceFault<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .fail_stop_fences(0);
+            }
+        }
+
+        thread::scope(|scope| {
+            let teardown = scope.spawn(|| seal.wait());
+            let fault = ClearFenceFault(&storage);
+            // Graceful teardown stays pending with the grant held while
+            // neither the stop nor its journal fence is writable.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while storage.lock().unwrap().stop_fence_faults() == usize::MAX {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            assert!(!teardown.is_finished());
+            assert!(storage.lock().unwrap().writer_held(media));
+            drop(fault);
+            // The fenced writer keeps its write failure and stays unsealed.
+            assert!(teardown.join().unwrap().is_err());
+        });
+        assert!(!storage.lock().unwrap().writer_held(media));
+        assert_eq!(sealed(), 0);
+        // Restart restores the journaled stop as the replay fence.
+        drop(storage);
+        db.execute_batch("DROP TRIGGER reject_prefix; DROP TRIGGER reject_stop;")
+            .unwrap();
+        let storage = MediaStorage::open(&settings).unwrap();
+        assert!(storage.has_pending_rollover_stops());
         drop(storage);
         fs::remove_dir_all(directory).unwrap();
     }
