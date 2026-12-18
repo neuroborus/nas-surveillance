@@ -381,14 +381,9 @@ impl Binding {
                     EventMediaKind::Preview => "🎬 <b>Event preview ready</b>",
                     EventMediaKind::Recording => "✅ <b>Event recording finalized</b>",
                 };
-                let event = notice.event.incident;
-                let identity = utc_timestamp(event.triggered_at_ms).map_or_else(
-                    || incident_text(event),
-                    |timestamp| format!("Event {} at {timestamp}", event.id.get()),
-                );
                 format!(
                     "{ready}\n{} | duration {}",
-                    escape_html(&identity),
+                    escape_html(&dated_incident_text(notice.event.incident)),
                     event_duration(&notice.event)
                 )
             }
@@ -785,6 +780,13 @@ fn incident_text(event: Incident) -> String {
     )
 }
 
+fn dated_incident_text(event: Incident) -> String {
+    utc_timestamp(event.triggered_at_ms).map_or_else(
+        || incident_text(event),
+        |timestamp| format!("Event {} at {timestamp}", event.id.get()),
+    )
+}
+
 fn utc_timestamp(millis: i64) -> Option<String> {
     let seconds = libc::time_t::try_from(i128::from(millis.div_euclid(1_000))).ok()?;
     let mut time = MaybeUninit::<libc::tm>::uninit();
@@ -825,7 +827,7 @@ fn event_row(event: &EventSummary) -> String {
     };
     format!(
         "<b>{}</b> | preview {} | original {} | duration {}",
-        escape_html(&incident_text(event.incident)),
+        escape_html(&dated_incident_text(event.incident)),
         availability(event.preview.is_some()),
         availability(
             event

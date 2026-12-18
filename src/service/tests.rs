@@ -5319,11 +5319,10 @@ mod telegram {
             rows.extend(lines);
         }
         assert_eq!(rows.len(), 100);
-        for (row, event) in rows.iter().zip(events.iter().rev()) {
+        for (row, (millis, event)) in rows.iter().zip(events.iter().enumerate().rev()) {
             assert!(row.starts_with(&format!(
-                "<b>Event {} at {} ",
-                event.id.get(),
-                event.triggered_at_ms
+                "<b>Event {} at 2023-11-14 22:13:20.{millis:03} UTC</b> | ",
+                event.id.get()
             )));
             assert_eq!(row.matches("</b>").count(), 1);
             assert!(row.contains(if event.id == latest.id {
